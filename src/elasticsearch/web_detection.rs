@@ -732,11 +732,11 @@ mod tests {
                 let local_port=endpoint_projection_document(&port_context,&no_service,at+1200);
                 assert!(local_port["service_observed_at_ms"].is_null());
                 let id=format!("{current_id}-federation-then-local-{kind}");
-                for document in [&first_federated,&local_port,&next_federated] {
+                for (step,document) in [&first_federated,&local_port,&next_federated].into_iter().enumerate() {
                     let mut bulk=String::new();
                     append_projection_update(&mut bulk,&service.inner.config.current_endpoint_index,&id,document)?;
                     let response=service.send_bulk_with_retry("/_bulk",&bulk,false).await?;
-                    assert_eq!(response["errors"],false);
+                    assert_eq!(response["errors"],false,"{kind} projection step {step}: {response}");
                 }
                 let refreshed=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,
                     &format!("/{}/_doc/{id}",service.inner.config.current_endpoint_index),|r|r).await?;
