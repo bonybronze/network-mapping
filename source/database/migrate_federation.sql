@@ -68,6 +68,14 @@ CREATE INDEX IF NOT EXISTS idx_federation_run_lease
     ON federation_run (lease_expires_at)
     WHERE status IN ('pending','running');
 
+-- 跨服务实例共享平台请求租约和最早下次调用时间。
+CREATE TABLE IF NOT EXISTS federation_platform_request (
+    kind             TEXT PRIMARY KEY,
+    token            UUID,
+    lease_expires_at TIMESTAMPTZ NOT NULL,
+    next_request_at  TIMESTAMPTZ NOT NULL
+);
+
 -- 预留系统扫描器身份：联测观察以该扫描器名义经 result_ingest 写入。
 -- 由 worker 启动时确保存在（runtime_token_hash 由服务端密钥派生），扫描器管理列表排除此行。
 -- 未派发 token 用 NULL（与应用代码一致）：runtime_token_hash 为 UNIQUE，空串会与其他系统扫描器冲突。

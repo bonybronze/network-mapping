@@ -3,7 +3,7 @@
 //! 用户搜索时按策略向 Hunter/Quake/FOFA/Shodan 发起查询，结果与本地资产
 //! 聚合去重后返回，并按策略经现有 `result_ingest` 管道入库（task_source='federation'）。
 //! Web 与服务器 CLI 共用同一数据源/策略/run 模型；run 由服务器进程内唯一执行。
-//! 设计见工作区 `FEDERATION_PLAN.md` 与 `docs/FEDERATION.md`。
+//! 使用说明见 `docs/FEDERATION.md`。
 
 pub mod adapters;
 pub mod cli;

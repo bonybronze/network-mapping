@@ -20,10 +20,14 @@ pub(super) fn service_observation_reference(
     let Some(key) = observation.get("observation_key").and_then(Value::as_str) else {
         return Value::Null;
     };
-    json!({
+    let mut reference = json!({
         "id": sha256_hex(format!("{}\0{key}", context.execution_id).as_bytes()),
         "observed_at": at
-    })
+    });
+    if context.task_source == "federation" {
+        reference["task_source"] = json!("federation");
+    }
+    reference
 }
 
 const UPDATE_OS: &str = r#"

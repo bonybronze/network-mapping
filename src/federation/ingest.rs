@@ -4,7 +4,7 @@
 //! 合并策略固定 `overwrite`（observed_at 新者胜 + 服务时钟守卫，§9.4）。
 
 use deadpool_postgres::Pool;
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::data_import::csv::ImportRow;
@@ -53,21 +53,48 @@ pub async fn ensure_federation_scanner(
 
 #[derive(Clone)]
 pub struct ScanLink {
-    pub scan_task_db_id: i32,
-    pub execution_db_id: i32,
     pub public_task_id: Uuid,
     pub upload_id: Uuid,
 }
 
-/// 创建联测对应的扫描任务与执行（task_source='federation'）。
-pub async fn ensure_scan_task(pool: &Pool, run_id: Uuid, requested_by: i32) -> Result<ScanLink> {
+/// 联测租约接管时复用已关联的任务、执行和上传 ID。
+pub async fn ensure_scan_task(
+    pool: &Pool,
+    run_id: Uuid,
+    worker_id: Uuid,
+    requested_by: i32,
+) -> Result<Option<ScanLink>> {
     let mut client = pool.get().await?;
+    let transaction = client.transaction().await?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let Some(row) = transaction
+        .query_opt(
+            "SELECT t.task_id, r.upload_id FROM federation_run r
+         LEFT JOIN scan_task t ON t.id=r.scan_task_id
+         WHERE r.id=$1 AND r.worker_id=$2 AND r.status='running' AND r.lease_expires_at > $3
+         FOR UPDATE OF r",
+            &[&run_id, &worker_id, &now],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    if let (Some(task_id), Some(upload_id)) = (
+        row.get::<_, Option<String>>(0),
+        row.get::<_, Option<Uuid>>(1),
+    ) {
+        let public_task_id = Uuid::parse_str(&task_id)?;
+        transaction.commit().await?;
+        return Ok(Some(ScanLink {
+            public_task_id,
+            upload_id,
+        }));
+    }
+
     let public_task_id = Uuid::now_v7();
     let upload_id = Uuid::now_v7();
     let execution_public = Uuid::now_v7();
-    let now = chrono::Utc::now().timestamp_millis();
-    let metadata = json!({"federation_run_id": run_id, "import_policy": "overwrite"});
-    let transaction = client.transaction().await?;
+    let metadata = json!({"federation_run_id": run_id, "import_policy": "fill"});
     let scan_task_db_id: i32 = transaction
         .query_one(
             "INSERT INTO scan_task (user_id, task_id, task_initiator, task_target, task_status, task_source, scan_profile, task_kind, generation_metadata, task_create_time) \
@@ -84,13 +111,17 @@ pub async fn ensure_scan_task(pool: &Pool, run_id: Uuid, requested_by: i32) -> R
         )
         .await?
         .get(0);
+    transaction
+        .execute(
+            "UPDATE federation_run SET scan_task_id=$2, execution_id=$3, upload_id=$4 WHERE id=$1",
+            &[&run_id, &scan_task_db_id, &execution_db_id, &upload_id],
+        )
+        .await?;
     transaction.commit().await?;
-    Ok(ScanLink {
-        scan_task_db_id,
-        execution_db_id,
+    Ok(Some(ScanLink {
         public_task_id,
         upload_id,
-    })
+    }))
 }
 
 /// 归一化记录 → 导入行模型（复用校验/富化/幂等写入）。
@@ -131,12 +162,14 @@ pub fn record_to_row(record: &NormalizedRecord) -> ImportRow {
     }
 }
 
-fn web_preset(row: &ImportRow) -> Option<Value> {
-    if row.tech.is_empty() {
+pub(crate) fn web_inference(
+    tech: &[crate::data_import::csv::TechEntry],
+    observed_at: i64,
+) -> Option<crate::web_detection::WebInference> {
+    if tech.is_empty() {
         return None;
     }
-    let technologies = row
-        .tech
+    let technologies = tech
         .iter()
         .map(|entry| crate::web_detection::Technology {
             id: entry.id.clone(),
@@ -156,20 +189,19 @@ fn web_preset(row: &ImportRow) -> Option<Value> {
             }],
         })
         .collect();
-    let inference = crate::web_detection::WebInference {
+    Some(crate::web_detection::WebInference {
         status: "identified".into(),
         inference_scope: "federation".into(),
         technologies,
         truncated: false,
         ruleset_revision: crate::web_detection::RULESET_REVISION,
         ruleset_version: crate::web_detection::RULESET_VERSION.into(),
-        observed_at: Some(row.observed_at),
+        observed_at: Some(observed_at),
         stale: false,
-    };
-    serde_json::to_value(inference).ok()
+    })
 }
 
-/// 携带优先富化的观察；合并策略固定 overwrite（新者胜）。
+/// 携带优先富化的观察；联测数据仅补充本地证据缺项。
 pub fn build_observation(row: &ImportRow) -> ScannerObservation {
     let enrichment = ImportEnrichment {
         title: row.title.clone(),
@@ -183,8 +215,9 @@ pub fn build_observation(row: &ImportRow) -> ScannerObservation {
         latitude: row.latitude,
         longitude: row.longitude,
         os: None,
-        web: web_preset(row),
-        import_policy: Some("overwrite".to_owned()),
+        web: web_inference(&row.tech, row.observed_at)
+            .and_then(|web| serde_json::to_value(web).ok()),
+        import_policy: Some("fill".to_owned()),
         observation_discriminator: Some(row.content_hash()),
     };
     ScannerObservation::Service {

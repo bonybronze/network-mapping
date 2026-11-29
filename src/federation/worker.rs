@@ -84,6 +84,7 @@ pub async fn run_worker(
                     let _ = storage::finish_run(
                         &pool,
                         run.id,
+                        worker_id,
                         "failed",
                         &serde_json::json!([]),
                         0,

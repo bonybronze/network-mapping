@@ -634,6 +634,57 @@ mod tests {
             assert!(technologies.iter().any(|technology|technology["id"]=="nginx"));
             assert!(!technologies.iter().any(|technology|technology["id"]=="apache"));
 
+            // Federation enrichment may add technologies but must keep local OS, versions and evidence.
+            let local_os = json!({"status":"identified","family":"linux","ruleset_revision":1});
+            service.send_json_request(ElasticsearchOperation::BulkWrite,Method::POST,&update_path,
+                |r|r.json(&json!({"doc":{"os":local_os}}))).await?;
+            let mut federation_context=context.clone();
+            federation_context.task_source="federation".into();
+            federation_context.execution_id="federation-execution".into();
+            for stack in [Value::Null, json!({"status":"identified","inference_scope":"federation",
+                "technologies":[{"id":"nginx","version":"1.99"},{"id":"react","basis":"federation"}]})] {
+                let incoming=json!({"kind":"service","ip_address":"192.0.2.1","port":2222,
+                    "protocol":"tcp","service":"http","observation_key":"remote","web":stack,
+                    "import_policy":"overwrite"});
+                let event=endpoint_projection_document(&federation_context,&incoming,at+900);
+                let mut bulk=String::new();
+                append_projection_update(&mut bulk,&service.inner.config.current_endpoint_index,&current_id,&event)?;
+                let response=service.send_bulk_with_retry("/_bulk",&bulk,false).await?;
+                assert_eq!(response["errors"],false);
+                let current=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,
+                    &format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;
+                let projected=&current["_source"];
+                assert_eq!(projected["os"],local_os);
+                assert_eq!(projected["service_observation_ref"]["id"],raw_id);
+                let merged=projected["web"]["technologies"].as_array().unwrap();
+                assert!(technologies.iter().all(|tech|merged.contains(tech)));
+                assert_eq!(merged.len(),technologies.len()+usize::from(!stack.is_null()));
+                if !stack.is_null() {
+                    assert!(merged.iter().any(|tech|tech["id"]=="react" && tech["basis"]=="federation"));
+                }
+            }
+
+            // The same evidence can arrive in the opposite order during a rebuild.
+            let reversed_id = format!("{current_id}-federation-first");
+            let incoming=json!({"kind":"service","ip_address":"192.0.2.1","port":2222,
+                "protocol":"tcp","service":"http","observation_key":"remote"});
+            let federated=endpoint_projection_document(&federation_context,&incoming,at+900);
+            let mut local=observation.clone();
+            local["os"]=local_os.clone();
+            local["web"]=exact["_source"]["web"].clone();
+            let scanned=endpoint_projection_document(&context,&local,at);
+            for document in [federated, scanned] {
+                let mut bulk=String::new();
+                append_projection_update(&mut bulk,&service.inner.config.current_endpoint_index,&reversed_id,&document)?;
+                let response=service.send_bulk_with_retry("/_bulk",&bulk,false).await?;
+                assert_eq!(response["errors"],false);
+            }
+            let reversed=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,
+                &format!("/{}/_doc/{reversed_id}",service.inner.config.current_endpoint_index),|r|r).await?;
+            assert_eq!(reversed["_source"]["os"],local_os);
+            assert_eq!(reversed["_source"]["service_observation_ref"]["id"],raw_id);
+            assert_eq!(reversed["_source"]["web"],exact["_source"]["web"]);
+
             // A newer successful service result must invalidate the previous
             // Web conclusion, and replaying the older job must not restore it.
             let mut newer=observation.clone(); newer["observation_key"]=json!("http-2");newer["banner"]=json!("HTTP/1.1 201 Created");

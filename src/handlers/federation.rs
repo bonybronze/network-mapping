@@ -437,6 +437,8 @@ pub(crate) struct RunRequest {
     query: String,
     mode: Option<String>,
     source_ids: Option<Vec<Uuid>>,
+    #[serde(default)]
+    all_sources: bool,
     window_days: Option<u32>,
     /// auto/force/skip
     persist: Option<String>,
@@ -452,6 +454,9 @@ pub(crate) async fn create_run(
 ) -> impl Responder {
     if user.role != 1 {
         return forbidden();
+    }
+    if body.all_sources && body.source_ids.is_some() {
+        return bad("all_sources 与 source_ids 只能指定一个");
     }
     let query = body.query.trim().to_owned();
     if query.is_empty() || query.chars().count() > 2048 {
@@ -494,6 +499,15 @@ pub(crate) async fn create_run(
     if enabled.is_empty() {
         return bad("没有可用的启用数据源");
     }
+    if let Some(ids) = &body.source_ids
+        && ids
+            .iter()
+            .any(|id| !enabled.iter().any(|source| source.id == *id))
+    {
+        return bad("指定的数据源不存在或未启用");
+    }
+    let selected_sources = (body.all_sources || body.source_ids.is_some())
+        .then(|| enabled.iter().map(|source| source.id).collect());
     let resolved: Vec<(Uuid, Option<u32>)> = enabled
         .iter()
         .map(|s| (s.id, executor::resolve_source_window(s, window_days)))
@@ -521,7 +535,7 @@ pub(crate) async fn create_run(
             requested_by: user.id,
             window_days,
             local_state: "unknown",
-            selected_sources: body.source_ids.clone(),
+            selected_sources,
             local_limit: 100,
             local_offset: 0,
             persist_override,
@@ -566,6 +580,7 @@ pub(crate) async fn create_run(
             let _ = storage::finish_run(
                 &services.pool,
                 run_id,
+                worker_id,
                 "failed",
                 &json!([]),
                 0,

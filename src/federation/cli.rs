@@ -14,7 +14,9 @@ use uuid::Uuid;
 use crate::audit::{AuditContext, AuditEvent, write_standalone};
 use crate::federation::adapters::{self, Adapter};
 use crate::federation::model::{PaginationMode, SourceKind, WindowMode};
-use crate::federation::policy::{FederationMode, FederationPolicy, FederationTrigger};
+use crate::federation::policy::{
+    DispatchMode, FederationMode, FederationPolicy, FederationTrigger,
+};
 use crate::federation::storage::{self, NewRun, SourceInput};
 use crate::federation::{executor, storage::StorageError};
 use crate::outbound_proxy::{ProxyConfig, ProxyMode};
@@ -42,6 +44,9 @@ pub enum FederationCommand {
         /// 限定数据源（可重复）
         #[arg(long = "source", value_name = "ID")]
         sources: Vec<Uuid>,
+        /// 查询所有启用数据源，同平台串行
+        #[arg(long, conflicts_with = "sources")]
+        all_sources: bool,
         /// 时间窗覆盖（1..=60 天）
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=60))]
         window_days: Option<u32>,
@@ -232,6 +237,18 @@ pub enum PolicyCommand {
         mode: Option<CliMode>,
         #[arg(long, value_enum)]
         trigger: Option<CliTrigger>,
+        #[arg(long, value_enum)]
+        dispatch_mode: Option<DispatchMode>,
+        #[arg(long)]
+        preferred_source: Option<Uuid>,
+        #[arg(long, conflicts_with = "preferred_source")]
+        clear_preferred_source: bool,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4))]
+        max_platforms: Option<u32>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        max_requests: Option<u32>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(10..=600))]
+        run_timeout: Option<u64>,
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=3650))]
         stale_days: Option<u32>,
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=60))]
@@ -355,6 +372,7 @@ pub async fn execute(command: &FederationCommand, pool: &Pool, encrypt_key: &str
             query,
             mode,
             sources,
+            all_sources,
             window_days,
             persist,
             no_persist,
@@ -376,6 +394,14 @@ pub async fn execute(command: &FederationCommand, pool: &Pool, encrypt_key: &str
             if enabled.is_empty() {
                 return Err("没有可用的启用数据源".into());
             }
+            if sources
+                .iter()
+                .any(|id| !enabled.iter().any(|source| source.id == *id))
+            {
+                return Err("指定的数据源不存在或未启用".into());
+            }
+            let selected_sources = (*all_sources || !sources.is_empty())
+                .then(|| enabled.iter().map(|source| source.id).collect());
             let resolved: Vec<(Uuid, Option<u32>)> = enabled
                 .iter()
                 .map(|s| (s.id, executor::resolve_source_window(s, window)))
@@ -401,11 +427,7 @@ pub async fn execute(command: &FederationCommand, pool: &Pool, encrypt_key: &str
                     requested_by: admin_id,
                     window_days: window,
                     local_state: "unknown",
-                    selected_sources: if sources.is_empty() {
-                        None
-                    } else {
-                        Some(sources.clone())
-                    },
+                    selected_sources,
                     local_limit: 100,
                     local_offset: 0,
                     persist_override,
@@ -760,6 +782,12 @@ async fn execute_policy(command: &PolicyCommand, pool: &Pool) -> CliResult {
         PolicyCommand::Set {
             mode,
             trigger,
+            dispatch_mode,
+            preferred_source,
+            clear_preferred_source,
+            max_platforms,
+            max_requests,
+            run_timeout,
             stale_days,
             query_window_days,
             trigger_fields,
@@ -787,6 +815,21 @@ async fn execute_policy(command: &PolicyCommand, pool: &Pool) -> CliResult {
                     CliTrigger::Always => FederationTrigger::Always,
                     CliTrigger::EmptyOrStale => FederationTrigger::EmptyOrStale,
                 };
+            }
+            if let Some(value) = dispatch_mode {
+                policy.dispatch_mode = *value;
+            }
+            if *clear_preferred_source || preferred_source.is_some() {
+                policy.preferred_source_id = *preferred_source;
+            }
+            if let Some(value) = max_platforms {
+                policy.max_platforms_per_run = *value;
+            }
+            if let Some(value) = max_requests {
+                policy.max_requests_per_run = *value;
+            }
+            if let Some(value) = run_timeout {
+                policy.run_timeout_seconds = *value;
             }
             if let Some(value) = stale_days {
                 policy.stale_days = *value;

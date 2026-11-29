@@ -495,43 +495,33 @@ async fn respond_search_elasticsearch(
     }
 }
 
-/// 联测记录 → Web 技术栈展示对象（§9.3）。
-fn federation_web(
+/// 补充联测识别出的新技术，保留原有技术的版本和证据。
+fn merge_federation_web(
+    local: &mut Option<crate::web_detection::WebInference>,
     record: &crate::federation::model::NormalizedRecord,
-) -> Option<crate::web_detection::WebInference> {
-    if record.tech.is_empty() {
-        return None;
-    }
-    Some(crate::web_detection::WebInference {
-        status: "identified".into(),
-        inference_scope: "federation".into(),
-        technologies: record
-            .tech
+) {
+    let Some(incoming) = crate::federation::ingest::web_inference(&record.tech, record.observed_at)
+    else {
+        return;
+    };
+    let Some(existing) = local.as_mut().filter(|web| !web.technologies.is_empty()) else {
+        *local = Some(incoming);
+        return;
+    };
+    for technology in incoming.technologies {
+        if existing
+            .technologies
             .iter()
-            .map(|entry| crate::web_detection::Technology {
-                id: entry.id.clone(),
-                name: entry.id.clone(),
-                category: "other".into(),
-                version: entry.version.clone(),
-                version_conflict: false,
-                confidence: "medium".into(),
-                basis: "federation".into(),
-                usage: "imported".into(),
-                evidence: vec![crate::web_detection::WebEvidence {
-                    rule_id: "federation".into(),
-                    module: "federation".into(),
-                    field_path: "/federation/tech".into(),
-                    excerpt: entry.id.clone(),
-                    observation_ref: None,
-                }],
-            })
-            .collect(),
-        truncated: false,
-        ruleset_revision: crate::web_detection::RULESET_REVISION,
-        ruleset_version: crate::web_detection::RULESET_VERSION.into(),
-        observed_at: Some(record.observed_at),
-        stale: false,
-    })
+            .any(|entry| entry.id == technology.id)
+        {
+            continue;
+        }
+        if existing.technologies.len() >= 64 {
+            existing.truncated = true;
+            break;
+        }
+        existing.technologies.push(technology);
+    }
 }
 
 /// 联测展示合并（§9.3）：端点键去重、observed_at 新者胜、空字段 COALESCE、
@@ -561,7 +551,7 @@ fn merge_federation_items(
         let key = record.endpoint_key();
         if let Some(&index) = index_by_key.get(&key) {
             let item = &mut items[index];
-            if record.observed_at > item.scan_time.unwrap_or(0) {
+            if !record.timestamp_inferred && record.observed_at > item.scan_time.unwrap_or(0) {
                 // 联测更新：覆盖非空字段。
                 if record.service.is_some() {
                     item.service = record.service.clone();
@@ -571,9 +561,6 @@ fn merge_federation_items(
                 }
                 if record.title.is_some() {
                     item.title = record.title.clone();
-                }
-                if let Some(web) = federation_web(record) {
-                    item.web = Some(web);
                 }
                 if record.asn.is_some() {
                     item.asn = record.asn.clone();
@@ -600,13 +587,11 @@ fn merge_federation_items(
                 item.service = item.service.take().or_else(|| record.service.clone());
                 item.banner = item.banner.take().or_else(|| record.banner.clone());
                 item.title = item.title.take().or_else(|| record.title.clone());
-                if item.web.is_none() {
-                    item.web = federation_web(record);
-                }
                 item.asn = item.asn.take().or_else(|| record.asn.clone());
                 item.as_org = item.as_org.take().or_else(|| record.as_org.clone());
                 item.isp = item.isp.take().or_else(|| record.isp.clone());
             }
+            merge_federation_web(&mut item.web, record);
             item.data_origin = Some("merged".into());
             for source in &record.sources {
                 if !item.federation_sources.contains(source) {
@@ -640,7 +625,7 @@ fn merge_federation_items(
                 favicon: None,
                 js_names: Vec::new(),
                 os: None,
-                web: federation_web(record),
+                web: crate::federation::ingest::web_inference(&record.tech, record.observed_at),
                 scanner_name: Some(crate::federation::FEDERATION_SCANNER_NAME.to_owned()),
                 scan_time: Some(record.observed_at),
                 asn: record.asn.clone(),
@@ -870,6 +855,47 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].data_origin.as_deref(), Some("federation")); // 200 > 100 排前
         assert_eq!(items[0].federation_sources, vec!["fofa".to_owned()]);
+    }
+
+    #[test]
+    fn merge_federation_preserves_local_web_and_ignores_inferred_recency() {
+        use crate::data_import::csv::TechEntry;
+        let tech = |id: &str, version: &str| TechEntry {
+            id: id.into(),
+            version: Some(version.into()),
+        };
+        let mut local = local_item("192.0.2.1", 443, 100);
+        local.web = crate::federation::ingest::web_inference(
+            &[tech("nginx", "1.26.2"), tech("jquery", "3.7.1")],
+            100,
+        );
+        let local_web = local.web.as_mut().unwrap();
+        local_web.inference_scope = "http".into();
+        local_web.technologies[0].confidence = "high".into();
+        let mut items = vec![local];
+        let mut incoming = fed_record("192.0.2.1", 443, 200);
+
+        for stack in [vec![], vec![tech("nginx", "1.99"), tech("react", "19")]] {
+            incoming.tech = stack;
+            incoming.timestamp_inferred = true;
+            super::merge_federation_items(
+                &mut items,
+                std::slice::from_ref(&incoming),
+                crate::elasticsearch::SearchSort::default(),
+                50,
+            );
+            let item = &items[0];
+            assert_eq!(item.scan_time, Some(100));
+            assert_eq!(item.service.as_deref(), Some("https"));
+            let web = item.web.as_ref().unwrap();
+            assert_eq!(web.inference_scope, "http");
+            assert_eq!(web.technologies[0].version.as_deref(), Some("1.26.2"));
+            assert_eq!(web.technologies[0].confidence, "high");
+            assert_eq!(web.technologies[1].id, "jquery");
+        }
+        let technologies = &items[0].web.as_ref().unwrap().technologies;
+        assert_eq!(technologies.len(), 3);
+        assert_eq!(technologies[2].basis, "federation");
     }
 
     #[test]

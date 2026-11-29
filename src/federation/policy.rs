@@ -4,6 +4,7 @@
 //! 数据源管凭据/代理/字段/分页。Web 与 CLI 读写同一行，乐观并发。
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 pub const NAMESPACE: &str = "federation";
 
@@ -25,6 +26,17 @@ pub enum FederationTrigger {
     /// 仅本地无结果或结果过期时触发（省额度，默认）。
     #[default]
     EmptyOrStale,
+}
+
+/// 未指定数据源时的调用方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchMode {
+    /// 先查询首选源，有可用结果即结束。
+    #[default]
+    Priority,
+    /// 对每个可用平台选择一个数据源。
+    AllPlatforms,
 }
 
 /// 入库条件（§10）。enabled 为总开关；三个条件开关对应触发时的本地状态。
@@ -57,6 +69,11 @@ pub struct FederationPolicy {
     pub enabled: bool,
     pub mode: FederationMode,
     pub trigger: FederationTrigger,
+    pub dispatch_mode: DispatchMode,
+    pub preferred_source_id: Option<Uuid>,
+    pub max_platforms_per_run: u32,
+    pub max_requests_per_run: u32,
+    pub run_timeout_seconds: u64,
     /// 本地结果过期阈值（天）：匹配端点最新 last_seen 距今超过该天数视为过期。
     pub stale_days: u32,
     /// 远端查询时间窗全局默认（天），供 window_mode=follow 的数据源使用。
@@ -77,6 +94,11 @@ impl Default for FederationPolicy {
             enabled: true,
             mode: FederationMode::Async,
             trigger: FederationTrigger::EmptyOrStale,
+            dispatch_mode: DispatchMode::Priority,
+            preferred_source_id: None,
+            max_platforms_per_run: 2,
+            max_requests_per_run: 24,
+            run_timeout_seconds: 120,
             stale_days: 60,
             query_window_days: 30,
             trigger_fields: Vec::new(),
@@ -99,6 +121,15 @@ impl FederationPolicy {
         }
         if !(5..=120).contains(&self.blocking_timeout_seconds) {
             return Err("blocking_timeout_seconds 须在 5..=120".into());
+        }
+        if !(1..=4).contains(&self.max_platforms_per_run) {
+            return Err("max_platforms_per_run 须在 1..=4".into());
+        }
+        if !(1..=200).contains(&self.max_requests_per_run) {
+            return Err("max_requests_per_run 须在 1..=200".into());
+        }
+        if !(10..=600).contains(&self.run_timeout_seconds) {
+            return Err("run_timeout_seconds 须在 10..=600".into());
         }
         if self.cooldown_seconds > 86400 {
             return Err("cooldown_seconds 不能超过 86400".into());

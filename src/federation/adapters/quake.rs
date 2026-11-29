@@ -138,7 +138,7 @@ impl FederationAdapter for Quake {
             return Err(SourceError::permanent("auth_failed"));
         }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(SourceError::transient("rate_limited"));
+            return Err(super::rate_limited(&response));
         }
         if !status.is_success() {
             return Err(SourceError::transient("transport"));
