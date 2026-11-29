@@ -135,6 +135,36 @@ fn is_api_path(path: &str) -> bool {
         || path.starts_with("/open-api/v1/")
 }
 
+fn account_action_error<'a>(
+    status: StatusCode,
+    path: &str,
+    body: &'a Value,
+) -> Option<(&'a str, &'a str)> {
+    let error = body.get("error")?;
+    let code = error.get("code")?.as_str()?;
+    let message = match (status, code) {
+        (StatusCode::FORBIDDEN, "step_up_required") => "请重新验证密码及已启用的双因素认证",
+        (StatusCode::FORBIDDEN, "verification_failed") => "密码或验证码无效",
+        (StatusCode::FORBIDDEN, "session_ineligible") => "当前会话不可用于此操作",
+        (StatusCode::TOO_MANY_REQUESTS, "verification_rate_limited") => {
+            "验证次数过多，请一分钟后重试"
+        }
+        (StatusCode::CONFLICT, "username_taken") if path == "/api/userinfo/update" => {
+            "该登录名已被使用"
+        }
+        (StatusCode::UNPROCESSABLE_ENTITY, "invalid_parameter")
+            if matches!(
+                path,
+                "/api/userinfo/update" | "/api/user/security/verify" | "/api/access/verify"
+            ) =>
+        {
+            error.get("message")?.as_str()?
+        }
+        _ => return None,
+    };
+    Some((code, message))
+}
+
 fn normalize_error_body(
     status: StatusCode,
     path: &str,
@@ -221,6 +251,15 @@ fn normalize_error_body(
         }
     })
     .flatten();
+    let account_error = parsed
+        .as_ref()
+        .and_then(|body| account_action_error(status, path, body))
+        .map(|(code, message)| (code.to_owned(), bound_public_message(message)));
+    let public_error = verification_error.or(statistics_error).or_else(|| {
+        account_error
+            .as_ref()
+            .map(|(code, message)| (code.as_str(), message.as_str()))
+    });
 
     let mut body = if status.is_server_error() && !maintenance {
         Map::new()
@@ -240,8 +279,7 @@ fn normalize_error_body(
     body.insert(
         "code".to_owned(),
         Value::String(
-            verification_error
-                .or(statistics_error)
+            public_error
                 .map(|(code, _)| code)
                 .or_else(|| {
                     body.get("code")
@@ -255,7 +293,7 @@ fn normalize_error_body(
 
     let message = if totp_required {
         "请验证 2FA 验证码".to_owned()
-    } else if let Some((_, message)) = verification_error.or(statistics_error) {
+    } else if let Some((_, message)) = public_error {
         message.to_owned()
     } else if maintenance {
         "系统维护中，请稍后重试".to_owned()
@@ -271,6 +309,13 @@ fn normalize_error_body(
             .unwrap_or_else(|| default_message(status).to_owned())
     };
     body.insert("message".to_owned(), Value::String(message));
+    if let Some((code, message)) = account_error {
+        // Older consoles look for the challenge inside this object.
+        body.insert(
+            "error".to_owned(),
+            json!({"code": code, "message": message}),
+        );
+    }
     body.insert(
         "request_id".to_owned(),
         Value::String(request_id.to_string()),
@@ -370,6 +415,43 @@ mod tests {
         assert!(value.get("detail").is_none());
         assert!(!value.to_string().contains("secret"));
         assert!(!value.to_string().contains("42P01"));
+    }
+
+    #[test]
+    fn recognized_account_errors_preserve_only_public_fields() {
+        for (status, code, message) in [
+            (
+                StatusCode::FORBIDDEN,
+                "verification_failed",
+                "密码或验证码无效",
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "verification_rate_limited",
+                "验证次数过多，请一分钟后重试",
+            ),
+        ] {
+            let value = normalize(
+                status,
+                json!({"error": {"code": code, "message": "private", "detail": "private"}}),
+            );
+            assert_eq!(value["code"], code);
+            assert_eq!(value["message"], message);
+            assert_eq!(value["error"], json!({"code": code, "message": message}));
+            assert!(!value.to_string().contains("private"));
+        }
+        for (status, internal, public) in [
+            (StatusCode::FORBIDDEN, "scope_denied", "access_denied"),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "step_up_required",
+                "internal_server_error",
+            ),
+        ] {
+            let value = normalize(status, json!({"error": {"code": internal}}));
+            assert_eq!(value["code"], public);
+            assert!(value.get("error").is_none());
+        }
     }
 
     #[test]

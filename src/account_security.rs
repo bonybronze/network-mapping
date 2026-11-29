@@ -467,6 +467,81 @@ mod tests {
         }
     }
 
+    #[actix_web::test]
+    #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+    async fn administrator_can_verify_and_save_profile_through_http_middleware() {
+        use actix_web::{App, cookie::Cookie, test, web};
+
+        let (pool, schema, user, key) = database().await;
+        pool.get()
+            .await
+            .unwrap()
+            .execute("UPDATE users SET role=1 WHERE id=$1", &[&user.id])
+            .await
+            .unwrap();
+        make_session(&pool, user.id, "admin-session", true).await;
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(pool.clone()))
+                .app_data(web::Data::new(crate::config::ServerConfig {
+                    host: "127.0.0.1".into(),
+                    port: 0,
+                    encrypt_key: key,
+                    max_body_size: crate::config::default_max_body_size(),
+                }))
+                .wrap(crate::middlewares::csrfmiddleware::CsrfMiddleware)
+                .wrap(crate::middlewares::smiddleware::AuthMiddleware)
+                .wrap(crate::api_response::ApiErrorMiddleware)
+                .service(crate::handlers::user::update_user_info_h)
+                .service(crate::handlers::user::verify_account_action),
+        )
+        .await;
+        let request = |path: &str, input| {
+            test::TestRequest::post()
+                .uri(path)
+                .cookie(Cookie::new("session", "admin-session"))
+                .insert_header(("X-CSRF-Token", "admin-session"))
+                .set_json(input)
+                .to_request()
+        };
+        let update = || {
+            request(
+                "/api/userinfo/update",
+                json!({"username": "admin.updated", "email": "new@example.test"}),
+            )
+        };
+        let challenge = test::call_service(&app, update()).await;
+        assert_eq!(challenge.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value = test::read_body_json(challenge).await;
+        assert_eq!(body["code"], "step_up_required");
+        assert_eq!(body["error"]["code"], "step_up_required");
+
+        let verification = test::call_service(
+            &app,
+            request(
+                "/api/user/security/verify",
+                json!({"purpose": "profile_update", "password": PASSWORD}),
+            ),
+        )
+        .await;
+        assert_eq!(verification.status(), StatusCode::OK);
+        assert_eq!(
+            test::call_service(&app, update()).await.status(),
+            StatusCode::OK
+        );
+
+        let row = pool
+            .get()
+            .await
+            .unwrap()
+            .query_one("SELECT username,email FROM users WHERE id=$1", &[&user.id])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, &str>("username"), "admin.updated");
+        assert_eq!(row.get::<_, &str>("email"), "new@example.test");
+        cleanup(pool, &schema).await;
+    }
+
     #[tokio::test]
     #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
     async fn profile_proof_is_session_and_purpose_bound_and_changes_are_audited() {

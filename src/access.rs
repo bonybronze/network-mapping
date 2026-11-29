@@ -233,7 +233,11 @@ impl Access {
 
     pub(crate) fn allows(&self, permission: Permission) -> bool {
         self.role == ADMIN
-            || (self.legacy_user() && permission.grantable_to(USER))
+            || (self.legacy_user()
+                && matches!(
+                    permission,
+                    Permission::ReadResults | Permission::CancelScan | Permission::ExportResults
+                ))
             || (permission.grantable_to(self.role)
                 && self.policy.as_ref().is_some_and(|p| {
                     p.expires_at.is_none_or(|at| at > Utc::now())
@@ -304,7 +308,7 @@ impl Access {
                 && (path == "/api/audit/events"
                     || resource_route(path, "/api/audit/events/", ""))
                 && self.allows(ReadAudit))
-                || (*method == Method::POST
+                || (matches!(*method, Method::GET | Method::POST)
                     && path == "/api/audit/export"
                     && self.allows(ExportAudit))
                 || (*method == Method::POST
@@ -529,6 +533,12 @@ mod tests {
             policy: None,
         };
         let scoped = scoped(USER, vec![Permission::CreateScan, Permission::RetryScan]);
+        for permission in [Permission::CreateScan, Permission::RetryScan] {
+            assert!(!legacy.allows(permission));
+            assert!(scoped.allows(permission));
+        }
+        assert!(legacy.allows(Permission::ReadResults));
+        assert!(legacy.allows_automatic_scan());
         let retry = format!("/api/task/{}/retry", Uuid::new_v4());
         for path in ["/api/task/create", "/api/task/create-dns", retry.as_str()] {
             assert!(!legacy.allows_route(&Method::POST, path));
@@ -589,6 +599,22 @@ mod tests {
             Some(Utc::now() - chrono::TimeDelta::seconds(1));
         assert!(!auditor.allows_route(&Method::GET, "/api/audit/events"));
         assert!(auditor.allows_route(&Method::POST, "/api/user/password/update"));
+    }
+
+    #[test]
+    fn both_audit_export_methods_require_an_active_export_grant() {
+        use Permission::*;
+        let reader = scoped(AUDITOR, vec![ReadAudit]);
+        let mut exporter = scoped(AUDITOR, vec![ReadAudit, ExportAudit]);
+        let export = "/api/audit/export";
+        for method in [Method::GET, Method::POST] {
+            assert!(!reader.allows_route(&method, export));
+            assert!(exporter.allows_route(&method, export));
+        }
+        assert!(!exporter.allows_route(&Method::PUT, export));
+        exporter.policy.as_mut().unwrap().expires_at = Some(Utc::now());
+        assert!(!exporter.allows_route(&Method::GET, export));
+        assert!(!exporter.allows_route(&Method::POST, export));
     }
 
     #[test]
@@ -772,6 +798,7 @@ mod tests {
                 .app_data(web::Data::new(pool.clone()))
                 .wrap(CsrfMiddleware)
                 .wrap(AuthMiddleware)
+                .wrap(crate::api_response::ApiErrorMiddleware)
                 .service(handlers::access::current)
                 .service(handlers::access::verify)
                 .service(handlers::access::put_user_access),
@@ -787,9 +814,12 @@ mod tests {
         };
         let denied = test::call_service(&app, web_change("reader-session", "reader-csrf")).await;
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let body: Value = test::read_body_json(denied).await;
+        assert_eq!(body["code"], "permission_denied");
         let proof_needed = test::call_service(&app, web_change("admin-session", "test-csrf")).await;
         assert_eq!(proof_needed.status(), StatusCode::FORBIDDEN);
         let body: Value = test::read_body_json(proof_needed).await;
+        assert_eq!(body["code"], "step_up_required");
         assert_eq!(body["error"]["code"], "step_up_required");
         let verified = test::call_service(
             &app,
