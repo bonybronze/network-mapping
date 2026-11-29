@@ -1,4 +1,6 @@
 //! Passive certificate discovery. Evidence stays separate from DNS observations.
+pub(crate) mod automatic;
+mod automatic_config;
 mod client;
 mod routes;
 #[cfg(test)]
@@ -18,6 +20,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+pub use automatic_config::AutomaticDomainConfig;
 pub use routes::configure;
 pub(crate) use worker::run;
 pub const MAX_NAMES: usize = 5000;

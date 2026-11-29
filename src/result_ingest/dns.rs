@@ -216,12 +216,18 @@ pub(crate) async fn save_dns_scanner_results(
         batch_index,
         is_final,
     };
-    let follow_up_enabled = task
-        .get::<_, Option<Value>>("generation_metadata")
+    let metadata: Option<Value> = task.get("generation_metadata");
+    let follow_up_enabled = metadata
         .as_ref()
         .and_then(|metadata| metadata.pointer("/dns_follow_up/enabled"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Managed DNS results feed the bounded domain scheduler after completion.
+    let managed_scan = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.pointer("/automatic_domain/rule/mode"))
+        .and_then(Value::as_str)
+        == Some("scan");
     let payload_checksum = dns_batch_payload_checksum(
         &context.execution_id,
         &upload_id,
@@ -511,7 +517,7 @@ pub(crate) async fn save_dns_scanner_results(
             .await
             .map_err(scanner_result_database_error)?;
         stage.finish(true);
-        if follow_up_enabled {
+        if follow_up_enabled && !managed_scan {
             let stage = WriteStage::new("create_dns_follow_up_tasks");
             create_dns_follow_up_tasks(
                 &transaction,

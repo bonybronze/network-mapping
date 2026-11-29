@@ -1122,6 +1122,7 @@ impl SearchGenerationConfig {
 #[serde(default)]
 pub struct AutomaticTargetConfig {
     pub search_generation: SearchGenerationConfig,
+    pub domain_discovery: crate::domain_discovery::AutomaticDomainConfig,
     pub enabled: bool,
     pub strategy: String,
     pub interval_seconds: u64,
@@ -1147,6 +1148,7 @@ impl Default for AutomaticTargetConfig {
     fn default() -> Self {
         Self {
             search_generation: SearchGenerationConfig::default(),
+            domain_discovery: Default::default(),
             enabled: false,
             strategy: "sequential_subnet".to_owned(),
             interval_seconds: 30,
@@ -1174,6 +1176,7 @@ impl Default for AutomaticTargetConfig {
 impl AutomaticTargetConfig {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.search_generation.validate()?;
+        self.domain_discovery.validate()?;
         if !matches!(
             self.strategy.as_str(),
             "sequential_subnet" | "smart_refresh"
@@ -1310,7 +1313,7 @@ fn validate_excluded_cidrs(
     Ok(())
 }
 
-fn validate_port_list(value: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn validate_port_list(value: &str) -> Result<(), Box<dyn std::error::Error>> {
     if value.is_empty() {
         return Err("automatic_target.common_ports 不能为空".into());
     }

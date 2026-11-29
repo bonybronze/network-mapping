@@ -98,6 +98,7 @@ pub struct AutomaticTargetStatus {
     common_ports: String,
     repeat_after_seconds: u64,
     families: Vec<FamilyStatus>,
+    domain_discovery: Value,
 }
 
 impl AutomaticTargetService {
@@ -238,6 +239,7 @@ impl AutomaticTargetService {
                 "SELECT COUNT(*)::BIGINT AS count FROM scan_task_execution e \
                  JOIN scan_task t ON t.id = e.task_id \
                  WHERE t.task_source = 'automatic' AND t.address_family = $1 \
+                   AND t.generation_strategy IS DISTINCT FROM 'automatic_domain' \
                    AND t.scan_profile = $2 AND e.execution_status = 'pending';",
                 &[&generator.family, &scan_profile],
             )
@@ -462,6 +464,7 @@ impl AutomaticTargetService {
                      COUNT(*) FILTER (WHERE e.execution_status = 'running')::BIGINT AS running \
                      FROM scan_task_execution e JOIN scan_task t ON t.id = e.task_id \
                      WHERE t.task_source = 'automatic' AND t.address_family = $1 \
+                       AND t.generation_strategy IS DISTINCT FROM 'automatic_domain' \
                        AND t.scan_profile = $2;",
                     &[&generator.family, &scan_profile],
                 )
@@ -509,6 +512,11 @@ impl AutomaticTargetService {
             common_ports: self.policy.common_ports.clone(),
             repeat_after_seconds: self.policy.repeat_after_seconds,
             families,
+            domain_discovery: crate::domain_discovery::automatic::status(
+                &client,
+                &self.policy.domain_discovery,
+            )
+            .await?,
         })
     }
 

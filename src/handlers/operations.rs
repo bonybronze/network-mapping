@@ -246,6 +246,13 @@ pub(crate) async fn retry_task(
     let generation_metadata: Option<Value> = source.get("generation_metadata");
     if generation_metadata
         .as_ref()
+        .is_some_and(|metadata| metadata.get("automatic_domain").is_some())
+    {
+        return HttpResponse::Forbidden()
+            .json(json!({"success":false,"message":"域名自动发现任务由原规则调度重试"}));
+    }
+    if generation_metadata
+        .as_ref()
         .and_then(|m| m.get("target_monitor"))
         .is_some()
     {

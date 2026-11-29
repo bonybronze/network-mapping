@@ -681,6 +681,14 @@ pub async fn run(args: Clis) -> io::Result<()> {
             network_proxy.clone(),
         ),
     );
+    background.spawn(
+        "automatic-domain-discovery",
+        crate::domain_discovery::automatic::run(
+            db_pool.clone(),
+            system_maintenance_state.clone(),
+            elasticsearch_service.enabled(),
+        ),
+    );
     let rate_limiter = RateLimitMiddleware::default();
     background.spawn(
         "open-api",
