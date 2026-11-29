@@ -175,6 +175,7 @@ pub struct RawPage {
 pub struct SourceError {
     pub code: &'static str,
     pub retryable: bool,
+    pub retry_after_seconds: Option<u64>,
 }
 
 impl SourceError {
@@ -182,12 +183,14 @@ impl SourceError {
         Self {
             code,
             retryable: false,
+            retry_after_seconds: None,
         }
     }
     pub const fn transient(code: &'static str) -> Self {
         Self {
             code,
             retryable: true,
+            retry_after_seconds: None,
         }
     }
 }

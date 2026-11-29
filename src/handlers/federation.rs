@@ -437,6 +437,8 @@ pub(crate) struct RunRequest {
     query: String,
     mode: Option<String>,
     source_ids: Option<Vec<Uuid>>,
+    #[serde(default)]
+    all_sources: bool,
     window_days: Option<u32>,
     /// auto/force/skip
     persist: Option<String>,
@@ -452,6 +454,9 @@ pub(crate) async fn create_run(
 ) -> impl Responder {
     if user.role != 1 {
         return forbidden();
+    }
+    if body.all_sources && body.source_ids.is_some() {
+        return bad("all_sources 与 source_ids 只能指定一个");
     }
     let query = body.query.trim().to_owned();
     if query.is_empty() || query.chars().count() > 2048 {
@@ -494,21 +499,26 @@ pub(crate) async fn create_run(
     if enabled.is_empty() {
         return bad("没有可用的启用数据源");
     }
+    if let Some(ids) = &body.source_ids
+        && ids
+            .iter()
+            .any(|id| !enabled.iter().any(|source| source.id == *id))
+    {
+        return bad("指定的数据源不存在或未启用");
+    }
+    let selected_sources = (body.all_sources || body.source_ids.is_some())
+        .then(|| enabled.iter().map(|source| source.id).collect());
     let resolved: Vec<(Uuid, Option<u32>)> = enabled
         .iter()
         .map(|s| (s.id, executor::resolve_source_window(s, window_days)))
         .collect();
     let query_hash = executor::compute_query_hash(&query, &resolved, 100, 0);
-    // 手动提交与搜索触发共用并发上限，避免绕过 max_concurrent_runs。
-    if let Ok(active) = storage::count_active_runs(&service.pool).await
-        && active >= i64::from(policy.max_concurrent_runs)
-    {
-        return HttpResponse::TooManyRequests()
-            .json(json!({"success": false, "message": "并发联测 run 已达上限，请稍后再试"}));
-    }
+    let at_capacity = || {
+        HttpResponse::TooManyRequests()
+            .json(json!({"success": false, "message": "并发联测 run 已达上限，请稍后再试"}))
+    };
     let Ok(run_permit) = service.run_gate.clone().try_acquire_owned() else {
-        return HttpResponse::TooManyRequests()
-            .json(json!({"success": false, "message": "并发联测 run 已达上限，请稍后再试"}));
+        return at_capacity();
     };
     let worker_id = Uuid::new_v4();
     let run = match storage::create_run(
@@ -521,7 +531,7 @@ pub(crate) async fn create_run(
             requested_by: user.id,
             window_days,
             local_state: "unknown",
-            selected_sources: body.source_ids.clone(),
+            selected_sources,
             local_limit: 100,
             local_offset: 0,
             persist_override,
@@ -529,10 +539,12 @@ pub(crate) async fn create_run(
             worker_id: Some(worker_id),
             lease_ms: service.config.lease_seconds as i64 * 1000,
         },
+        policy.max_concurrent_runs,
     )
     .await
     {
-        Ok(run) => run,
+        Ok(Some(run)) => run,
+        Ok(None) => return at_capacity(),
         Err(error) => return server_error(error.to_string()),
     };
     audit(
@@ -566,6 +578,7 @@ pub(crate) async fn create_run(
             let _ = storage::finish_run(
                 &services.pool,
                 run_id,
+                worker_id,
                 "failed",
                 &json!([]),
                 0,

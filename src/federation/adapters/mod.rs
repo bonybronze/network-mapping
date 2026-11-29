@@ -146,6 +146,24 @@ pub fn http_client(proxy: &ProxyConfig, timeout: Duration) -> Result<reqwest::Cl
         .map_err(|_| SourceError::permanent("proxy_invalid"))
 }
 
+pub(super) fn rate_limited(response: &reqwest::Response) -> SourceError {
+    let retry_after_seconds = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value.parse::<u64>().ok().or_else(|| {
+                chrono::DateTime::parse_from_rfc2822(value)
+                    .ok()
+                    .map(|date| (date.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64)
+            })
+        });
+    SourceError {
+        retry_after_seconds,
+        ..SourceError::transient("rate_limited")
+    }
+}
+
 /// 读取响应体（限长）并解析 JSON。
 pub async fn response_json(response: reqwest::Response) -> Result<Value, SourceError> {
     let bytes = response

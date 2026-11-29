@@ -20,10 +20,21 @@ pub(super) fn service_observation_reference(
     let Some(key) = observation.get("observation_key").and_then(Value::as_str) else {
         return Value::Null;
     };
-    json!({
-        "id": sha256_hex(format!("{}\0{key}", context.execution_id).as_bytes()),
-        "observed_at": at
-    })
+    let id = sha256_hex(format!("{}\0{key}", context.execution_id).as_bytes());
+    service_evidence_reference(context, &id, at, None)
+}
+
+pub(super) fn service_evidence_reference(
+    context: &ScanBatchContext,
+    id: &str,
+    at: i64,
+    index: Option<&str>,
+) -> Value {
+    let mut reference = json!({"id": id, "observed_at": at, "task_source": context.task_source});
+    if let Some(index) = index {
+        reference["index"] = json!(index);
+    }
+    reference
 }
 
 const UPDATE_OS: &str = r#"
@@ -223,7 +234,8 @@ impl ElasticsearchService {
             for item in &mut os.evidence {
                 item.scanner_id = Some(job.context.scanner_id.clone());
             }
-            let params = json!({"reference":{"id":id,"index":index,"observed_at":at},"execution_id":job.context.execution_id,"user_id":job.context.user_id,"observed_at":at,"service":service,"banner":banner,"revision":RULESET_REVISION,"os":os});
+            let reference = service_evidence_reference(&job.context, id, at, Some(index));
+            let params = json!({"reference":reference,"execution_id":job.context.execution_id,"user_id":job.context.user_id,"observed_at":at,"service":service,"banner":banner,"revision":RULESET_REVISION,"os":os});
             let mut targets = vec![(
                 self.inner.config.execution_endpoint_index.as_str(),
                 sha256_hex(

@@ -130,7 +130,9 @@ pub async fn prepare(
     if !service.config.enabled || user_role != 1 {
         return Prepared::NotTriggered;
     }
-    let policy = service.policy.get().await.value;
+    let policy_snapshot = service.policy.get().await;
+    let policy_revision = policy_snapshot.revision;
+    let policy = policy_snapshot.value;
     if !policy.enabled || !fields_match(&policy, query) {
         return Prepared::NotTriggered;
     }
@@ -172,9 +174,16 @@ pub async fn prepare(
             )
         })
         .collect();
-    let query_hash = executor::compute_query_hash(query, &resolved, limit, offset);
+    let query_hash = executor::compute_query_hash_for_search(
+        query,
+        &resolved,
+        limit,
+        offset,
+        &enabled,
+        policy_revision,
+    );
 
-    // 在途去重 → 冷却复用 → 并发上限。
+    // 在途去重 → 冷却复用 → 创建时检查并发上限。
     if let Ok(Some(running)) = storage::running_run_by_hash(&service.pool, &query_hash).await {
         return Prepared::Attached { run_id: running.id };
     }
@@ -187,17 +196,12 @@ pub async fn prepare(
             records: records_from_run(&recent),
         };
     }
-    if let Ok(active) = storage::count_active_runs(&service.pool).await
-        && active >= i64::from(policy.max_concurrent_runs)
-    {
-        return Prepared::NotTriggered;
-    }
     let Ok(permit) = service.run_gate.clone().try_acquire_owned() else {
         return Prepared::NotTriggered;
     };
 
     let worker_id = Uuid::new_v4();
-    let run = match storage::create_run(
+    let run = match storage::create_search_run(
         &service.pool,
         storage::NewRun {
             query_text: query,
@@ -218,10 +222,22 @@ pub async fn prepare(
             worker_id: Some(worker_id),
             lease_ms: service.config.lease_seconds as i64 * 1000,
         },
+        policy.cooldown_seconds,
+        policy.max_concurrent_runs,
     )
     .await
     {
-        Ok(run) => run,
+        Ok(Some((run, true))) => run,
+        Ok(Some((run, false))) if matches!(run.status.as_str(), "pending" | "running") => {
+            return Prepared::Attached { run_id: run.id };
+        }
+        Ok(Some((run, false))) => {
+            return Prepared::Cached {
+                run_id: run.id,
+                records: records_from_run(&run),
+            };
+        }
+        Ok(None) => return Prepared::NotTriggered,
         Err(error) => {
             tracing::warn!(event = "FederationRunCreateFailed", %error, "创建联测 run 失败");
             return Prepared::NotTriggered;
@@ -238,6 +254,7 @@ pub async fn prepare(
             let _ = storage::finish_run(
                 &services.pool,
                 run_id,
+                worker_id,
                 "failed",
                 &serde_json::json!([]),
                 0,

@@ -3,7 +3,7 @@
 //! 凭据加密复用 `crate::notification::{encrypt, decrypt}`（AES-GCM，配置 encrypt_key）；
 //! API/CLI 永不回显明文。run 租约认领与 data_import 同款（FOR UPDATE SKIP LOCKED）。
 
-use deadpool_postgres::Pool;
+use deadpool_postgres::{GenericClient, Pool};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -550,7 +550,81 @@ pub struct NewRun<'a> {
     pub lease_ms: i64,
 }
 
-pub async fn create_run(pool: &Pool, new: NewRun<'_>) -> Result<Run> {
+pub async fn create_run(
+    pool: &Pool,
+    new: NewRun<'_>,
+    max_concurrent_runs: u32,
+) -> Result<Option<Run>> {
+    let mut client = pool.get().await?;
+    let transaction = client.transaction().await?;
+    let run = insert_run_below_limit(&transaction, new, max_concurrent_runs).await?;
+    transaction.commit().await?;
+    Ok(run)
+}
+
+/// 查找可复用任务和创建任务使用同一个查询键事务锁。
+pub async fn create_search_run(
+    pool: &Pool,
+    new: NewRun<'_>,
+    cooldown_seconds: u64,
+    max_concurrent_runs: u32,
+) -> Result<Option<(Run, bool)>> {
+    let mut client = pool.get().await?;
+    let transaction = client.transaction().await?;
+    transaction
+        .query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended('federation_run:' || $1, 0))",
+            &[&new.query_hash],
+        )
+        .await?;
+    let existing = transaction
+        .query_opt(
+            &format!(
+                "SELECT {RUN_COLS} FROM federation_run
+            WHERE query_hash=$1 AND (
+                status IN ('pending','running') OR
+                (status IN ('completed','partial')
+                 AND finished_at > NOW() - ($2::BIGINT * INTERVAL '1 second'))
+            )
+            ORDER BY (status IN ('pending','running')) DESC, created_at DESC LIMIT 1"
+            ),
+            &[&new.query_hash, &(cooldown_seconds as i64)],
+        )
+        .await?;
+    let result = if let Some(row) = existing {
+        Some((row_to_run(&row), false))
+    } else {
+        insert_run_below_limit(&transaction, new, max_concurrent_runs)
+            .await?
+            .map(|run| (run, true))
+    };
+    transaction.commit().await?;
+    Ok(result)
+}
+
+async fn insert_run_below_limit(
+    transaction: &deadpool_postgres::Transaction<'_>,
+    new: NewRun<'_>,
+    max_concurrent_runs: u32,
+) -> Result<Option<Run>> {
+    // 查询键不同的搜索与手动联测也共享同一个并发上限。
+    transaction
+        .query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended('federation_run_admission', 0))",
+            &[],
+        )
+        .await?;
+    let active: i64 = transaction
+        .query_one(
+            "SELECT COUNT(*) FROM federation_run WHERE status IN ('pending','running')",
+            &[],
+        )
+        .await?
+        .get(0);
+    if active >= i64::from(max_concurrent_runs) {
+        return Ok(None);
+    }
+
     let id = Uuid::now_v7();
     let now_ms = chrono::Utc::now().timestamp_millis();
     let lease = new.worker_id.map(|_| now_ms + new.lease_ms);
@@ -559,10 +633,7 @@ pub async fn create_run(pool: &Pool, new: NewRun<'_>) -> Result<Run> {
         .as_ref()
         .map(serde_json::to_value)
         .transpose()?;
-    let row = pool
-        .get()
-        .await?
-        .query_one(
+    let row = transaction.query_one(
             &format!(
                 "INSERT INTO federation_run (id, query_text, query_hash, trigger, mode, status, \
                  requested_by, window_days, local_state, selected_sources, local_limit, local_offset, \
@@ -589,7 +660,7 @@ pub async fn create_run(pool: &Pool, new: NewRun<'_>) -> Result<Run> {
             ],
         )
         .await?;
-    Ok(row_to_run(&row))
+    Ok(Some(row_to_run(&row)))
 }
 
 pub async fn get_run(pool: &Pool, id: Uuid) -> Result<Option<Run>> {
@@ -668,28 +739,67 @@ pub async fn claim_next(pool: &Pool, worker_id: Uuid, lease_ms: i64) -> Result<O
     Ok(row.as_ref().map(row_to_run))
 }
 
-pub async fn renew_lease(pool: &Pool, id: Uuid, worker_id: Uuid, lease_ms: i64) -> Result<()> {
+pub async fn renew_lease(pool: &Pool, id: Uuid, worker_id: Uuid, lease_ms: i64) -> Result<bool> {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    pool.get()
+    let affected = pool
+        .get()
         .await?
         .execute(
-            "UPDATE federation_run SET lease_expires_at=$1 WHERE id=$2 AND worker_id=$3 AND status='running'",
-            &[&(now_ms + lease_ms), &id, &worker_id],
+            "UPDATE federation_run SET lease_expires_at=$1
+             WHERE id=$2 AND worker_id=$3 AND status='running' AND lease_expires_at > $4",
+            &[&(now_ms + lease_ms), &id, &worker_id, &now_ms],
         )
         .await?;
-    Ok(())
+    Ok(affected == 1)
 }
 
-pub async fn count_active_runs(pool: &Pool) -> Result<i64> {
+pub async fn owns_run(pool: &Pool, id: Uuid, worker_id: Uuid) -> Result<bool> {
     Ok(pool
         .get()
         .await?
         .query_one(
-            "SELECT COUNT(*)::BIGINT FROM federation_run WHERE status IN ('pending','running')",
-            &[],
+            "SELECT EXISTS (SELECT 1 FROM federation_run WHERE id=$1 AND worker_id=$2
+         AND status='running' AND lease_expires_at > $3)",
+            &[&id, &worker_id, &chrono::Utc::now().timestamp_millis()],
         )
         .await?
         .get(0))
+}
+
+/// 单次供应商搜索在所有服务实例上共享一条租约。超时租约可在进程退出后自动回收。
+pub async fn try_acquire_platform(
+    pool: &Pool,
+    kind: SourceKind,
+    token: Uuid,
+    lease_ms: i64,
+    interval_ms: i64,
+) -> Result<bool> {
+    let affected = pool.get().await?.execute(
+        "INSERT INTO federation_platform_request (kind, token, lease_expires_at, next_request_at)
+         VALUES ($1, $2, NOW() + ($3::BIGINT * INTERVAL '1 millisecond'),
+             NOW() + ($4::BIGINT * INTERVAL '1 millisecond'))
+         ON CONFLICT (kind) DO UPDATE SET token=EXCLUDED.token,
+             lease_expires_at=EXCLUDED.lease_expires_at, next_request_at=EXCLUDED.next_request_at
+         WHERE federation_platform_request.lease_expires_at <= NOW()
+           AND federation_platform_request.next_request_at <= NOW()",
+        &[&kind.as_str(), &token, &lease_ms, &interval_ms],
+    ).await?;
+    Ok(affected == 1)
+}
+
+pub async fn release_platform(
+    pool: &Pool,
+    kind: SourceKind,
+    token: Uuid,
+    cooldown_ms: i64,
+) -> Result<()> {
+    pool.get().await?.execute(
+        "UPDATE federation_platform_request SET token=NULL, lease_expires_at=NOW(),
+             next_request_at=GREATEST(next_request_at, NOW() + ($3::BIGINT * INTERVAL '1 millisecond'))
+         WHERE kind=$1 AND token=$2",
+        &[&kind.as_str(), &token, &cooldown_ms],
+    ).await?;
+    Ok(())
 }
 
 /// 冷却窗口内最近终态 run（复用 result_cache）。
@@ -735,6 +845,7 @@ pub async fn running_run_by_hash(pool: &Pool, query_hash: &str) -> Result<Option
 pub async fn finish_run(
     pool: &Pool,
     id: Uuid,
+    worker_id: Uuid,
     status: &str,
     sources: &Value,
     total_fetched: i32,
@@ -750,7 +861,7 @@ pub async fn finish_run(
             "UPDATE federation_run SET status=$1, sources=$2, total_fetched=$3, total_merged=$4, \
              total_persisted=$5, result_cache=$6, persist_decision=$7, error_message=$8, \
              finished_at=NOW(), lease_expires_at=NULL \
-             WHERE id=$9 AND status IN ('pending','running')",
+             WHERE id=$9 AND worker_id=$10 AND status='running' AND lease_expires_at > $11",
             &[
                 &status,
                 sources,
@@ -761,28 +872,40 @@ pub async fn finish_run(
                 &persist_decision,
                 &error_message,
                 &id,
+                &worker_id,
+                &chrono::Utc::now().timestamp_millis(),
             ],
         )
         .await?;
     Ok(())
 }
 
-/// 入库链接（scan_task/execution/upload），入库成功后记录。
-pub async fn link_scan_task(
+/// 入库前保存固定结果；租约接管后可继续写入同一上传。
+pub async fn checkpoint_persistence(
     pool: &Pool,
     id: Uuid,
-    scan_task_id: i32,
-    execution_id: i32,
-    upload_id: Uuid,
-) -> Result<()> {
-    pool.get()
+    worker_id: Uuid,
+    sources: &Value,
+    cache: &Value,
+    decision: &Value,
+) -> Result<bool> {
+    let affected = pool
+        .get()
         .await?
         .execute(
-            "UPDATE federation_run SET scan_task_id=$1, execution_id=$2, upload_id=$3 WHERE id=$4",
-            &[&scan_task_id, &execution_id, &upload_id, &id],
+            "UPDATE federation_run SET sources=$3, result_cache=$4, persist_decision=$5
+         WHERE id=$1 AND worker_id=$2 AND status='running' AND lease_expires_at > $6",
+            &[
+                &id,
+                &worker_id,
+                sources,
+                cache,
+                decision,
+                &chrono::Utc::now().timestamp_millis(),
+            ],
         )
         .await?;
-    Ok(())
+    Ok(affected == 1)
 }
 
 pub async fn cancel_run(pool: &Pool, id: Uuid) -> std::result::Result<(), StorageError> {

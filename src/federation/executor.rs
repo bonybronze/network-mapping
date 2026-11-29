@@ -3,11 +3,13 @@
 //! 流程：翻译 AST → 每源并发拉取（限速/重试/会员降级）→ 归一化 + 残余过滤
 //! → 跨源聚合去重（新者胜 + COALESCE + tech 并集）→ 入库决策 → ingest 写入。
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{LazyLock, Mutex};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use deadpool_postgres::Pool;
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -15,9 +17,10 @@ use crate::dns_follow_up::DnsFollowUpConfig;
 use crate::elasticsearch::ElasticsearchService;
 use crate::federation::adapters::{self, Adapter, SearchRequest};
 use crate::federation::model::{
-    FieldSelection, NormalizedRecord, PageRequest, PaginationMode, SourceKind, WindowMode,
+    FieldSelection, NormalizedRecord, PageRequest, PaginationMode, SourceError, SourceKind,
+    WindowMode,
 };
-use crate::federation::policy::FederationPolicy;
+use crate::federation::policy::{DispatchMode, FederationPolicy};
 use crate::federation::storage::{self, Run, Source};
 use crate::federation::translate::{self, PlatformQuery};
 use crate::federation::{FederationConfig, ingest};
@@ -28,29 +31,90 @@ use crate::outbound_proxy::{ProxyConfig, ProxyMode};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// 跨并发 run 共享的每源限速槽（source id → 下次可请求时刻）。
-static SOURCE_SLOTS: LazyLock<Mutex<HashMap<Uuid, Instant>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn reserve_source_slot(source_id: Uuid, interval: Duration) -> Instant {
-    let mut slots = SOURCE_SLOTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let now = Instant::now();
-    let slot = slots
-        .get(&source_id)
-        .copied()
-        .map_or(now, |next| next.max(now));
-    slots.insert(source_id, slot + interval);
-    slot
+struct RunControl<'a> {
+    pool: &'a Pool,
+    run_id: Uuid,
+    worker_id: Uuid,
+    deadline: tokio::time::Instant,
+    remaining: AtomicU32,
 }
 
-/// 同一数据源在多个并发 run 之间也必须满足 1/QPS，避免同时打满平台限速。
-async fn wait_for_source_slot(source_id: Uuid, interval: Duration) {
-    let slot = reserve_source_slot(source_id, interval);
-    let delay = slot.saturating_duration_since(Instant::now());
-    if !delay.is_zero() {
-        tokio::time::sleep(delay).await;
+impl RunControl<'_> {
+    async fn owns_run(&self) -> Result<bool> {
+        storage::owns_run(self.pool, self.run_id, self.worker_id).await
+    }
+
+    async fn request<T>(
+        &self,
+        source: &Source,
+        request: impl Future<Output = std::result::Result<T, SourceError>>,
+    ) -> std::result::Result<std::result::Result<T, SourceError>, &'static str> {
+        let token = Uuid::new_v4();
+        let lease_ms = i64::from(source.timeout_seconds + 5) * 1000;
+        let interval_ms = (1000.0 / source.rate_limit_qps.max(0.01)).ceil() as i64;
+        let wait = async {
+            loop {
+                if self.remaining.load(Ordering::Relaxed) == 0 {
+                    return Err("request_budget_exhausted");
+                }
+                if !self.owns_run().await.map_err(|_| "scheduler_unavailable")? {
+                    return Err("run_inactive");
+                }
+                if storage::try_acquire_platform(
+                    self.pool,
+                    source.kind,
+                    token,
+                    lease_ms,
+                    interval_ms,
+                )
+                .await
+                .map_err(|_| "scheduler_unavailable")?
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        tokio::time::timeout_at(self.deadline, wait)
+            .await
+            .map_err(|_| "run_timeout")??;
+
+        let outcome = async {
+            if !self.owns_run().await.map_err(|_| "scheduler_unavailable")? {
+                return Err("run_inactive");
+            }
+            if tokio::time::Instant::now() >= self.deadline {
+                return Err("run_timeout");
+            }
+            self.remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .map_err(|_| "request_budget_exhausted")?;
+            Ok(tokio::time::timeout_at(self.deadline, request)
+                .await
+                .unwrap_or_else(|_| Err(SourceError::permanent("run_timeout"))))
+        }
+        .await;
+
+        let cooldown_ms = match &outcome {
+            Ok(Err(error)) if error.code == "rate_limited" => {
+                let default = if source.kind == SourceKind::Quake {
+                    15
+                } else {
+                    4
+                };
+                error.retry_after_seconds.unwrap_or(default).min(86_400) as i64 * 1000
+            }
+            _ => 0,
+        };
+        // 释放失败时，由有期限的平台租约自动恢复。
+        if let Err(error) =
+            storage::release_platform(self.pool, source.kind, token, cooldown_ms).await
+        {
+            tracing::warn!(event = "FederationPlatformReleaseFailed", kind = source.kind.as_str(), %error);
+        }
+        outcome
     }
 }
 
@@ -89,6 +153,24 @@ pub fn compute_query_hash(
     payload.push_str(&windows.join(","));
     let digest = openssl::sha::sha256(payload.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 搜索复用键还绑定数据源配置与策略修订。
+pub fn compute_query_hash_for_search(
+    query: &str,
+    windows: &[(Uuid, Option<u32>)],
+    limit: u32,
+    offset: u32,
+    sources: &[Source],
+    policy_revision: i64,
+) -> String {
+    let mut versions: Vec<_> = sources
+        .iter()
+        .map(|source| (source.id, source.revision))
+        .collect();
+    versions.sort_unstable();
+    let plan_query = format!("{}\u{1}{policy_revision}\u{1}{versions:?}", query.trim());
+    compute_query_hash(&plan_query, windows, limit, offset)
 }
 
 /// 每源时间窗解析（§8.6）：custom > none > follow(run 级)。
@@ -219,18 +301,47 @@ fn union_sources(target: &mut NormalizedRecord, other: &NormalizedRecord) {
 struct SourceOutcome {
     detail: Value,
     records: Vec<NormalizedRecord>,
-    completed: bool,
+}
+
+impl SourceOutcome {
+    fn status(&self) -> &str {
+        self.detail["status"].as_str().unwrap_or("error")
+    }
+
+    fn error_code(&self) -> Option<&str> {
+        self.detail["error_code"].as_str()
+    }
+
+    fn can_try_other_source(&self) -> bool {
+        self.status() == "unsupported"
+            || (self.status() == "error"
+                && self.error_code().is_some_and(|code| {
+                    matches!(
+                        code,
+                        "credential_missing" | "auth_failed" | "quota_exhausted"
+                    ) || code.starts_with("proxy_")
+                }))
+    }
+}
+
+fn skipped(source: &Source, reason: &str) -> SourceOutcome {
+    SourceOutcome {
+        detail: json!({
+            "source_id": source.id, "name": source.name, "kind": source.kind.as_str(), "status": "skipped",
+            "reason": reason, "fetched": 0, "normalized": 0, "pages": 0, "requests": 0,
+        }),
+        records: Vec::new(),
+    }
 }
 
 fn error_detail(source: &Source, code: &str, started: Instant) -> SourceOutcome {
     SourceOutcome {
         detail: json!({
-            "source_id": source.id, "kind": source.kind.as_str(), "status": "error",
+            "source_id": source.id, "name": source.name, "kind": source.kind.as_str(), "status": "error",
             "error_code": code, "duration_ms": started.elapsed().as_millis() as i64,
-            "fetched": 0, "normalized": 0, "filtered_out": 0, "pages": 0,
+            "fetched": 0, "normalized": 0, "filtered_out": 0, "pages": 0, "requests": 0,
         }),
         records: Vec::new(),
-        completed: false,
     }
 }
 
@@ -330,7 +441,7 @@ async fn run_source(
     run: &Run,
     policy: &FederationPolicy,
     expr: &Expr,
-    worker_id: Uuid,
+    control: &RunControl<'_>,
 ) -> SourceOutcome {
     let started = Instant::now();
     let adapter = Adapter::for_kind(source.kind);
@@ -343,12 +454,11 @@ async fn run_source(
         Err(reason) => {
             return SourceOutcome {
                 detail: json!({
-                    "source_id": source.id, "kind": source.kind.as_str(), "status": "unsupported",
+                    "source_id": source.id, "name": source.name, "kind": source.kind.as_str(), "status": "unsupported",
                     "reason": reason, "duration_ms": started.elapsed().as_millis() as i64,
-                    "fetched": 0, "normalized": 0, "filtered_out": 0, "pages": 0,
+                    "fetched": 0, "normalized": 0, "filtered_out": 0, "pages": 0, "requests": 0,
                 }),
                 records: Vec::new(),
-                completed: false,
             };
         }
     };
@@ -420,7 +530,8 @@ async fn run_source(
             .copied()
             .filter(|c| *c <= desired_size)
             .max()
-            .unwrap_or(1),
+            .or_else(|| choices.iter().copied().min())
+            .unwrap_or(desired_size),
         None => desired_size,
     };
     let (first_page, page_count) = match source.pagination_mode {
@@ -431,20 +542,12 @@ async fn run_source(
         }
         PaginationMode::Fixed => (0, source.max_pages),
     };
-    let (trim_leading, take_limit) = local_page_window(
-        source.pagination_mode,
-        run.local_offset,
-        run.local_limit,
-        first_page,
-        page_size,
-    );
-
-    // 6. 逐页拉取（源内串行 + QPS 限速 + 重试/降级）。
-    let interval = Duration::from_secs_f64(1.0 / source.rate_limit_qps.max(0.01));
+    // 6. 每次出站（含重试和字段降级）使用同一个平台限流与任务预算。
     let mut records = Vec::new();
     let mut fetched = 0usize;
     let mut filtered_out = 0usize;
     let mut pages_done = 0u32;
+    let mut requests = 0u32;
     let mut quota: Option<Value> = None;
     let mut prompt: Option<String> = None;
     let mut field_override: Option<Vec<String>> = None;
@@ -458,40 +561,49 @@ async fn run_source(
     } else {
         None
     };
+    let (trim_leading, take_limit) =
+        if single_ip.is_some() && source.pagination_mode == PaginationMode::FollowLocal {
+            (run.local_offset as usize, run.local_limit as usize)
+        } else {
+            local_page_window(
+                source.pagination_mode,
+                run.local_offset,
+                run.local_limit,
+                first_page,
+                page_size,
+            )
+        };
     let mut skipped = 0usize;
     let mut consumed = 0usize;
 
     'pages: for page_index in first_page..first_page + page_count {
-        // 取消检查点。
-        if let Ok(Some(current)) = storage::get_run(&services.pool, run.id).await
-            && current.status != "running"
-        {
-            break 'pages;
-        }
-        let _ = storage::renew_lease(
-            &services.pool,
-            run.id,
-            worker_id,
-            services.config.lease_seconds as i64 * 1000,
-        )
-        .await;
-        wait_for_source_slot(source.id, interval).await;
-        let request = SearchRequest {
-            query: &query,
-            page: PageRequest {
-                index: page_index,
-                size: page_size,
-            },
-            window_days: window,
-            fields: &fields,
-            single_ip: single_ip.clone(),
-            field_override: field_override.clone(),
-        };
         let mut attempt = 0u32;
         let page = loop {
-            match adapter.search(&client, &credential, &request).await {
-                Ok(page) => break page,
-                Err(error) => {
+            let request = SearchRequest {
+                query: &query,
+                page: PageRequest {
+                    index: page_index,
+                    size: page_size,
+                },
+                window_days: window,
+                fields: &fields,
+                single_ip: single_ip.clone(),
+                field_override: field_override.clone(),
+            };
+            let result = control
+                .request(source, adapter.search(&client, &credential, &request))
+                .await;
+            match result {
+                Err(reason) => {
+                    last_error = Some(reason.to_owned());
+                    break 'pages;
+                }
+                Ok(Ok(page)) => {
+                    requests += 1;
+                    break page;
+                }
+                Ok(Err(error)) => {
+                    requests += 1;
                     // 会员字段权限 → 降级重试一次。
                     if error.code == "field_permission" && !downgraded {
                         downgraded = true;
@@ -514,15 +626,9 @@ async fn run_source(
                         field_override = Some(adapters::fofa::basic_fields(&fields));
                         continue;
                     }
-                    if error.retryable && attempt < 2 {
+                    if error.retryable && error.code != "rate_limited" && attempt < 1 {
                         attempt += 1;
-                        let backoff =
-                            if source.kind == SourceKind::Quake && error.code == "rate_limited" {
-                                Duration::from_secs(15)
-                            } else {
-                                Duration::from_secs(2u64.pow(attempt))
-                            };
-                        tokio::time::sleep(backoff).await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
                     last_error = Some(error.code.to_owned());
@@ -594,17 +700,57 @@ async fn run_source(
     };
     SourceOutcome {
         detail: json!({
-            "source_id": source.id, "kind": source.kind.as_str(), "status": status,
+            "source_id": source.id, "name": source.name, "kind": source.kind.as_str(), "status": status,
             "error_code": last_error, "duration_ms": started.elapsed().as_millis() as i64,
             "fetched": fetched, "normalized": records.len(), "filtered_out": filtered_out,
-            "pages": pages_done, "platform_query": query.text,
+            "pages": pages_done, "requests": requests, "platform_query": query.text,
             "version_ignored": query.version_ignored,
             "window_days": window, "window_mode": source.window_mode, "time_filter": time_filter,
             "quota": quota, "prompt": prompt,
         }),
         records,
-        completed: status == "completed",
     }
+}
+
+/// 保持数据源配置顺序，首选源及其平台优先。
+fn group_sources(mut sources: Vec<Source>, preferred_source_id: Option<Uuid>) -> Vec<Vec<Source>> {
+    sources.sort_by_key(|source| Some(source.id) != preferred_source_id);
+    let mut groups: Vec<Vec<Source>> = Vec::new();
+    for source in sources {
+        if let Some(group) = groups.iter_mut().find(|group| group[0].kind == source.kind) {
+            group.push(source);
+        } else {
+            groups.push(vec![source]);
+        }
+    }
+    groups
+}
+
+async fn run_platform(
+    services: &Services,
+    sources: &[Source],
+    run: &Run,
+    policy: &FederationPolicy,
+    expr: &Expr,
+    control: &RunControl<'_>,
+    all_sources: bool,
+) -> Vec<SourceOutcome> {
+    let mut outcomes = Vec::with_capacity(sources.len());
+    let mut skip_reason = None;
+    for source in sources {
+        if let Some(reason) = skip_reason {
+            outcomes.push(skipped(source, reason));
+            continue;
+        }
+        let outcome = run_source(services, source, run, policy, expr, control).await;
+        if outcome.error_code() == Some("rate_limited") {
+            skip_reason = Some("platform_limited");
+        } else if !all_sources && !outcome.can_try_other_source() {
+            skip_reason = Some("platform_source_chosen");
+        }
+        outcomes.push(outcome);
+    }
+    outcomes
 }
 
 /// run 终态判定：全部源均不支持该语句时记为“未查询”（unsupported），不是执行错误。
@@ -626,13 +772,51 @@ fn run_status(
     }
 }
 
-/// 执行一个 run（调用方已置 running + 租约）。
+/// 等待平台、HTTP、分页和入库期间续租，失去执行权时停止。
 pub async fn execute_run(
     services: &Services,
     run: &Run,
     worker_id: Uuid,
     policy: &FederationPolicy,
 ) -> Result<()> {
+    let lease_ms = services.config.lease_seconds as i64 * 1000;
+    if !storage::renew_lease(&services.pool, run.id, worker_id, lease_ms).await? {
+        return Ok(());
+    }
+    let control = RunControl {
+        pool: &services.pool,
+        run_id: run.id,
+        worker_id,
+        deadline: tokio::time::Instant::now() + Duration::from_secs(policy.run_timeout_seconds),
+        remaining: AtomicU32::new(policy.max_requests_per_run),
+    };
+    let execution = execute_owned_run(services, run, policy, &control);
+    tokio::pin!(execution);
+    let heartbeat = Duration::from_secs((services.config.lease_seconds / 3).clamp(1, 5));
+    loop {
+        tokio::select! {
+            result = &mut execution => return result,
+            () = tokio::time::sleep(heartbeat) => {
+                if !storage::renew_lease(&services.pool, run.id, worker_id, lease_ms).await? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+async fn execute_owned_run(
+    services: &Services,
+    run: &Run,
+    policy: &FederationPolicy,
+    control: &RunControl<'_>,
+) -> Result<()> {
+    let worker_id = control.worker_id;
+    if let (Some(cache), Some(decision)) = (&run.result_cache, &run.persist_decision)
+        && decision["enabled"] == true
+    {
+        return finish_owned_run(services, run, control, &run.sources, cache, decision).await;
+    }
     let sources = storage::list_sources(&services.pool).await?;
     let selected: Vec<Source> = sources
         .into_iter()
@@ -647,6 +831,7 @@ pub async fn execute_run(
         storage::finish_run(
             &services.pool,
             run.id,
+            worker_id,
             "failed",
             &json!([]),
             0,
@@ -665,6 +850,7 @@ pub async fn execute_run(
             storage::finish_run(
                 &services.pool,
                 run.id,
+                worker_id,
                 "failed",
                 &json!([]),
                 0,
@@ -679,51 +865,112 @@ pub async fn execute_run(
         }
     };
 
-    // 各源并发（源内串行限速）。
-    let outcomes = futures_util::future::join_all(
-        selected
-            .iter()
-            .map(|source| run_source(services, source, run, policy, &expr, worker_id)),
-    )
-    .await;
+    let groups = group_sources(selected, policy.preferred_source_id);
+    let all_sources = run.selected_sources.is_some();
+    let priority = !all_sources && policy.dispatch_mode == DispatchMode::Priority;
+    let outcomes = if priority {
+        let mut outcomes = Vec::new();
+        let mut platforms = 0;
+        let mut reason = None;
+        for group in &groups {
+            if let Some(reason) = reason {
+                outcomes.extend(group.iter().map(|source| skipped(source, reason)));
+                continue;
+            }
+            let results = run_platform(services, group, run, policy, &expr, control, false).await;
+            let requested = results
+                .iter()
+                .any(|outcome| outcome.detail["requests"].as_u64().unwrap_or(0) > 0);
+            if requested {
+                platforms += 1;
+            }
+            if results.iter().any(|outcome| !outcome.records.is_empty()) {
+                reason = Some("result_sufficient");
+            } else if platforms >= policy.max_platforms_per_run {
+                reason = Some("platform_budget_exhausted");
+            }
+            outcomes.extend(results);
+        }
+        outcomes
+    } else {
+        let expr = &expr;
+        stream::iter(groups.into_iter().map(|group| async move {
+            run_platform(services, &group, run, policy, expr, control, all_sources).await
+        }))
+        .buffered(2)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+    if !control.owns_run().await? {
+        return Ok(());
+    }
 
     let mut all_records = Vec::new();
     let mut details = Vec::new();
-    let mut any_completed = false;
-    let mut any_error = false;
     for outcome in outcomes {
-        any_completed |= outcome.completed;
-        any_error |= !outcome.completed
-            && outcome.detail.get("status").and_then(Value::as_str) == Some("error");
         all_records.extend(outcome.records);
         details.push(outcome.detail);
     }
-    let total_fetched: usize = details
-        .iter()
-        .filter_map(|d| d.get("fetched").and_then(Value::as_u64))
-        .sum::<u64>() as usize;
+    let details = Value::Array(details);
     let merged = merge_records(all_records, policy.max_records_per_run as usize);
-    let total_merged = merged.len();
-
-    // 入库决策与写入。
+    let cache = serde_json::to_value(&merged)?;
     let (should_persist, reason) = persist_decision(policy, run);
     let decision = json!({"enabled": should_persist, "reason": reason});
-    let mut total_persisted = 0usize;
-    let mut persist_error: Option<String> = None;
-    if should_persist && !merged.is_empty() {
-        match persist_records(services, run, &merged).await {
-            Ok(count) => total_persisted = count,
-            Err(error) => {
-                tracing::warn!(event = "FederationPersistFailed", run_id = %run.id, %error, "联测入库失败");
-                persist_error = Some(error.to_string());
-            }
-        }
+    if should_persist
+        && !merged.is_empty()
+        && !storage::checkpoint_persistence(
+            &services.pool,
+            run.id,
+            worker_id,
+            &details,
+            &cache,
+            &decision,
+        )
+        .await?
+    {
+        return Ok(());
     }
+    finish_owned_run(services, run, control, &details, &cache, &decision).await
+}
 
-    let all_unsupported = !details.is_empty()
-        && details
+async fn finish_owned_run(
+    services: &Services,
+    run: &Run,
+    control: &RunControl<'_>,
+    details: &Value,
+    cache: &Value,
+    decision: &Value,
+) -> Result<()> {
+    let source_details = details.as_array().map(Vec::as_slice).unwrap_or_default();
+    let total_fetched = source_details
+        .iter()
+        .filter_map(|d| d["fetched"].as_u64())
+        .sum::<u64>();
+    let total_merged = cache.as_array().map_or(0, Vec::len);
+    let (total_persisted, persist_error) = if decision["enabled"] == true && total_merged > 0 {
+        let records: Vec<NormalizedRecord> = serde_json::from_value(cache.clone())?;
+        persist_records(services, run, &records, control)
+            .await
+            .unwrap_or_else(|error| (0, Some(error.to_string())))
+    } else {
+        (0, None)
+    };
+    if let Some(error) = &persist_error {
+        tracing::warn!(event = "FederationPersistFailed", run_id = %run.id, %error, "联测入库失败");
+    }
+    let any_completed = source_details
+        .iter()
+        .any(|d| matches!(d["status"].as_str(), Some("completed" | "partial")));
+    let any_error = source_details
+        .iter()
+        .any(|d| matches!(d["status"].as_str(), Some("error" | "partial")));
+    let all_unsupported = source_details.iter().any(|d| d["status"] == "unsupported")
+        && source_details
             .iter()
-            .all(|d| d.get("status").and_then(Value::as_str) == Some("unsupported"));
+            .all(|d| matches!(d["status"].as_str(), Some("unsupported" | "skipped")));
     let status = run_status(
         any_completed,
         any_error,
@@ -731,17 +978,17 @@ pub async fn execute_run(
         total_persisted,
         persist_error.is_some(),
     );
-    let cache = serde_json::to_value(&merged)?;
     storage::finish_run(
         &services.pool,
         run.id,
+        control.worker_id,
         status,
-        &Value::Array(details),
+        details,
         total_fetched as i32,
         total_merged as i32,
         total_persisted as i32,
-        Some(&cache),
-        Some(&decision),
+        Some(cache),
+        Some(decision),
         persist_error.as_deref(),
     )
     .await?;
@@ -756,20 +1003,33 @@ async fn persist_records(
     services: &Services,
     run: &Run,
     records: &[NormalizedRecord],
-) -> Result<usize> {
+    control: &RunControl<'_>,
+) -> Result<(usize, Option<String>)> {
+    if !control.owns_run().await? {
+        return Ok((0, None));
+    }
     let token =
         ingest::ensure_federation_scanner(&services.pool, &services.encrypt_key, &services.pepper)
             .await?;
-    let link = ingest::ensure_scan_task(&services.pool, run.id, run.requested_by).await?;
+    let Some(link) =
+        ingest::ensure_scan_task(&services.pool, run.id, control.worker_id, run.requested_by)
+            .await?
+    else {
+        return Ok((0, None));
+    };
     let mut written = 0usize;
-    let chunks: Vec<&[NormalizedRecord]> = records.chunks(ingest::ES_BATCH_MAX).collect();
-    for (index, chunk) in chunks.iter().enumerate() {
+    let chunks = records.chunks(ingest::ES_BATCH_MAX);
+    let last_index = chunks.len() - 1;
+    for (index, chunk) in chunks.enumerate() {
+        if !control.owns_run().await? {
+            return Ok((written, None));
+        }
         let observations: Vec<_> = chunk
             .iter()
             .map(|record| ingest::build_observation(&ingest::record_to_row(record)))
             .collect();
-        let is_final = index == chunks.len() - 1;
-        ingest::write_es_batch(
+        let is_final = index == last_index;
+        if let Err(error) = ingest::write_es_batch(
             &services.pool,
             &services.maxmind,
             &services.elasticsearch,
@@ -781,18 +1041,13 @@ async fn persist_records(
             &token,
             &services.pepper,
         )
-        .await?;
+        .await
+        {
+            return Ok((written, Some(error.to_string())));
+        }
         written += chunk.len();
     }
-    storage::link_scan_task(
-        &services.pool,
-        run.id,
-        link.scan_task_db_id,
-        link.execution_db_id,
-        link.upload_id,
-    )
-    .await?;
-    Ok(written)
+    Ok((written, None))
 }
 
 #[cfg(test)]
@@ -826,6 +1081,38 @@ mod tests {
     }
 
     #[test]
+    fn preferred_source_brings_its_platform_first_and_groups_credentials() {
+        let make_source = |kind, name: &str| Source {
+            id: Uuid::new_v4(),
+            kind,
+            name: name.into(),
+            enabled: true,
+            credential_ciphertext: None,
+            proxy_mode: "direct".into(),
+            proxy_ciphertext: None,
+            fields: Vec::new(),
+            pagination_mode: PaginationMode::FollowLocal,
+            page_size: 10,
+            max_pages: 1,
+            window_mode: WindowMode::Follow,
+            window_days: 30,
+            timeout_seconds: 15,
+            rate_limit_qps: 1.0,
+            detected_capabilities: None,
+            revision: 1,
+        };
+        let first = make_source(SourceKind::Fofa, "first");
+        let other = make_source(SourceKind::Hunter, "other");
+        let preferred = make_source(SourceKind::Fofa, "preferred");
+        let preferred_id = preferred.id;
+        let groups = group_sources(vec![other, first, preferred], Some(preferred_id));
+        let names = |group: &[Source]| group.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(names(&groups[0]), ["preferred", "first"]);
+        assert_eq!(names(&groups[1]), ["other"]);
+    }
+
+    #[test]
     fn free_single_ip_only_for_exact_ip_queries() {
         assert_eq!(
             free_single_ip("ip = \"1.1.1.1\"").as_deref(),
@@ -838,15 +1125,6 @@ mod tests {
         assert_eq!(free_single_ip("ip = \"1.1.1.1\" AND port = 443"), None);
         assert_eq!(free_single_ip("domain = \"example.com\""), None);
         assert_eq!(free_single_ip("ip IN (\"1.1.1.1\", \"1.1.1.2\")"), None);
-    }
-
-    #[test]
-    fn source_slots_are_shared_and_spaced() {
-        let source_id = Uuid::new_v4();
-        let interval = Duration::from_millis(50);
-        let first = reserve_source_slot(source_id, interval);
-        let second = reserve_source_slot(source_id, interval);
-        assert!(second.duration_since(first) >= interval);
     }
 
     #[test]

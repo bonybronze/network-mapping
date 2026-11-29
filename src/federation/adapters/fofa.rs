@@ -153,7 +153,7 @@ impl FederationAdapter for Fofa {
             return Err(SourceError::permanent("ip_banned"));
         }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(SourceError::transient("rate_limited"));
+            return Err(super::rate_limited(&response));
         }
         let body = response_json(response).await?;
         if body.get("error").and_then(Value::as_bool).unwrap_or(false) {

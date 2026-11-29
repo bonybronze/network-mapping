@@ -115,7 +115,7 @@ impl FederationAdapter for Hunter {
             .map_err(|e| transport_error(&e))?;
         let status = response.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(SourceError::transient("rate_limited"));
+            return Err(super::rate_limited(&response));
         }
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(SourceError::permanent("auth_failed"));

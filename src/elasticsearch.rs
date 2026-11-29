@@ -4867,21 +4867,48 @@ fn append_projection_update(
             return incoming.observation_key != null &&
                 (previous.observation_key == null || incoming.observation_key.compareTo(previous.observation_key) > 0);
         }
+        void mergeFederationWeb(def target, def incoming, int maxTechnologies) {
+            if (incoming == null || incoming.technologies == null || incoming.technologies.isEmpty()) return;
+            if (target.web == null || target.web.technologies == null || target.web.technologies.isEmpty()) {
+                target.web = incoming;
+                return;
+            }
+            def ids = new HashSet();
+            for (def tech : target.web.technologies) { ids.add(tech.id); }
+            for (def tech : incoming.technologies) {
+                if (!ids.add(tech.id)) continue;
+                if (target.web.technologies.size() >= maxTechnologies) {
+                    target.web.truncated = true;
+                    break;
+                }
+                target.web.technologies.add(tech);
+            }
+        }
         boolean incomingImport = params.doc.task_source == 'import';
+        boolean incomingFederation = params.doc.task_source == 'federation';
         boolean importFill = incomingImport && params.doc.import_policy == 'fill';
         boolean scanAuthoritative = ctx._source.service_observed_at_ms != null && ctx._source.task_source != null && ctx._source.task_source != 'import';
+        def serviceReference = ctx._source.service_observation_ref;
+        def serviceSource = serviceReference != null && serviceReference.task_source != null
+            ? serviceReference.task_source : ctx._source.task_source;
+        boolean federationFill = incomingFederation && serviceSource != 'federation' &&
+            (ctx._source.service_observed_at_ms != null || ctx._source.os != null || ctx._source.web != null);
         def previousXmrig = xmrigRecords(ctx._source);
         def previousXmrigAttempt = ctx._source.product_identification == null ? null : ctx._source.product_identification.xmrig_attempt;
         def incomingXmrigAttempt = params.doc.product_identification == null ? null : params.doc.product_identification.xmrig_attempt;
         if (ctx._source.observed_at_ms == null) {
             ctx._source.putAll(params.doc);
-        } else if (importFill && scanAuthoritative) {
+        } else if ((importFill && scanAuthoritative) || federationFill) {
             def coalesceFields = ['service','banner','title','http_body','http_body_truncated','tls_mode','tls_version','tls_cipher_suite','tls_subject','tls_issuer','tls_names','tls_serial_number','tls_not_before','tls_not_after','tls_fingerprint_sha256','tls_self_signed','asn','asn_number','isp','as_org','country_code','country_name','region_name','city_name'];
             for (def f : coalesceFields) {
                 if (ctx._source[f] == null && params.doc[f] != null) { ctx._source[f] = params.doc[f]; }
             }
-            if (params.doc.os != null && (ctx._source.os == null || ctx._source.os.family == null)) { ctx._source.os = params.doc.os; }
-            if (params.doc.web != null && (ctx._source.web == null || ctx._source.web.technologies == null || ctx._source.web.technologies.isEmpty())) { ctx._source.web = params.doc.web; }
+            if (federationFill) {
+                mergeFederationWeb(ctx._source, params.doc.web, params.max_technologies);
+            } else {
+                if (params.doc.os != null && (ctx._source.os == null || ctx._source.os.family == null)) { ctx._source.os = params.doc.os; }
+                if (params.doc.web != null && (ctx._source.web == null || ctx._source.web.technologies == null || ctx._source.web.technologies.isEmpty())) { ctx._source.web = params.doc.web; }
+            }
             if (params.doc.first_seen_ms != null && (ctx._source.first_seen_ms == null || params.doc.first_seen_ms < ctx._source.first_seen_ms)) {
                 ctx._source.first_seen = params.doc.first_seen;
                 ctx._source.first_seen_ms = params.doc.first_seen_ms;
@@ -4907,7 +4934,6 @@ fn append_projection_update(
             def tlsFingerprintSha256 = ctx._source.tls_fingerprint_sha256;
             def tlsSelfSigned = ctx._source.tls_self_signed;
             def serviceObserved = ctx._source.service_observed_at_ms;
-            def serviceReference = ctx._source.service_observation_ref;
             def os = ctx._source.os;
             def web = ctx._source.web;
             def products = ctx._source.products;
@@ -4918,17 +4944,21 @@ fn append_projection_update(
             def incomingC2 = params.doc.c2_fingerprint;
             def incomingLastC2 = params.doc.last_c2_fingerprint;
             def incomingServiceObserved = params.doc.service_observed_at_ms;
+            boolean preferLocalService = !incomingFederation && !incomingImport && incomingServiceObserved != null &&
+                serviceSource == 'federation';
             boolean replaceService = incomingServiceObserved != null &&
-                (serviceObserved == null || incomingServiceObserved >= serviceObserved);
-            if (params.doc.observed_at_ms < ctx._source.observed_at_ms) {
+                (preferLocalService || serviceObserved == null || incomingServiceObserved >= serviceObserved);
+            if (!preferLocalService && params.doc.observed_at_ms < ctx._source.observed_at_ms) {
                 if (firstSeenMs == null || params.doc.observed_at_ms < firstSeenMs) {
                     ctx._source.first_seen = params.doc.first_seen;
                     ctx._source.first_seen_ms = params.doc.first_seen_ms;
                 }
             } else {
                 ctx._source.putAll(params.doc);
-                ctx._source.first_seen = firstSeen;
-                ctx._source.first_seen_ms = firstSeenMs;
+                if (!preferLocalService || (firstSeenMs != null && firstSeenMs < params.doc.first_seen_ms)) {
+                    ctx._source.first_seen = firstSeen;
+                    ctx._source.first_seen_ms = firstSeenMs;
+                }
                 if (!replaceService) {
                     ctx._source.service = service;
                     ctx._source.banner = banner;
@@ -4974,11 +5004,12 @@ fn append_projection_update(
                 boolean sameEvidence = serviceReference != null && params.doc.service_observation_ref != null && serviceReference.id == params.doc.service_observation_ref.id;
                 ctx._source.os = sameEvidence && os != null && os.status != 'pending' && (params.doc.os == null || params.doc.os.status == 'pending' || os.ruleset_revision >= params.doc.os.ruleset_revision) ? os : params.doc.os;
                 ctx._source.web = sameEvidence && web != null && web.status != 'pending' && (params.doc.web == null || params.doc.web.status == 'pending' || web.ruleset_revision >= params.doc.web.ruleset_revision) ? web : params.doc.web;
+                if (preferLocalService) { mergeFederationWeb(ctx._source, web, params.max_technologies); }
             }
             def oldEvaluator = productIdentification == null || productIdentification.evaluator_revision == null ? 0 : productIdentification.evaluator_revision;
             def incomingEvaluator = incomingProductIdentification == null || incomingProductIdentification.evaluator_revision == null ? 0 : incomingProductIdentification.evaluator_revision;
             boolean replaceProducts = incomingProductIdentification != null && (
-                productIdentification == null ||
+                preferLocalService || productIdentification == null ||
                 incomingProductIdentification.observed_at > productIdentification.observed_at ||
                 (incomingProductIdentification.observed_at == productIdentification.observed_at &&
                     (incomingEvaluator > oldEvaluator ||
@@ -4996,7 +5027,7 @@ fn append_projection_update(
             ctx._source.last_c2_fingerprint = newerFingerprint(incomingLastC2, lastC2) ? incomingLastC2 : lastC2;
             if (incomingImport) { ctx._source.tags = tags; }
         }
-        if (!(importFill && scanAuthoritative)) {
+        if (!(importFill && scanAuthoritative) && !federationFill) {
             mergeXmrig(ctx._source, previousXmrig, previousXmrigAttempt, xmrigRecords(params.doc), incomingXmrigAttempt);
         }
     "#;
@@ -5010,7 +5041,9 @@ fn append_projection_update(
     body.push_str(
         &serde_json::to_string(&json!({
             "scripted_upsert": true,
-            "script": {"lang": "painless", "source": SCRIPT, "params": {"doc": document}},
+            "script": {"lang": "painless", "source": SCRIPT, "params": {
+                "doc": document, "max_technologies": crate::web_detection::MAX_TECHNOLOGIES
+            }},
             "upsert": document
         }))
         .map_err(|error| error.to_string())?,

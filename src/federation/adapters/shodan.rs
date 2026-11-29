@@ -30,12 +30,12 @@ fn key(credential: &Value) -> Result<&str, SourceError> {
         .ok_or(SourceError::permanent("auth_failed"))
 }
 
-fn classify_status(status: reqwest::StatusCode) -> Option<SourceError> {
-    match status {
+fn classify_status(response: &reqwest::Response) -> Option<SourceError> {
+    match response.status() {
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
             Some(SourceError::permanent("auth_failed"))
         }
-        reqwest::StatusCode::TOO_MANY_REQUESTS => Some(SourceError::transient("rate_limited")),
+        reqwest::StatusCode::TOO_MANY_REQUESTS => Some(super::rate_limited(response)),
         _ => None,
     }
 }
@@ -45,7 +45,7 @@ impl FederationAdapter for Shodan {
         Capabilities {
             default_qps: 1.0,
             max_page_size: 100,
-            page_size_choices: None,
+            page_size_choices: Some(&[100]),
             time_filter: TimeFilterMode::LocalOnly,
             single_ip_free_endpoint: true,
         }
@@ -74,7 +74,7 @@ impl FederationAdapter for Shodan {
             if status == reqwest::StatusCode::NOT_FOUND {
                 return Ok(RawPage::default());
             }
-            if let Some(error) = classify_status(status) {
+            if let Some(error) = classify_status(&response) {
                 return Err(error);
             }
             if !status.is_success() {
@@ -105,7 +105,7 @@ impl FederationAdapter for Shodan {
             .await
             .map_err(|e| transport_error(&e))?;
         let status = response.status();
-        if let Some(error) = classify_status(status) {
+        if let Some(error) = classify_status(&response) {
             return Err(error);
         }
         if !status.is_success() {
@@ -236,7 +236,7 @@ impl FederationAdapter for Shodan {
             .send()
             .await
             .map_err(|e| transport_error(&e))?;
-        if let Some(error) = classify_status(response.status()) {
+        if let Some(error) = classify_status(&response) {
             return Err(error);
         }
         let body = response_json(response).await?;

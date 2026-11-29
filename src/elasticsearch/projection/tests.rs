@@ -3,6 +3,10 @@ use crate::elasticsearch::storage_tests::{
     EsFixture, isolated_pool_with_size, port_observation, seed_dns_upload, seed_execution,
 };
 
+// Allow one projection action (including its inline script), but force two
+// actions to be split independently of the page and document count settings.
+const TEST_PROJECTION_BULK_BYTES: usize = 20 * 1024;
+
 async fn seed(pool: &Pool, fixture: &EsFixture, count: usize) {
     seed_execution(pool).await;
     pool.get().await.unwrap().batch_execute(
@@ -28,7 +32,7 @@ fn service(fixture: &EsFixture) -> ElasticsearchService {
         url: fixture.url.clone(),
         projection_page_size: 2,
         projection_pages_per_tick: 1,
-        projection_bulk_max_bytes: 16 * 1024,
+        projection_bulk_max_bytes: TEST_PROJECTION_BULK_BYTES,
         projection_lease_seconds: 3,
         projection_heartbeat_seconds: 1,
         bulk_batch_size: 100, // the byte limit must split pages independently
@@ -297,7 +301,7 @@ async fn projection_resumes_pages_and_retries_refresh_without_republishing() {
             state
                 .projection_bulk_sizes
                 .iter()
-                .all(|bytes| *bytes <= 16 * 1024)
+                .all(|bytes| *bytes <= TEST_PROJECTION_BULK_BYTES)
         );
         assert_eq!(
             state
@@ -518,4 +522,189 @@ async fn projection_requires_global_permission_from_the_persisted_execution() {
         .collect();
     assert_eq!(scopes, ["user"]);
     clean(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+async fn federation_search_reuse_platform_limits_and_persistence_are_fenced() {
+    use crate::federation::{ingest, model::SourceKind, storage};
+
+    let (pool, schema) = isolated_pool_with_size(4).await;
+    let client = pool.get().await.unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../source/database/migrate_federation.sql"
+        ))
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO users(id,username,password,role) VALUES(1,'fixture','unused',1)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let new_search = |owner, query_hash| storage::NewRun {
+        query_text: "ip = \"192.0.2.1\"",
+        query_hash,
+        trigger: "search",
+        mode: "async",
+        requested_by: 1,
+        window_days: 30,
+        local_state: "empty",
+        selected_sources: None,
+        local_limit: 100,
+        local_offset: 0,
+        persist_override: "auto",
+        status: "running",
+        worker_id: Some(owner),
+        lease_ms: 60_000,
+    };
+    let first_owner = Uuid::new_v4();
+    let second_owner = Uuid::new_v4();
+    let (first, second) = tokio::join!(
+        storage::create_search_run(&pool, new_search(first_owner, "same-query"), 300, 1),
+        storage::create_search_run(&pool, new_search(second_owner, "same-query"), 300, 1),
+    );
+    let (run, created_first) = first.unwrap().unwrap();
+    let (attached, created_second) = second.unwrap().unwrap();
+    assert_eq!(run.id, attached.id);
+    assert_ne!(created_first, created_second);
+    let old_owner = if created_first {
+        first_owner
+    } else {
+        second_owner
+    };
+
+    assert!(
+        storage::try_acquire_platform(&pool, SourceKind::Fofa, first_owner, 60_000, 0)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !storage::try_acquire_platform(&pool, SourceKind::Fofa, second_owner, 60_000, 0)
+            .await
+            .unwrap()
+    );
+    assert!(
+        storage::try_acquire_platform(&pool, SourceKind::Hunter, second_owner, 60_000, 0)
+            .await
+            .unwrap()
+    );
+    storage::release_platform(&pool, SourceKind::Fofa, second_owner, 0)
+        .await
+        .unwrap();
+    assert!(
+        !storage::try_acquire_platform(&pool, SourceKind::Fofa, second_owner, 60_000, 0)
+            .await
+            .unwrap()
+    );
+    storage::release_platform(&pool, SourceKind::Fofa, first_owner, 15_000)
+        .await
+        .unwrap();
+    assert!(
+        !storage::try_acquire_platform(&pool, SourceKind::Fofa, second_owner, 60_000, 0)
+            .await
+            .unwrap()
+    );
+
+    let sources = json!([{"status": "partial", "requests": 2}]);
+    let records = json!([{"ip": "192.0.2.1", "port": 443, "protocol": "tcp"}]);
+    let decision = json!({"enabled": true, "reason": "on_empty"});
+    assert!(
+        storage::checkpoint_persistence(&pool, run.id, old_owner, &sources, &records, &decision)
+            .await
+            .unwrap()
+    );
+    let upload = ingest::ensure_scan_task(&pool, run.id, old_owner, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    client
+        .execute(
+            "UPDATE federation_run SET lease_expires_at=0 WHERE id=$1",
+            &[&run.id],
+        )
+        .await
+        .unwrap();
+    let new_owner = Uuid::new_v4();
+    let recovered = storage::claim_next(&pool, new_owner, 60_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.id, run.id);
+    assert_eq!(recovered.result_cache.as_ref(), Some(&records));
+    assert_eq!(recovered.persist_decision.as_ref(), Some(&decision));
+    assert!(
+        !storage::renew_lease(&pool, run.id, old_owner, 60_000)
+            .await
+            .unwrap()
+    );
+    assert!(
+        ingest::ensure_scan_task(&pool, run.id, old_owner, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let retry = ingest::ensure_scan_task(&pool, run.id, new_owner, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.public_task_id, upload.public_task_id);
+    assert_eq!(retry.upload_id, upload.upload_id);
+    storage::finish_run(
+        &pool, run.id, old_owner, "failed", &sources, 0, 0, 0, None, None, None,
+    )
+    .await
+    .unwrap();
+    assert!(storage::owns_run(&pool, run.id, new_owner).await.unwrap());
+    storage::cancel_run(&pool, run.id).await.unwrap();
+    assert!(!storage::owns_run(&pool, run.id, new_owner).await.unwrap());
+    assert!(
+        ingest::ensure_scan_task(&pool, run.id, new_owner, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Hold the first insert open long enough for another connection to check capacity.
+    client
+        .batch_execute(
+            "CREATE FUNCTION delay_federation_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_sleep(0.1); RETURN NEW; END; $$;
+             CREATE TRIGGER delay_federation_insert BEFORE INSERT ON federation_run
+             FOR EACH ROW EXECUTE FUNCTION delay_federation_insert();",
+        )
+        .await
+        .unwrap();
+    let (first, second) = tokio::join!(
+        storage::create_search_run(&pool, new_search(first_owner, "first-query"), 300, 1),
+        storage::create_search_run(&pool, new_search(second_owner, "second-query"), 300, 1),
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_ne!(first.is_some(), second.is_some());
+    let (admitted, _) = first.or(second).unwrap();
+    storage::cancel_run(&pool, admitted.id).await.unwrap();
+
+    let (search, manual) = tokio::join!(
+        storage::create_search_run(&pool, new_search(first_owner, "third-query"), 300, 1),
+        storage::create_run(
+            &pool,
+            storage::NewRun {
+                trigger: "manual",
+                status: "pending",
+                worker_id: None,
+                ..new_search(second_owner, "manual-query")
+            },
+            1,
+        ),
+    );
+    assert_ne!(search.unwrap().is_some(), manual.unwrap().is_some());
+
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
 }
