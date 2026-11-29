@@ -435,8 +435,10 @@ pub async fn execute(command: &FederationCommand, pool: &Pool, encrypt_key: &str
                     worker_id: None,
                     lease_ms: 120_000,
                 },
+                policy.max_concurrent_runs,
             )
-            .await?;
+            .await?
+            .ok_or("并发联测 run 已达上限，请稍后再试")?;
             cli_audit(pool, "run_create", "federation_run", &run.id.to_string()).await;
             println!("run 已创建：{}（待服务器执行）", run.id);
             if *wait {

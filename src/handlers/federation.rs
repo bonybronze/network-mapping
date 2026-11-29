@@ -513,16 +513,12 @@ pub(crate) async fn create_run(
         .map(|s| (s.id, executor::resolve_source_window(s, window_days)))
         .collect();
     let query_hash = executor::compute_query_hash(&query, &resolved, 100, 0);
-    // 手动提交与搜索触发共用并发上限，避免绕过 max_concurrent_runs。
-    if let Ok(active) = storage::count_active_runs(&service.pool).await
-        && active >= i64::from(policy.max_concurrent_runs)
-    {
-        return HttpResponse::TooManyRequests()
-            .json(json!({"success": false, "message": "并发联测 run 已达上限，请稍后再试"}));
-    }
+    let at_capacity = || {
+        HttpResponse::TooManyRequests()
+            .json(json!({"success": false, "message": "并发联测 run 已达上限，请稍后再试"}))
+    };
     let Ok(run_permit) = service.run_gate.clone().try_acquire_owned() else {
-        return HttpResponse::TooManyRequests()
-            .json(json!({"success": false, "message": "并发联测 run 已达上限，请稍后再试"}));
+        return at_capacity();
     };
     let worker_id = Uuid::new_v4();
     let run = match storage::create_run(
@@ -543,10 +539,12 @@ pub(crate) async fn create_run(
             worker_id: Some(worker_id),
             lease_ms: service.config.lease_seconds as i64 * 1000,
         },
+        policy.max_concurrent_runs,
     )
     .await
     {
-        Ok(run) => run,
+        Ok(Some(run)) => run,
+        Ok(None) => return at_capacity(),
         Err(error) => return server_error(error.to_string()),
     };
     audit(

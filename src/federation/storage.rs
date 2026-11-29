@@ -550,9 +550,16 @@ pub struct NewRun<'a> {
     pub lease_ms: i64,
 }
 
-pub async fn create_run(pool: &Pool, new: NewRun<'_>) -> Result<Run> {
-    let client = pool.get().await?;
-    insert_run(&client, new).await
+pub async fn create_run(
+    pool: &Pool,
+    new: NewRun<'_>,
+    max_concurrent_runs: u32,
+) -> Result<Option<Run>> {
+    let mut client = pool.get().await?;
+    let transaction = client.transaction().await?;
+    let run = insert_run_below_limit(&transaction, new, max_concurrent_runs).await?;
+    transaction.commit().await?;
+    Ok(run)
 }
 
 /// 查找可复用任务和创建任务使用同一个查询键事务锁。
@@ -587,24 +594,37 @@ pub async fn create_search_run(
     let result = if let Some(row) = existing {
         Some((row_to_run(&row), false))
     } else {
-        let active: i64 = transaction
-            .query_one(
-                "SELECT COUNT(*) FROM federation_run WHERE status IN ('pending','running')",
-                &[],
-            )
+        insert_run_below_limit(&transaction, new, max_concurrent_runs)
             .await?
-            .get(0);
-        if active >= i64::from(max_concurrent_runs) {
-            None
-        } else {
-            Some((insert_run(&transaction, new).await?, true))
-        }
+            .map(|run| (run, true))
     };
     transaction.commit().await?;
     Ok(result)
 }
 
-async fn insert_run(client: &impl GenericClient, new: NewRun<'_>) -> Result<Run> {
+async fn insert_run_below_limit(
+    transaction: &deadpool_postgres::Transaction<'_>,
+    new: NewRun<'_>,
+    max_concurrent_runs: u32,
+) -> Result<Option<Run>> {
+    // 查询键不同的搜索与手动联测也共享同一个并发上限。
+    transaction
+        .query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended('federation_run_admission', 0))",
+            &[],
+        )
+        .await?;
+    let active: i64 = transaction
+        .query_one(
+            "SELECT COUNT(*) FROM federation_run WHERE status IN ('pending','running')",
+            &[],
+        )
+        .await?
+        .get(0);
+    if active >= i64::from(max_concurrent_runs) {
+        return Ok(None);
+    }
+
     let id = Uuid::now_v7();
     let now_ms = chrono::Utc::now().timestamp_millis();
     let lease = new.worker_id.map(|_| now_ms + new.lease_ms);
@@ -613,7 +633,7 @@ async fn insert_run(client: &impl GenericClient, new: NewRun<'_>) -> Result<Run>
         .as_ref()
         .map(serde_json::to_value)
         .transpose()?;
-    let row = client.query_one(
+    let row = transaction.query_one(
             &format!(
                 "INSERT INTO federation_run (id, query_text, query_hash, trigger, mode, status, \
                  requested_by, window_days, local_state, selected_sources, local_limit, local_offset, \
@@ -640,7 +660,7 @@ async fn insert_run(client: &impl GenericClient, new: NewRun<'_>) -> Result<Run>
             ],
         )
         .await?;
-    Ok(row_to_run(&row))
+    Ok(Some(row_to_run(&row)))
 }
 
 pub async fn get_run(pool: &Pool, id: Uuid) -> Result<Option<Run>> {
@@ -780,18 +800,6 @@ pub async fn release_platform(
         &[&kind.as_str(), &token, &cooldown_ms],
     ).await?;
     Ok(())
-}
-
-pub async fn count_active_runs(pool: &Pool) -> Result<i64> {
-    Ok(pool
-        .get()
-        .await?
-        .query_one(
-            "SELECT COUNT(*)::BIGINT FROM federation_run WHERE status IN ('pending','running')",
-            &[],
-        )
-        .await?
-        .get(0))
 }
 
 /// 冷却窗口内最近终态 run（复用 result_cache）。

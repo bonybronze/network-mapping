@@ -545,9 +545,9 @@ async fn federation_search_reuse_platform_limits_and_persistence_are_fenced() {
         .await
         .unwrap();
 
-    let new_search = |owner| storage::NewRun {
+    let new_search = |owner, query_hash| storage::NewRun {
         query_text: "ip = \"192.0.2.1\"",
-        query_hash: "same-query-and-configuration",
+        query_hash,
         trigger: "search",
         mode: "async",
         requested_by: 1,
@@ -564,8 +564,8 @@ async fn federation_search_reuse_platform_limits_and_persistence_are_fenced() {
     let first_owner = Uuid::new_v4();
     let second_owner = Uuid::new_v4();
     let (first, second) = tokio::join!(
-        storage::create_search_run(&pool, new_search(first_owner), 300, 4),
-        storage::create_search_run(&pool, new_search(second_owner), 300, 4),
+        storage::create_search_run(&pool, new_search(first_owner, "same-query"), 300, 1),
+        storage::create_search_run(&pool, new_search(second_owner, "same-query"), 300, 1),
     );
     let (run, created_first) = first.unwrap().unwrap();
     let (attached, created_second) = second.unwrap().unwrap();
@@ -667,6 +667,41 @@ async fn federation_search_reuse_platform_limits_and_persistence_are_fenced() {
             .unwrap()
             .is_none()
     );
+
+    // Hold the first insert open long enough for another connection to check capacity.
+    client
+        .batch_execute(
+            "CREATE FUNCTION delay_federation_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_sleep(0.1); RETURN NEW; END; $$;
+             CREATE TRIGGER delay_federation_insert BEFORE INSERT ON federation_run
+             FOR EACH ROW EXECUTE FUNCTION delay_federation_insert();",
+        )
+        .await
+        .unwrap();
+    let (first, second) = tokio::join!(
+        storage::create_search_run(&pool, new_search(first_owner, "first-query"), 300, 1),
+        storage::create_search_run(&pool, new_search(second_owner, "second-query"), 300, 1),
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_ne!(first.is_some(), second.is_some());
+    let (admitted, _) = first.or(second).unwrap();
+    storage::cancel_run(&pool, admitted.id).await.unwrap();
+
+    let (search, manual) = tokio::join!(
+        storage::create_search_run(&pool, new_search(first_owner, "third-query"), 300, 1),
+        storage::create_run(
+            &pool,
+            storage::NewRun {
+                trigger: "manual",
+                status: "pending",
+                worker_id: None,
+                ..new_search(second_owner, "manual-query")
+            },
+            1,
+        ),
+    );
+    assert_ne!(search.unwrap().is_some(), manual.unwrap().is_some());
 
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))

@@ -183,7 +183,7 @@ pub async fn prepare(
         policy_revision,
     );
 
-    // 在途去重 → 冷却复用 → 并发上限。
+    // 在途去重 → 冷却复用 → 创建时检查并发上限。
     if let Ok(Some(running)) = storage::running_run_by_hash(&service.pool, &query_hash).await {
         return Prepared::Attached { run_id: running.id };
     }
@@ -195,11 +195,6 @@ pub async fn prepare(
             run_id: recent.id,
             records: records_from_run(&recent),
         };
-    }
-    if let Ok(active) = storage::count_active_runs(&service.pool).await
-        && active >= i64::from(policy.max_concurrent_runs)
-    {
-        return Prepared::NotTriggered;
     }
     let Ok(permit) = service.run_gate.clone().try_acquire_owned() else {
         return Prepared::NotTriggered;
