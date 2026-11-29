@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 mod access;
+mod account_security;
 pub mod admin;
 mod analytics_page;
 pub mod analytics_snapshot;

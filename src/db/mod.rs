@@ -269,6 +269,11 @@ pub async fn init_database_table(
         .await?;
     transaction
         .batch_execute(include_str!(
+            "../../source/database/migrate_account_security.sql"
+        ))
+        .await?;
+    transaction
+        .batch_execute(include_str!(
             "../../source/database/migrate_notifications.sql"
         ))
         .await?;

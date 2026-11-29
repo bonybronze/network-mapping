@@ -1,6 +1,7 @@
 use crate::admin::UserBaseI;
 use crate::audit::{AuditContext, AuditEvent, write as write_audit};
 use crate::config::SecurityConfig;
+use crate::data_export::csv::escape_cell as csv_cell;
 use crate::elasticsearch::{ElasticsearchService, ScanQueryIndex};
 use crate::logs::write::{error_logs, error_logs_error};
 use crate::{identity::generate_scanner_token, identity::hash_scanner_token};
@@ -322,10 +323,6 @@ pub(crate) async fn retry_task(
 #[derive(Deserialize)]
 pub(crate) struct ExportQuery {
     format: Option<String>,
-}
-
-fn csv_cell(value: &str) -> String {
-    format!("\"{}\"", value.replace('"', "\"\""))
 }
 
 #[get("/api/task/{task_id}/export")]
@@ -983,6 +980,8 @@ mod tests {
     fn csv_cell_escapes_quotes_and_commas() {
         assert_eq!(csv_cell("a,b"), "\"a,b\"");
         assert_eq!(csv_cell("say \"hello\""), "\"say \"\"hello\"\"\"");
+        assert_eq!(csv_cell("  =text"), "\"'  =text\"");
+        assert_eq!(csv_cell("\t@text"), "\"'\t@text\"");
     }
 
     #[test]

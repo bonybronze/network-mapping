@@ -340,20 +340,30 @@ pub async fn list_users(
     }))
 }
 
-fn validate_create_request(
-    request: &CreateUserRequest,
-) -> Result<(String, Option<String>), ManagementError> {
-    let username = request.username.trim();
-    let username_length = username.chars().count();
-    if !(3..=64).contains(&username_length)
+pub(crate) fn validate_username(username: &str) -> Result<(), &'static str> {
+    if !(3..=64).contains(&username.chars().count())
         || !username
             .chars()
             .all(|value| value.is_alphanumeric() || matches!(value, '_' | '-' | '.'))
     {
-        return Err(ManagementError::BadRequest(
-            "用户名需为 3-64 个字母、数字、下划线、连字符或点",
-        ));
+        return Err("用户名需为 3-64 个字母、数字、下划线、连字符或点");
     }
+    Ok(())
+}
+
+pub(crate) fn normalize_email(email: Option<&str>) -> Result<Option<String>, &'static str> {
+    let email = email.map(str::trim).filter(|value| !value.is_empty());
+    if email.is_some_and(|value| value.len() > 320 || value.parse::<Mailbox>().is_err()) {
+        return Err("邮箱格式不正确");
+    }
+    Ok(email.map(str::to_owned))
+}
+
+fn validate_create_request(
+    request: &CreateUserRequest,
+) -> Result<(String, Option<String>), ManagementError> {
+    let username = request.username.trim();
+    validate_username(username).map_err(ManagementError::BadRequest)?;
     let password_length = request.password.chars().count();
     if !(12..=256).contains(&password_length) {
         return Err(ManagementError::BadRequest("密码长度必须为 12-256 个字符"));
@@ -361,18 +371,7 @@ fn validate_create_request(
     if !matches!(request.role, 2..=4) {
         return Err(ManagementError::BadRequest("用户角色不正确"));
     }
-    let email = request
-        .email
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    if email
-        .as_deref()
-        .is_some_and(|value| value.len() > 320 || value.parse::<Mailbox>().is_err())
-    {
-        return Err(ManagementError::BadRequest("邮箱格式不正确"));
-    }
+    let email = normalize_email(request.email.as_deref()).map_err(ManagementError::BadRequest)?;
     Ok((username.to_owned(), email))
 }
 

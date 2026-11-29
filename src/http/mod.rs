@@ -76,6 +76,7 @@ fn identity(cfg: &mut web::ServiceConfig) {
     cfg.service(handlers::user::user_logout);
     cfg.service(handlers::user::verify_totp_h);
     cfg.service(handlers::user::bind_twofa_h);
+    cfg.service(handlers::user::verify_account_action);
     cfg.service(handlers::user::get_user_info_h);
     cfg.service(handlers::user::update_user_info_h);
     cfg.service(handlers::user::change_password_h);
