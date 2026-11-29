@@ -1,6 +1,7 @@
 //! Resumable Web enrichment. PG clients never cross Elasticsearch I/O.
+use super::os_detection::service_evidence_reference;
 use super::*;
-use crate::web_detection::{RULESET_REVISION, infer};
+use crate::web_detection::{MAX_TECHNOLOGIES, RULESET_REVISION, infer};
 
 struct WebJob {
     execution_id: i32,
@@ -25,7 +26,27 @@ const UPDATE_WEB: &str = r#"
     boolean importLocked = ctx._source.web != null && ctx._source.web.inference_scope == 'csv_import';
     if (!importLocked && (matches || legacy) && (ctx._source.web == null ||
         ctx._source.web.ruleset_revision == null || ctx._source.web.ruleset_revision <= params.revision)) {
-        ctx._source.web = params.web;
+        def previous = ctx._source.web;
+        def web = new HashMap(params.web);
+        if (previous != null && previous.technologies != null) {
+            def technologies = new ArrayList(web.technologies);
+            def ids = new HashSet();
+            for (def technology : technologies) { ids.add(technology.id); }
+            for (def technology : previous.technologies) {
+                if (technology.basis != 'federation' || !ids.add(technology.id)) continue;
+                if (technologies.size() >= params.max_technologies) {
+                    web.truncated = true;
+                    break;
+                }
+                technologies.add(technology);
+            }
+            if (!technologies.isEmpty()) {
+                if (web.technologies.isEmpty()) { web.inference_scope = 'federation'; }
+                web.status = web.truncated ? 'partial' : 'identified';
+            }
+            web.technologies = technologies;
+        }
+        ctx._source.web = web;
         ctx._source.service_observation_ref = params.reference;
     } else { ctx.op = 'noop'; }
 "#;
@@ -263,7 +284,8 @@ impl ElasticsearchService {
                     id,
                 )
                 .await?;
-            let params = json!({"reference":{"id":id,"index":index,"observed_at":at},"allow_legacy":allow_legacy,"execution_id":job.context.execution_id,"user_id":job.context.user_id,"observed_at":at,"service":service,"banner":banner,"revision":RULESET_REVISION,"web":web});
+            let reference = service_evidence_reference(&job.context, id, at, Some(index));
+            let params = json!({"reference":reference,"max_technologies":MAX_TECHNOLOGIES,"allow_legacy":allow_legacy,"execution_id":job.context.execution_id,"user_id":job.context.user_id,"observed_at":at,"service":service,"banner":banner,"revision":RULESET_REVISION,"web":web});
             let mut targets = vec![(
                 self.inner.config.execution_endpoint_index.as_str(),
                 sha256_hex(
@@ -645,11 +667,13 @@ mod tests {
             let mut federation_context=context.clone();
             federation_context.task_source="federation".into();
             federation_context.execution_id="federation-execution".into();
-            for stack in [Value::Null, json!({"status":"identified","inference_scope":"federation",
-                "technologies":[{"id":"nginx","version":"1.99"},{"id":"react","basis":"federation"}]})] {
-                let incoming=json!({"kind":"service","ip_address":"192.0.2.1","port":2222,
-                    "protocol":"tcp","service":"http","observation_key":"remote","web":stack,
-                    "import_policy":"overwrite"});
+            let federation_web=json!({"status":"identified","inference_scope":"federation",
+                "technologies":[{"id":"nginx","version":"1.99","basis":"federation"},{"id":"react","basis":"federation"}]});
+            let mut incoming=json!({"kind":"service","ip_address":"192.0.2.1","port":2222,
+                "protocol":"tcp","service":"http","banner":"federation initial","observation_key":"remote",
+                "import_policy":"overwrite"});
+            for stack in [Value::Null, federation_web.clone()] {
+                incoming["web"]=stack.clone();
                 let event=endpoint_projection_document(&federation_context,&incoming,at+900);
                 let mut bulk=String::new();
                 append_projection_update(&mut bulk,&service.inner.config.current_endpoint_index,&current_id,&event)?;
@@ -666,6 +690,62 @@ mod tests {
                 if !stack.is_null() {
                     assert!(merged.iter().any(|tech|tech["id"]=="react" && tech["basis"]=="federation"));
                 }
+            }
+
+            // The projection can add provider technologies before the local Web job
+            // runs. Local inference wins conflicts and every later re-run retains the
+            // extra provider technology.
+            let pending=crate::web_detection::WebInference::pending(at);
+            service.send_json_request(ElasticsearchOperation::BulkWrite,Method::POST,&update_path,
+                |r|r.json(&json!({"script":{"source":"ctx._source.web=params.web","params":{"web":pending}}}))).await?;
+            let event=endpoint_projection_document(&federation_context,&incoming,at+900);
+            let mut bulk=String::new();
+            append_projection_update(&mut bulk,&service.inner.config.current_endpoint_index,&current_id,&event)?;
+            let response=service.send_bulk_with_retry("/_bulk",&bulk,false).await?;
+            assert_eq!(response["errors"],false);
+            let before_enrichment=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,
+                &format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;
+            assert_eq!(before_enrichment["_source"]["web"]["technologies"],federation_web["technologies"]);
+            for _ in 0..2 {
+                service.enrich_web_page(&job).await?;
+                let enriched=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,
+                    &format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;
+                let projected=&enriched["_source"];
+                assert_eq!(projected["service_observation_ref"]["id"],raw_id);
+                assert_eq!(projected["service_observation_ref"]["task_source"],context.task_source);
+                assert_eq!(projected["web"]["inference_scope"],exact["_source"]["web"]["inference_scope"]);
+                let merged=projected["web"]["technologies"].as_array().unwrap();
+                assert!(technologies.iter().all(|tech|merged.contains(tech)));
+                assert_eq!(merged.len(),technologies.len()+1);
+                assert_eq!(merged.last().unwrap(),&federation_web["technologies"][1]);
+            }
+
+            // A newer port or failed service observation changes the endpoint's
+            // origin without supplying any replacement for the federation service.
+            let first_federated=endpoint_projection_document(&federation_context,&incoming,at+900);
+            incoming["observation_key"]=json!("remote-newer");
+            incoming["banner"]=json!("federation refreshed");
+            let next_federated=endpoint_projection_document(&federation_context,&incoming,at+1000);
+            for kind in ["port","service"] {
+                let no_service=json!({"kind":kind,"ip_address":"192.0.2.1","port":2222,
+                    "protocol":"tcp","observation_key":"no-service"});
+                let local_port=endpoint_projection_document(&port_context,&no_service,at+1200);
+                assert!(local_port["service_observed_at_ms"].is_null());
+                let id=format!("{current_id}-federation-then-local-{kind}");
+                for document in [&first_federated,&local_port,&next_federated] {
+                    let mut bulk=String::new();
+                    append_projection_update(&mut bulk,&service.inner.config.current_endpoint_index,&id,document)?;
+                    let response=service.send_bulk_with_retry("/_bulk",&bulk,false).await?;
+                    assert_eq!(response["errors"],false);
+                }
+                let refreshed=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,
+                    &format!("/{}/_doc/{id}",service.inner.config.current_endpoint_index),|r|r).await?;
+                let projected=&refreshed["_source"];
+                assert_eq!(projected["task_source"],port_context.task_source);
+                assert_eq!(projected["observed_at_ms"],at+1200);
+                assert_eq!(projected["service_observed_at_ms"],at+1000);
+                assert_eq!(projected["service_observation_ref"],next_federated["service_observation_ref"]);
+                assert_eq!(projected["banner"],"federation refreshed");
             }
 
             // The same evidence can arrive in the opposite order during a rebuild.

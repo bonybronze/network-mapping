@@ -516,7 +516,7 @@ fn merge_federation_web(
         {
             continue;
         }
-        if existing.technologies.len() >= 64 {
+        if existing.technologies.len() >= crate::web_detection::MAX_TECHNOLOGIES {
             existing.truncated = true;
             break;
         }

@@ -11,7 +11,7 @@ pub(crate) const RULESET_VERSION: &str = "2026-11-16.7";
 const MAX_BODY: usize = 256 * 1024;
 const MAX_FEATURES: usize = 512;
 const MAX_TEXT: usize = 4096;
-const MAX_TECHNOLOGIES: usize = 64;
+pub(crate) const MAX_TECHNOLOGIES: usize = 64;
 const MAX_EVIDENCE: usize = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
