@@ -2963,7 +2963,7 @@ impl ElasticsearchService {
         let batches = connection
             .query(
                 "SELECT b.id, b.upload_id, b.batch_index, b.is_final, b.observation_count, t.task_id, t.user_id, \
-                    t.task_source, e.execution_id, e.execution_status, \
+                    t.task_source, e.execution_id, e.execution_status, scan_execution_global_allowed(t,e) AS publish_global, \
                     COALESCE(e.assigned_scanner_id, e.requested_scanner_id, 'unknown') AS scanner_id, \
                     COALESCE(scanner.name, e.assigned_scanner_id, e.requested_scanner_id) AS scanner_name \
                  FROM scan_result_batch b JOIN scan_task_execution e ON e.id = b.execution_id \
@@ -3083,7 +3083,7 @@ impl ElasticsearchService {
             let storage_references = json!(result.indices);
             if context.is_final {
                 if batch.get::<_, String>("execution_status") == "succeeded" {
-                    self.promote_execution(&context).await.map_err(|error| {
+                    self.promote_execution(&context, batch.get("publish_global")).await.map_err(|error| {
                     format!(
                         "发布 execution_db_id={execution_db_id} batch_id={batch_id} 失败：{error}"
                     )

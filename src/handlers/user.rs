@@ -1220,7 +1220,8 @@ async fn scanner_register_h(
             .query_opt(
                 "SELECT id FROM scanner_info WHERE scanner_id = $1 \
                  AND registration_token_hash = $2 AND registration_consumed_at IS NULL \
-                 AND registration_token_expires_at > NOW() AND deleted_at IS NULL LIMIT 1;",
+                 AND registration_token_expires_at > NOW() AND deleted_at IS NULL \
+                 AND dispatch_scope IN ('dedicated','shared') LIMIT 1;",
                 &[&register_data.scanner_id, &token_hash],
             )
             .await;

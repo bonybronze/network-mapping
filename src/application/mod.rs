@@ -638,7 +638,6 @@ pub async fn run(args: Clis) -> io::Result<()> {
         crate::target_monitor::run(
             db_pool.clone(),
             elasticsearch_service.clone(),
-            maxmind_state.clone(),
             system_maintenance_state.clone(),
             background.subscribe(),
         ),

@@ -209,17 +209,35 @@ ALTER TABLE scan_task ADD COLUMN IF NOT EXISTS api_client_id INTEGER REFERENCES 
 ALTER TABLE scan_task ADD COLUMN IF NOT EXISTS api_credential_id UUID REFERENCES api_credential(id);
 CREATE INDEX IF NOT EXISTS idx_scan_task_api_client ON scan_task(api_client_id,id DESC) WHERE api_client_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_scan_task_api_events ON scan_task(task_end_time,id) WHERE api_client_id IS NOT NULL AND task_status IN ('succeeded','failed','partial','cancelled');
+ALTER TABLE scanner_info ADD COLUMN IF NOT EXISTS dispatch_scope TEXT NOT NULL DEFAULT 'pending_review'
+    CHECK (dispatch_scope IN ('pending_review','dedicated','shared'));
+ALTER TABLE scanner_info ADD COLUMN IF NOT EXISTS dispatch_owner_id INTEGER REFERENCES users(id);
+ALTER TABLE scanner_info ADD COLUMN IF NOT EXISTS publish_global BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE scan_task_execution ADD COLUMN IF NOT EXISTS publish_global BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE scan_result_batch ADD COLUMN IF NOT EXISTS scope_validated BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- New and reissued credentials are granted through administrator-only handlers.
+-- Keep synthetic internal ingestion identities under their own credential policy.
+UPDATE scanner_info
+SET registration_token_hash=NULL, registration_token_expires_at=NULL, runtime_token_hash=NULL,
+    is_enable=FALSE, is_run=FALSE, runtime_state='offline'
+WHERE dispatch_scope='pending_review'
+  AND scanner_id NOT IN ('00000000-0000-7000-8000-00000000d1a0','00000000-0000-7000-8000-00000000fed0')
+  AND (registration_token_hash IS NOT NULL OR runtime_token_hash IS NOT NULL OR is_enable);
+
 CREATE OR REPLACE FUNCTION api_scan_task_enabled(task scan_task) RETURNS BOOLEAN
 LANGUAGE SQL STABLE AS $function$
     SELECT EXISTS (
         SELECT 1 FROM users owner
         WHERE owner.id=task.user_id AND owner.deleted_at IS NULL AND owner.disabled_at IS NULL
+          AND (owner.role=0 OR NOT owner.limit_login)
           AND (
             owner.role=0 AND task.api_client_id IS NULL AND task.user_access_version IS NULL
             OR (
               owner.role=1 AND task.user_access_version IS NULL
               OR owner.role=2 AND (
                 owner.access_policy IS NULL AND task.user_access_version IS NULL
+                   AND (task.api_client_id IS NOT NULL OR task.task_source IN ('monitor','search','dns_follow_up'))
                 OR task.api_client_id IS NULL AND owner.access_version=task.user_access_version
                    AND owner.access_policy->'permissions' ? 'create_scan'
                    AND ((owner.access_policy->>'expires_at') IS NULL OR
@@ -242,9 +260,68 @@ $function$;
 
 CREATE OR REPLACE FUNCTION user_scan_scanner_allowed(task scan_task, scanner TEXT) RETURNS BOOLEAN
 LANGUAGE SQL STABLE AS $function$
-    SELECT task.user_access_version IS NULL OR EXISTS (
+    SELECT EXISTS (
+        SELECT 1 FROM scanner_info s WHERE s.scanner_id=scanner AND s.is_enable AND s.deleted_at IS NULL
+          AND (s.dispatch_scope='shared' OR (s.dispatch_scope='dedicated' AND s.dispatch_owner_id=task.user_id))
+    ) AND (task.user_access_version IS NULL OR EXISTS (
         SELECT 1 FROM users owner WHERE owner.id=task.user_id
           AND owner.access_version=task.user_access_version
           AND owner.access_policy->'scanners' ? scanner
+    ));
+$function$;
+
+-- Use the stored policy rather than a worker's cached settings at dispatch time.
+CREATE OR REPLACE FUNCTION monitor_targets_allowed(owner_id INTEGER, target_type TEXT, targets TEXT[])
+RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $function$
+BEGIN
+    RETURN COALESCE((
+        SELECT CASE
+            WHEN u.role=1 THEN TRUE
+            WHEN u.role<>2 OR u.access_policy IS NOT NULL THEN FALSE
+            WHEN NOT COALESCE((SELECT value='true' FROM setting
+                     WHERE item_type='notification' AND key='monitor_user_enabled'), FALSE) THEN FALSE
+            WHEN target_type='domain' THEN cardinality(targets)>0
+                 AND NOT EXISTS(SELECT 1 FROM unnest(targets) AS d WHERE dns_domain_excluded(d))
+            WHEN target_type='ip' THEN cardinality(targets)>0 AND NOT EXISTS (
+                SELECT 1 FROM unnest(targets) AS t(net)
+                LEFT JOIN runtime_configuration cfg ON cfg.namespace='automatic_target'
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM jsonb_array_elements_text(cfg.document->CASE
+                      WHEN family(t.net::INET)=4 THEN 'authorized_cidrs' ELSE 'ipv6_authorized_cidrs' END) AS a(net)
+                    WHERE t.net::INET <<= a.net::INET
+                ) OR EXISTS (
+                    SELECT 1 FROM jsonb_array_elements_text(cfg.document->CASE
+                      WHEN family(t.net::INET)=4 THEN 'excluded_cidrs' ELSE 'ipv6_excluded_cidrs' END) AS x(net)
+                    WHERE t.net::INET && x.net::INET
+                ) OR t.net::INET && '0.0.0.0/8'::INET
+                  OR t.net::INET && '::ffff:0:0/96'::INET
+            )
+            ELSE FALSE
+        END FROM users u WHERE u.id=owner_id AND u.disabled_at IS NULL AND u.deleted_at IS NULL AND NOT u.limit_login
+    ), FALSE);
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION monitor_scan_task_enabled(task scan_task) RETURNS BOOLEAN
+LANGUAGE plpgsql STABLE AS $function$
+BEGIN
+    RETURN (task.task_source<>'monitor' AND NOT COALESCE(task.generation_metadata ? 'target_monitor', FALSE))
+        OR EXISTS (
+            SELECT 1 FROM target_monitor_rule r
+            WHERE r.id::TEXT=task.generation_metadata#>>'{target_monitor,rule_id}'
+              AND r.created_by=task.user_id AND r.enabled AND r.deleted_at IS NULL
+              AND r.targets=CASE WHEN task.task_kind='dns' THEN task.dns_targets ELSE task.task_target::TEXT[] END
+              AND r.scan_profile=task.scan_profile AND r.ports=task.task_port
+              AND monitor_targets_allowed(r.created_by,r.target_type,r.targets)
+        );
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION scan_execution_global_allowed(task scan_task, execution scan_task_execution)
+RETURNS BOOLEAN LANGUAGE SQL IMMUTABLE AS $function$
+    SELECT execution.publish_global OR COALESCE(
+        (task.task_source='import' AND execution.assigned_scanner_id='00000000-0000-7000-8000-00000000d1a0')
+        OR (task.task_source='federation' AND execution.assigned_scanner_id='00000000-0000-7000-8000-00000000fed0'),
+        FALSE
     );
 $function$;

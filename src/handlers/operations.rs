@@ -213,8 +213,9 @@ pub(crate) async fn retry_task(
     let current_access = crate::access::Access::from_request(&req);
     if current_access.as_ref().is_some_and(|access| {
         access.role != 1
-            && (!access.allows(crate::access::Permission::RetryScan)
-                || (!access.legacy_user() && user_access_version != Some(access.version)))
+            && (access.legacy_user()
+                || !access.allows(crate::access::Permission::RetryScan)
+                || user_access_version != Some(access.version))
     }) {
         return HttpResponse::Forbidden()
             .json(json!({"success":false,"message":"任务与当前授权不一致，请重新创建"}));
@@ -224,7 +225,32 @@ pub(crate) async fn retry_task(
     {
         return crate::handlers::access::update_error(error);
     }
+    let owner_is_legacy: bool = match transaction
+        .query_one(
+            "SELECT role=2 AND access_policy IS NULL FROM users WHERE id=$1",
+            &[&owner_id],
+        )
+        .await
+    {
+        Ok(row) => row.get(0),
+        Err(error) => {
+            log_database_error(&req, "RetryTaskDatabaseError", &error);
+            return HttpResponse::InternalServerError().finish();
+        }
+    };
+    if owner_is_legacy {
+        return HttpResponse::Forbidden()
+            .json(json!({"success":false,"message":"任务属主必须配置显式扫描授权"}));
+    }
     let generation_metadata: Option<Value> = source.get("generation_metadata");
+    if generation_metadata
+        .as_ref()
+        .and_then(|m| m.get("target_monitor"))
+        .is_some()
+    {
+        return HttpResponse::Forbidden()
+            .json(json!({"success":false,"message":"请从原监控规则重新运行此任务"}));
+    }
     let targets: Vec<cidr::IpInet> = source.get("task_target");
     let dns_targets: Vec<String> = source.get("dns_targets");
     let dns_resolvers: serde_json::Value = source.get("dns_resolvers");
@@ -576,6 +602,16 @@ pub(crate) struct ScannerUpdate {
     location: Option<String>,
     remark: Option<String>,
     tag: Option<String>,
+    dispatch_scope: Option<ScannerDispatchScope>,
+    dispatch_owner_id: Option<i32>,
+    publish_global: Option<bool>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ScannerDispatchScope {
+    Shared,
+    Dedicated,
 }
 
 #[put("/api/scanner/{scanner_id}")]
@@ -588,6 +624,11 @@ pub(crate) async fn update_scanner(
 ) -> impl Responder {
     if !is_admin(&user) {
         return HttpResponse::Forbidden().finish();
+    }
+    if (body.dispatch_scope.is_some() || body.publish_global.is_some())
+        && let Err(error) = crate::open_api::console::require_step_up(&req, &pool, &user).await
+    {
+        return crate::open_api::response(&req, Err(error));
     }
     let name = body.name.trim();
     if name.is_empty() || name.chars().count() > 50 {
@@ -609,7 +650,25 @@ pub(crate) async fn update_scanner(
         }
     };
     let id = scanner_id.into_inner().to_string();
-    let changed = transaction.execute("UPDATE scanner_info SET name = $1, location = $2, remark = $3, tag = $4, update_time = NOW() WHERE scanner_id = $5 AND deleted_at IS NULL;", &[&name, &body.location, &body.remark, &body.tag, &id]).await;
+    let scope = match (body.dispatch_scope, body.dispatch_owner_id) {
+        (Some(ScannerDispatchScope::Shared), None) => Some("shared"),
+        (Some(ScannerDispatchScope::Dedicated), Some(_)) => Some("dedicated"),
+        (None, None) => None,
+        _ => {
+            return HttpResponse::BadRequest()
+                .json(json!({"message":"专用节点必须指定属主，共享节点无需属主"}));
+        }
+    };
+    let changed = transaction.execute(
+        "UPDATE scanner_info SET name=$1, location=$2, remark=$3, tag=$4, update_time=NOW(),
+         dispatch_scope=COALESCE($6,dispatch_scope),
+         dispatch_owner_id=CASE WHEN $6::TEXT IS NOT NULL THEN $7 ELSE dispatch_owner_id END,
+         publish_global=COALESCE($8,publish_global)
+         WHERE scanner_id=$5 AND deleted_at IS NULL
+         AND ($6::TEXT IS NULL AND $8::BOOLEAN IS NULL OR dispatch_scope<>'pending_review')
+         AND ($7::INTEGER IS NULL OR EXISTS(SELECT 1 FROM users WHERE id=$7 AND role IN (1,2) AND deleted_at IS NULL AND disabled_at IS NULL));",
+        &[&name, &body.location, &body.remark, &body.tag, &id, &scope, &body.dispatch_owner_id, &body.publish_global],
+    ).await;
     match changed {
         Ok(1) => {}
         Ok(_) => return HttpResponse::NotFound().finish(),
@@ -625,7 +684,7 @@ pub(crate) async fn update_scanner(
         "scanner.update",
         "scanner",
         &id,
-        json!({"name": name}),
+        json!({"name": name, "dispatch_scope": scope, "dispatch_owner_id": body.dispatch_owner_id, "publish_global": body.publish_global}),
     )
     .await
     {
@@ -790,7 +849,10 @@ pub(crate) async fn reissue_scanner_token(
     };
     let id = scanner_id.into_inner().to_string();
     let changed = transaction.execute(
-        "UPDATE scanner_info SET registration_token_hash = $1, registration_token_expires_at = NOW() + INTERVAL '24 hours', registration_consumed_at = NULL, runtime_token_hash = NULL, is_enable = false, is_run = false, runtime_state = 'offline', outage_monitored_at = NULL, update_time = NOW() WHERE scanner_id = $2 AND deleted_at IS NULL;", &[&token_hash, &id]).await;
+        "UPDATE scanner_info SET registration_token_hash = $1, registration_token_expires_at = NOW() + INTERVAL '24 hours', registration_consumed_at = NULL, runtime_token_hash = NULL, is_enable = false, is_run = false, runtime_state = 'offline', outage_monitored_at = NULL,
+         dispatch_scope = CASE WHEN dispatch_scope = 'pending_review' THEN 'shared' ELSE dispatch_scope END,
+         update_time = NOW() WHERE scanner_id = $2 AND deleted_at IS NULL
+         AND scanner_id NOT IN ('00000000-0000-7000-8000-00000000d1a0','00000000-0000-7000-8000-00000000fed0');", &[&token_hash, &id]).await;
     match changed {
         Ok(1) => {}
         Ok(_) => return HttpResponse::NotFound().finish(),

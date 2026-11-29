@@ -232,7 +232,12 @@ impl ElasticsearchService {
                 pending.push_back(async move {
                     let write_started = Instant::now();
                     let endpoints = self
-                        .write_projection_page(&execution.context, &hits, execution.api_client_id)
+                        .write_projection_page(
+                            &execution.context,
+                            &hits,
+                            execution.api_client_id,
+                            execution.publish_global,
+                        )
                         .await?;
                     let write_ms = write_started.elapsed().as_millis() as u64;
                     Ok::<_, String>((endpoints, done, page_cursor, search_ms, write_ms))

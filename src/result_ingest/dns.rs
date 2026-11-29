@@ -17,7 +17,10 @@ use uuid::Uuid;
 use crate::elasticsearch::{DnsWriteMode, ElasticsearchService, ScanBatchContext};
 
 use super::model::*;
-use super::storage::{scanner_result_database_error, validate_execution_upload_ids};
+use super::storage::{
+    ResultOrigin, confirm_ingest_assignment, scanner_ingest_permission,
+    scanner_result_database_error, validate_execution_upload_ids,
+};
 use crate::clock::get_unix_epoch_ms;
 use crate::identity::hash_scanner_token;
 use crate::scan_control::creation::build_scan_plan;
@@ -148,20 +151,20 @@ pub(crate) async fn save_dns_scanner_results(
         hash_scanner_token(token, token_pepper).map_err(scanner_result_database_error)?;
     let scanner_id = upload.scanner_id.to_string();
     let stage = WriteStage::new("authenticate_dns_execution");
-    let scanner = transaction
-        .query_opt(
-            "SELECT id FROM scanner_info WHERE scanner_id = $1 AND runtime_token_hash = $2 AND is_enable = true;",
-            &[&scanner_id, &token_hash],
-        )
-        .await
-        .map_err(scanner_result_database_error)?;
-    if scanner.is_none() {
-        return Err(SaveScannerResultsError::ScannerUnauthorized);
-    }
+    scanner_ingest_permission(
+        &transaction,
+        &scanner_id,
+        &token_hash,
+        ResultOrigin::Scanner,
+    )
+    .await?;
     let task = transaction
         .query_opt(
             "SELECT t.id AS task_id, t.user_id, t.task_port, t.task_level, t.remarks, t.generation_metadata, \
              e.id AS execution_id, e.execution_id AS public_execution_id, e.execution_status, t.task_source, \
+             t.dns_targets, t.task_kind, t.scan_profile, \
+             NOT e.cancel_requested AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) \
+                 AND monitor_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$2) AS authorized, \
              COALESCE(s.name, e.assigned_scanner_id) AS scanner_name \
              FROM scan_task t JOIN scan_task_execution e ON e.task_id = t.id \
              LEFT JOIN scanner_info s ON s.scanner_id = e.assigned_scanner_id \
@@ -176,6 +179,20 @@ pub(crate) async fn save_dns_scanner_results(
     };
     stage.finish(true);
     let already_succeeded = task.get::<_, String>("execution_status") == "succeeded";
+    if !already_succeeded && !task.get::<_, bool>("authorized") {
+        return Err(SaveScannerResultsError::TaskNotOwned);
+    }
+    let profile: &str = task.get("scan_profile");
+    let legacy_dns = matches!(profile, "dns_ports" | "dns_full");
+    if task.get::<_, &str>("task_kind") != "dns" || (!legacy_dns && profile != "dns_records") {
+        return Err(SaveScannerResultsError::InvalidUpload(
+            "task does not accept DNS observations".into(),
+        ));
+    }
+    let dns_targets: Vec<String> = task.get("dns_targets");
+    for observation in &observations {
+        super::validation::validate_dns_question(&dns_targets, observation)?;
+    }
 
     let task_db_id: i32 = task.get("task_id");
     let execution_db_id: i32 = task.get("execution_id");
@@ -312,9 +329,9 @@ pub(crate) async fn save_dns_scanner_results(
             .query_one(
                 "INSERT INTO scan_result_batch (execution_id, upload_id, batch_index, is_final, observation_count, \
                  protocol_version, payload_checksum, storage_backend, storage_references, write_token, \
-                 write_lease_expires_at, write_attempts, write_started_at) \
+                 write_lease_expires_at, write_attempts, write_started_at, scope_validated) \
                  VALUES ($1, $2, $3, $4, $5, 2, $6, 'pending', '[]'::JSONB, $7, \
-                         clock_timestamp() + ($8::BIGINT * INTERVAL '1 second'), 1, clock_timestamp()) \
+                         clock_timestamp() + ($8::BIGINT * INTERVAL '1 second'), 1, clock_timestamp(), TRUE) \
                  RETURNING write_attempts;",
                 &[
                     &execution_db_id,
@@ -396,21 +413,20 @@ pub(crate) async fn save_dns_scanner_results(
         .batch_execute("SET LOCAL lock_timeout = '1500ms'; SET LOCAL statement_timeout = '10s';")
         .await
         .map_err(scanner_result_database_error)?;
-    let current_execution = transaction
-        .query_one("SELECT execution_status, assigned_scanner_id FROM scan_task_execution WHERE id = $1 FOR UPDATE", &[&execution_db_id])
-        .await.map_err(scanner_result_database_error)?;
-    if !matches!(
-        current_execution
-            .get::<_, String>("execution_status")
-            .as_str(),
-        "running" | "succeeded"
-    ) || current_execution
-        .get::<_, Option<String>>("assigned_scanner_id")
-        .as_deref()
-        != Some(scanner_id.as_str())
-    {
-        return Err(SaveScannerResultsError::TaskNotOwned);
-    }
+    scanner_ingest_permission(
+        &transaction,
+        &scanner_id,
+        &token_hash,
+        ResultOrigin::Scanner,
+    )
+    .await?;
+    confirm_ingest_assignment(
+        &transaction,
+        execution_db_id,
+        &scanner_id,
+        ResultOrigin::Scanner,
+    )
+    .await?;
     let receipt_updated = transaction
         .execute(
             "UPDATE scan_result_batch SET storage_backend = 'elasticsearch', storage_references = $4, \
@@ -452,7 +468,7 @@ pub(crate) async fn save_dns_scanner_results(
         });
     }
     stage.finish(true);
-    if follow_up_enabled {
+    if follow_up_enabled || legacy_dns {
         let resolved_ips = resolved_dns_answer_ips(&observations);
         if !resolved_ips.is_empty() {
             let values = resolved_ips
@@ -531,9 +547,12 @@ pub(crate) async fn save_dns_scanner_results(
     Ok(usize::try_from(observation_count).expect("non-negative observation count"))
 }
 
-fn resolved_dns_answer_ips(observations: &[dns::DnsObservation]) -> Vec<IpAddr> {
+pub(super) fn resolved_dns_answer_ips<'a>(
+    observations: impl IntoIterator<Item = &'a dns::DnsObservation>,
+) -> Vec<IpAddr> {
     observations
-        .iter()
+        .into_iter()
+        .filter(|observation| observation.response_code.eq_ignore_ascii_case("NOERROR"))
         .flat_map(|observation| observation.answers.iter())
         .filter(|answer| matches!(answer.record_type.as_str(), "A" | "AAAA"))
         .filter_map(|answer| answer.value.parse::<IpAddr>().ok())

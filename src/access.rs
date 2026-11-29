@@ -175,7 +175,13 @@ impl Policy {
             }
             count.checked_add(u32::from(end - start) + 1)
         });
-        count <= u128::from(self.max_targets)
+        let mapped: IpNet = "::ffff:0:0/96".parse().expect("valid mapped IPv4 prefix");
+        !ips.iter().any(|net| match (net, &mapped) {
+            (IpNet::V6(net), IpNet::V6(mapped)) => {
+                net.contains(&mapped.network()) || mapped.contains(&net.network())
+            }
+            _ => false,
+        }) && count <= u128::from(self.max_targets)
             && port_count.is_some_and(|count| count <= u32::from(self.max_ports))
             && profile != "udp_passive"
             && priority <= self.max_priority
@@ -194,7 +200,7 @@ impl Policy {
     }
 }
 
-fn parse_port_range(range: &str) -> Option<(u16, u16)> {
+pub(crate) fn parse_port_range(range: &str) -> Option<(u16, u16)> {
     let (start, end) = range.split_once('-').unwrap_or((range, range));
     let start: u16 = start.trim().parse().ok()?;
     let end: u16 = end.trim().parse().ok()?;
@@ -256,8 +262,13 @@ impl Access {
 
     pub(crate) fn allows_route(&self, method: &Method, path: &str) -> bool {
         use Permission::*;
-        if self.role == ADMIN || self.legacy_user() {
+        if self.role == ADMIN {
             return true;
+        }
+        if self.legacy_user() {
+            return !(*method == Method::POST
+                && (matches!(path, "/api/task/create" | "/api/task/create-dns")
+                    || resource_route(path, "/api/task/", "/retry")));
         }
         let read = matches!(*method, Method::GET | Method::HEAD);
         if read
@@ -506,6 +517,22 @@ pub(crate) async fn ensure_scan_authorized<C: GenericClient + Sync>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn legacy_accounts_must_be_granted_explicit_permission_to_create_or_retry_scans() {
+        let legacy = Access {
+            role: USER,
+            version: 0,
+            policy: None,
+        };
+        let scoped = scoped(USER, vec![Permission::CreateScan, Permission::RetryScan]);
+        let retry = format!("/api/task/{}/retry", Uuid::new_v4());
+        for path in ["/api/task/create", "/api/task/create-dns", retry.as_str()] {
+            assert!(!legacy.allows_route(&Method::POST, path));
+            assert!(scoped.allows_route(&Method::POST, path));
+        }
+        assert!(legacy.allows_route(&Method::GET, "/api/task/all"));
+    }
+
     fn scoped(role: i32, permissions: Vec<Permission>) -> Access {
         Access {
             role,
@@ -640,7 +667,7 @@ mod tests {
             .unwrap();
         let scanner = Uuid::now_v7();
         client.batch_execute("INSERT INTO users(id,username,password,role) VALUES (1,'admin','unused',1),(2,'owner','unused',2),(3,'reader','unused',3);").await.unwrap();
-        client.execute("INSERT INTO scanner_info(scanner_id,name,create_user,is_enable) VALUES($1,'test',1,true)", &[&scanner.to_string()]).await.unwrap();
+        client.execute("INSERT INTO scanner_info(scanner_id,name,create_user,is_enable,dispatch_scope) VALUES($1,'test',1,true,'shared')", &[&scanner.to_string()]).await.unwrap();
         let actor = |id, role| UserBaseI {
             id,
             role,

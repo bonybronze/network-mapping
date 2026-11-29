@@ -146,6 +146,9 @@ impl Error for ScannerRegistrationUnauthorized {}
 
 #[derive(Serialize)]
 pub struct ScannerInfo {
+    pub dispatch_scope: String,
+    pub dispatch_owner_id: Option<i32>,
+    pub publish_global: bool,
     pub diagnostics_capabilities: serde_json::Value,
     pub accepting_tasks: bool,
     pub diagnostic_health: String,
@@ -1923,8 +1926,8 @@ pub async fn web_add_scanner(
 
     match db_transaction.execute(
         "INSERT INTO scanner_info \
-         (name, scanner_id, create_user, registration_token_hash, registration_token_expires_at, location, create_time, remark, tag, is_enable) \
-         VALUES ($1, $2, $3, $4, NOW() + INTERVAL '24 hours', $5, NOW(), $6, $7, false);",
+         (name, scanner_id, create_user, registration_token_hash, registration_token_expires_at, location, create_time, remark, tag, is_enable, dispatch_scope, publish_global) \
+         VALUES ($1, $2, $3, $4, NOW() + INTERVAL '24 hours', $5, NOW(), $6, $7, false, 'shared', TRUE);",
         &[&add_data.name, &scanner_id, &user.id, &registration_token_hash, &add_data.location, &add_data.remark, &add_data.tag]
     ).await? {
         1 => {
@@ -1961,6 +1964,7 @@ pub async fn scanner_register(
          WHERE scanner_id = $1 \
            AND registration_token_hash = $2 \
            AND registration_consumed_at IS NULL \
+           AND dispatch_scope IN ('dedicated','shared') \
            AND deleted_at IS NULL \
            AND registration_token_expires_at > NOW() \
          FOR UPDATE;",
@@ -2008,7 +2012,7 @@ pub async fn scanner_register(
 }
 
 const SCANNER_INFO_SELECT: &str = "\
-    SELECT s.diagnostic_dropped_events, s.diagnostics_capabilities, s.accepting_tasks, s.diagnostic_health, s.scanner_id, s.name, u.username AS creator, s.location, \
+    SELECT s.dispatch_scope, s.dispatch_owner_id, s.publish_global, s.diagnostic_dropped_events, s.diagnostics_capabilities, s.accepting_tasks, s.diagnostic_health, s.scanner_id, s.name, u.username AS creator, s.location, \
            s.ip_address, s.system_version, s.scanner_version, \
            s.cpu_model, s.cpus, s.ram, s.uptime, s.create_time, s.register_time, s.update_time, \
            s.last_seen_at, s.runtime_state, \
@@ -2067,6 +2071,9 @@ fn scanner_info_from_row(row: &Row) -> ScannerInfo {
         _ => None,
     };
     ScannerInfo {
+        dispatch_scope: row.get("dispatch_scope"),
+        dispatch_owner_id: row.get("dispatch_owner_id"),
+        publish_global: row.get("publish_global"),
         diagnostics_capabilities: row.get("diagnostics_capabilities"),
         accepting_tasks: row.get("accepting_tasks"),
         diagnostic_health: row.get("diagnostic_health"),

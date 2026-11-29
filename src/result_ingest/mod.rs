@@ -9,3 +9,4 @@ pub use model::{
     SaveScannerResultsError, ScannerObservation, ScannerResultItem, ScannerResultUpload,
 };
 pub use storage::save_scanner_results;
+pub(crate) use storage::{ResultOrigin, save_results};

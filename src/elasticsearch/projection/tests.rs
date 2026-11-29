@@ -6,7 +6,7 @@ use crate::elasticsearch::storage_tests::{
 async fn seed(pool: &Pool, fixture: &EsFixture, count: usize) {
     seed_execution(pool).await;
     pool.get().await.unwrap().batch_execute(
-        "UPDATE scan_task_execution SET execution_status='succeeded' WHERE id=1; \
+        "UPDATE scan_task_execution SET execution_status='succeeded',publish_global=TRUE WHERE id=1; \
          INSERT INTO scan_result_batch(execution_id,upload_id,batch_index,is_final,observation_count,storage_backend) \
          VALUES(1,'upload',0,true,0,'elasticsearch'); \
          INSERT INTO scan_projection_outbox(execution_id) VALUES(1);"
@@ -419,7 +419,7 @@ async fn projection_recovers_a_partially_written_page_after_process_loss() {
     fixture.state.lock().unwrap().projection_fail_after = Some(1);
     assert!(
         service
-            .promote_execution_page(&abandoned.context, None, None)
+            .promote_execution_page(&abandoned.context, None, None, abandoned.publish_global)
             .await
             .is_err()
     );
@@ -483,5 +483,39 @@ async fn projection_migration_preserves_legacy_queue_and_is_idempotent() {
         assert!(row.get::<_, bool>(i));
     }
     drop(client);
+    clean(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable STORAGE_TEST_DATABASE_URL and local HTTP sockets"]
+async fn projection_requires_global_permission_from_the_persisted_execution() {
+    let (pool, schema) = isolated_pool_with_size(2).await;
+    let fixture = EsFixture::start();
+    seed(&pool, &fixture, 1).await;
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE scan_task_execution SET publish_global=FALSE WHERE id=1",
+            &[],
+        )
+        .await
+        .unwrap();
+    let service = service(&fixture);
+    while service.process_scan_projection_outbox(&pool).await.unwrap() {}
+    let scopes: Vec<_> = fixture
+        .state
+        .lock()
+        .unwrap()
+        .documents
+        .values()
+        .filter_map(|value| {
+            value
+                .get("scope_type")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(scopes, ["user"]);
     clean(&pool, &schema).await;
 }

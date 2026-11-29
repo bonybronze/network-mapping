@@ -9,6 +9,7 @@ struct OsJob {
     cursor: Option<Value>,
     context: ScanBatchContext,
     api_client_id: Option<i32>,
+    publish_global: bool,
 }
 
 pub(super) fn service_observation_reference(
@@ -84,10 +85,8 @@ impl ElasticsearchService {
         };
         let execution_id: i32 = row.get("execution_id");
         let context = load_scan_batch_context(&connection, execution_id).await?;
-        let api_client_id = connection.query_one(
-            "SELECT t.api_client_id FROM scan_task t JOIN scan_task_execution e ON e.task_id=t.id WHERE e.id=$1",
-            &[&execution_id],
-        ).await.map_err(|e| e.to_string())?.get(0);
+        let (api_client_id, publish_global) =
+            super::projection::load_projection_scopes(&connection, execution_id).await?;
         Ok(Some(OsJob {
             execution_id,
             token,
@@ -95,6 +94,7 @@ impl ElasticsearchService {
             cursor: row.get("cursor"),
             context,
             api_client_id,
+            publish_global,
         }))
     }
 
@@ -235,11 +235,11 @@ impl ElasticsearchService {
                     .as_bytes(),
                 ),
             )];
-            let mut scopes = vec![("global", 0), ("user", job.context.user_id)];
-            if let Some(id) = job.api_client_id {
-                scopes.push(("api_client", id));
-            }
-            for (scope, id) in scopes {
+            for (scope, id) in super::projection::asset_scopes(
+                job.context.user_id,
+                job.api_client_id,
+                job.publish_global,
+            ) {
                 targets.push((
                     self.inner.config.current_endpoint_index.as_str(),
                     sha256_hex(
@@ -330,6 +330,7 @@ mod tests {
             attempts: 1,
             cursor: None,
             api_client_id: None,
+            publish_global: true,
             context: ScanBatchContext {
                 task_id: "task".into(),
                 execution_id: "execution".into(),
@@ -483,7 +484,7 @@ mod tests {
             // search visibility deterministic without refreshing each page.
             service.send_json_request(ElasticsearchOperation::IndexAdmin,Method::POST,
                 &format!("/{},{}/_refresh",service.inner.config.execution_endpoint_index,service.inner.config.current_endpoint_index),|r|r).await?;
-            let job=OsJob { execution_id:1, token:Uuid::new_v4(),attempts:1,cursor:None,context:context.clone(),api_client_id:Some(77) };
+            let job=OsJob { execution_id:1, token:Uuid::new_v4(),attempts:1,cursor:None,context:context.clone(),api_client_id:Some(77), publish_global: true };
             let results=service.scan_query(ScanQueryIndex::CurrentEndpoints,&json!({"size":10,"query":{"match_all":{}}})).await?;
             let hits=results.pointer("/hits/hits").and_then(Value::as_array).ok_or("missing enriched hits")?;
             assert_eq!(hits.len(),3);

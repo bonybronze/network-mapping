@@ -5,7 +5,6 @@ use crate::runtime_config::RuntimeSettings;
 use actix_web::http::StatusCode;
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
-use ipnet::IpNet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -108,16 +107,26 @@ pub(crate) struct ValidatedRule {
     pub enabled: bool,
 }
 
-fn networks_overlap(a: &IpNet, b: &IpNet) -> bool {
-    a.contains(&b.addr()) || b.contains(&a.addr())
+async fn require_target_authorization(
+    tx: &deadpool_postgres::Transaction<'_>,
+    owner: i32,
+    target_type: &str,
+    targets: &[String],
+) -> Result<()> {
+    let authorized: bool = tx
+        .query_one(
+            "SELECT monitor_targets_allowed($1,$2,$3)",
+            &[&owner, &target_type, &targets],
+        )
+        .await?
+        .get(0);
+    if !authorized {
+        return Err(Error::forbidden("用户监控未获授权或目标超出当前策略"));
+    }
+    Ok(())
 }
 
-async fn validate(
-    pool: &Pool,
-    user: &UserBaseI,
-    settings: &RuntimeSettings,
-    input: &RuleInput,
-) -> Result<ValidatedRule> {
+async fn validate(pool: &Pool, user: &UserBaseI, input: &RuleInput) -> Result<ValidatedRule> {
     let name = input.name.trim();
     if name.is_empty() || name.chars().count() > 80 {
         return Err(Error::bad("规则名称须为 1 至 80 个字符"));
@@ -145,7 +154,6 @@ async fn validate(
             if !crate::scan_control::target::check_port(&ports) {
                 return Err(Error::bad("端口表达式无效"));
             }
-            let policy = settings.automatic_target.get().await.value;
             for raw in &input.targets {
                 let network = crate::scan_control::target::parse_ip_or_cidr(raw)
                     .map_err(|_| Error::bad("监控目标须为合法 IP 或 CIDR"))?;
@@ -158,47 +166,15 @@ async fn validate(
                     return Err(Error::bad("一条规则不能混合 IPv4 与 IPv6 目标"));
                 }
                 family = Some(current.to_owned());
-                if !is_admin {
-                    let (authorized, excluded) = if network.addr().is_ipv4() {
-                        (&policy.authorized_cidrs, &policy.excluded_cidrs)
-                    } else {
-                        (&policy.ipv6_authorized_cidrs, &policy.ipv6_excluded_cidrs)
-                    };
-                    let allowed = authorized.iter().any(|value| {
-                        value
-                            .parse::<IpNet>()
-                            .is_ok_and(|pool| pool.contains(&network))
-                    });
-                    let excluded_hit = excluded.iter().any(|value| {
-                        value
-                            .parse::<IpNet>()
-                            .is_ok_and(|pool| networks_overlap(&pool, &network))
-                    });
-                    let mandatory_hit = network.addr().is_ipv4()
-                        && crate::target_generated::MANDATORY_IPV4_EXCLUSIONS
-                            .iter()
-                            .any(|value| {
-                                value
-                                    .parse::<IpNet>()
-                                    .is_ok_and(|pool| networks_overlap(&pool, &network))
-                            });
-                    if !allowed || excluded_hit || mandatory_hit {
-                        return Err(Error::forbidden("监控目标超出授权网段或命中排除规则"));
-                    }
-                }
                 targets.push(network.to_string());
             }
         }
         "domain" => {
             profile = "dns_records".to_owned();
             ports = "53".to_owned();
-            let policy = settings.dns_follow_up.get().await.value;
             for raw in &input.targets {
                 let domain = crate::dns::canonical_scan_domain(raw)
                     .map_err(|_| Error::bad("监控域名格式无效"))?;
-                if !is_admin && !policy.allows_domain(&domain) {
-                    return Err(Error::forbidden("监控域名命中 DNS 排除规则"));
-                }
                 targets.push(domain);
             }
             targets.sort();
@@ -300,24 +276,27 @@ async fn audit(
     Ok(())
 }
 
-async fn manage_allowed(pool: &Pool, user: &UserBaseI, owner: i32) -> Result<bool> {
+async fn manage_allowed(
+    tx: &deadpool_postgres::Transaction<'_>,
+    user: &UserBaseI,
+    owner: i32,
+) -> Result<bool> {
     if user.role == 1 {
         return Ok(true);
     }
     if owner != user.id {
         return Ok(false);
     }
-    Ok(crate::admin::get_mail_settings_from_database(pool)
-        .await
-        .map_err(|_| Error::internal())?
-        .notification_prefs
-        .monitor_user_enabled)
+    Ok(tx.query_one(
+        "SELECT COALESCE((SELECT value='true' FROM setting WHERE item_type='notification' AND key='monitor_user_enabled'),FALSE);",
+        &[],
+    ).await?.get(0))
 }
 
 pub async fn create(
     pool: &Pool,
     user: &UserBaseI,
-    settings: &RuntimeSettings,
+    _settings: &RuntimeSettings,
     input: RuleInput,
     context: &AuditContext,
 ) -> Result<Value> {
@@ -331,9 +310,10 @@ pub async fn create(
             return Err(Error::forbidden("管理员未开放用户自助监控"));
         }
     }
-    let rule = validate(pool, user, settings, &input).await?;
+    let rule = validate(pool, user, &input).await?;
     let mut conn = pool.get().await?;
     let tx = conn.transaction().await?;
+    require_target_authorization(&tx, user.id, &rule.target_type, &rule.targets).await?;
     tx.query_one("SELECT pg_advisory_xact_lock(728104, 3)", &[])
         .await?;
     let total: i64 = tx
@@ -369,21 +349,22 @@ pub async fn create(
 pub async fn update(
     pool: &Pool,
     user: &UserBaseI,
-    settings: &RuntimeSettings,
+    _settings: &RuntimeSettings,
     id: Uuid,
     input: RuleInput,
     context: &AuditContext,
 ) -> Result<Value> {
-    let rule = validate(pool, user, settings, &input).await?;
+    let rule = validate(pool, user, &input).await?;
     let mut conn = pool.get().await?;
     let tx = conn.transaction().await?;
     let row = tx.query_opt(
         "SELECT created_by,revision FROM target_monitor_rule WHERE id=$1 AND deleted_at IS NULL FOR UPDATE",
         &[&id],
     ).await?.ok_or_else(Error::missing)?;
-    if !manage_allowed(pool, user, row.get("created_by")).await? {
+    if !manage_allowed(&tx, user, row.get("created_by")).await? {
         return Err(Error::forbidden("无权管理该监控规则"));
     }
+    require_target_authorization(&tx, user.id, &rule.target_type, &rule.targets).await?;
     if Some(row.get::<_, i64>("revision")) != input.expected_revision {
         return Err(Error::conflict());
     }
@@ -412,7 +393,7 @@ pub async fn remove(
         "SELECT created_by FROM target_monitor_rule WHERE id=$1 AND deleted_at IS NULL FOR UPDATE",
         &[&id],
     ).await?.ok_or_else(Error::missing)?;
-    if !manage_allowed(pool, user, row.get("created_by")).await? {
+    if !manage_allowed(&tx, user, row.get("created_by")).await? {
         return Err(Error::forbidden("无权管理该监控规则"));
     }
     let changed = tx.execute(
@@ -436,12 +417,23 @@ pub async fn run_now(
     let mut conn = pool.get().await?;
     let tx = conn.transaction().await?;
     let row = tx.query_opt(
-        "SELECT created_by FROM target_monitor_rule WHERE id=$1 AND deleted_at IS NULL FOR UPDATE",
+        "SELECT created_by, enabled, target_type, targets FROM target_monitor_rule WHERE id=$1 AND deleted_at IS NULL FOR UPDATE",
         &[&id],
     ).await?.ok_or_else(Error::missing)?;
-    if !manage_allowed(pool, user, row.get("created_by")).await? {
+    if !manage_allowed(&tx, user, row.get("created_by")).await? {
         return Err(Error::forbidden("无权管理该监控规则"));
     }
+    if !row.get::<_, bool>("enabled") {
+        return Err(Error::forbidden("监控规则已停用"));
+    }
+    super::lock_policy(&tx).await?;
+    require_target_authorization(
+        &tx,
+        row.get("created_by"),
+        row.get("target_type"),
+        &row.get::<_, Vec<String>>("targets"),
+    )
+    .await?;
     let running: bool = tx.query_one(
         "SELECT EXISTS(SELECT 1 FROM target_monitor_run WHERE rule_id=$1 AND status IN ('pending','running'))",
         &[&id],
