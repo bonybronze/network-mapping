@@ -114,10 +114,11 @@ pub(super) fn validate_endpoint_scope(
             || !ports
                 .iter()
                 .any(|&(first, last)| (first..=last).contains(&observation.port))
-            || observation
-                .protocol
-                .as_deref()
-                .is_some_and(|p| p != expected_protocol && p != "unknown")
+            || (observation.kind != "vulnerability"
+                && observation
+                    .protocol
+                    .as_deref()
+                    .is_some_and(|p| p != expected_protocol && p != "unknown"))
             || !allowed_kind
         {
             return Err(SaveScannerResultsError::InvalidUpload(
@@ -469,5 +470,47 @@ mod sanitize_nul_tests {
         .unwrap();
 
         assert!(normalize_upload_observations(&upload).is_err());
+    }
+
+    #[test]
+    fn vulnerability_protocol_keeps_application_label_within_task_scope() {
+        let upload: ScannerResultUpload = serde_json::from_value(serde_json::json!({
+            "protocol_version": 3,
+            "scanner_id": "00000000-0000-0000-0000-000000000001",
+            "task_id": "00000000-0000-0000-0000-000000000002",
+            "upload_id": "00000000-0000-0000-0000-000000000003",
+            "batch_index": 0,
+            "is_final": true,
+            "observations": [{
+                "kind": "vulnerability",
+                "ip": "192.0.2.1",
+                "port": 443,
+                "protocol": "https",
+                "template_id": "fixture",
+                "name": "Fixture",
+                "severity": "info",
+                "matched_at": "https://192.0.2.1/",
+                "source": "nuclei"
+            }]
+        }))
+        .unwrap();
+        let observations = normalize_upload_observations(&upload).unwrap();
+        let targets = ["192.0.2.1/32".parse().unwrap()];
+        let plan = serde_json::json!({"stages": [{"type": "vulnerability_detection"}]});
+        let validate = |targets: &[ipnet::IpNet], ports: &str, plan: &serde_json::Value| {
+            super::validate_endpoint_scope(
+                targets,
+                ports,
+                "vulnerability_scan",
+                plan,
+                &observations,
+            )
+        };
+
+        validate(&targets, "443", &plan).unwrap();
+        assert_eq!(observations[0].protocol.as_deref(), Some("https"));
+        assert!(validate(&["192.0.2.2/32".parse().unwrap()], "443", &plan).is_err());
+        assert!(validate(&targets, "80", &plan).is_err());
+        assert!(validate(&targets, "443", &serde_json::json!({"stages": []})).is_err());
     }
 }

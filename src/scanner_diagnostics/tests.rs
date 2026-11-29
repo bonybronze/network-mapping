@@ -49,7 +49,7 @@ async fn authenticated_transfer_deduplicates_errors_and_checks_ownership() {
     let hash = crate::identity::hash_scanner_token(&token, &pepper).unwrap();
     let other_hash = crate::identity::hash_scanner_token(&other_token, &pepper).unwrap();
     for (id, hash) in [(scanner, &hash), (other, &other_hash)] {
-        client.execute("INSERT INTO scanner_info(scanner_id,create_user,is_enable,runtime_token_hash,diagnostics_capabilities) VALUES($1,7,true,$2,$3)", &[&id.to_string(),hash,&json!({"supported_versions":[1],"can_list_logs":true,"can_collect_logs":true,"can_report_errors":true})]).await.unwrap();
+        client.execute("INSERT INTO scanner_info(scanner_id,create_user,is_enable,runtime_token_hash,diagnostics_capabilities,dispatch_scope) VALUES($1,7,true,$2,$3,'pending_review')", &[&id.to_string(),hash,&json!({"supported_versions":[1],"can_list_logs":true,"can_collect_logs":true,"can_report_errors":true})]).await.unwrap();
     }
     let directory = std::env::temp_dir().join(format!("server-diagnostics-{}", Uuid::now_v7()));
     let state = Diagnostics::new(DiagnosticsConfig {
@@ -106,6 +106,22 @@ async fn authenticated_transfer_deduplicates_errors_and_checks_ownership() {
         test::call_service(&app, unauthorized).await.status(),
         StatusCode::UNAUTHORIZED
     );
+    let pending_review = test::TestRequest::post()
+        .uri(events_path)
+        .insert_header(("Authorization", format!("Bearer {token}")))
+        .set_json(&body)
+        .to_request();
+    assert_eq!(
+        test::call_service(&app, pending_review).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    client
+        .execute(
+            "UPDATE scanner_info SET dispatch_scope='shared' WHERE scanner_id=ANY($1)",
+            &[&[scanner.to_string(), other.to_string()]],
+        )
+        .await
+        .unwrap();
     for _ in 0..2 {
         let request = test::TestRequest::post()
             .uri(events_path)
