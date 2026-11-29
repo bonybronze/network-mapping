@@ -635,9 +635,13 @@ mod tests {
             assert!(!technologies.iter().any(|technology|technology["id"]=="apache"));
 
             // Federation enrichment may add technologies but must keep local OS, versions and evidence.
-            let local_os = json!({"status":"identified","family":"linux","ruleset_revision":1});
             service.send_json_request(ElasticsearchOperation::BulkWrite,Method::POST,&update_path,
-                |r|r.json(&json!({"doc":{"os":local_os}}))).await?;
+                |r|r.json(&json!({"doc":{"os":{"status":"identified","family":"linux","ruleset_revision":1}}}))).await?;
+            let current=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,
+                &format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;
+            let local_os=current["_source"]["os"].clone();
+            assert_eq!(local_os["status"],"identified");
+            assert_eq!(local_os["family"],"linux");
             let mut federation_context=context.clone();
             federation_context.task_source="federation".into();
             federation_context.execution_id="federation-execution".into();
