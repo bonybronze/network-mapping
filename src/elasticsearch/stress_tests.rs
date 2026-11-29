@@ -187,13 +187,13 @@ async fn scan_write_large_data_stress() {
     let client = pool.get().await.unwrap();
     client
         .batch_execute(
-            "INSERT INTO users(id,username,password) VALUES(1,'stress','unused');
+            "INSERT INTO users(id,username,password,role) VALUES(1,'stress','unused',1);
         INSERT INTO search_target_state(owner_id,target_kind,target_key)
         SELECT 1,'ip',host('10.0.0.0'::inet+n) FROM generate_series(1,100000) n;",
         )
         .await
         .unwrap();
-    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable) VALUES($1,1,$2,true)", &[&scanner_id.to_string(), &token_hash]).await.unwrap();
+    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable,dispatch_scope,publish_global) VALUES($1,1,$2,true,'shared',true)", &[&scanner_id.to_string(), &token_hash]).await.unwrap();
     client
         .batch_execute("ANALYZE search_target_state")
         .await

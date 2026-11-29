@@ -9,6 +9,7 @@ struct WebJob {
     cursor: Option<Value>,
     context: ScanBatchContext,
     api_client_id: Option<i32>,
+    publish_global: bool,
 }
 
 // The endpoint execution tracks the latest port observation, not necessarily
@@ -117,10 +118,8 @@ impl ElasticsearchService {
         };
         let execution_id: i32 = row.get("execution_id");
         let context = load_scan_batch_context(&connection, execution_id).await?;
-        let api_client_id = connection.query_one(
-            "SELECT t.api_client_id FROM scan_task t JOIN scan_task_execution e ON e.task_id=t.id WHERE e.id=$1",
-            &[&execution_id],
-        ).await.map_err(|e| e.to_string())?.get(0);
+        let (api_client_id, publish_global) =
+            super::projection::load_projection_scopes(&connection, execution_id).await?;
         Ok(Some(WebJob {
             execution_id,
             token,
@@ -128,6 +127,7 @@ impl ElasticsearchService {
             cursor: row.get("cursor"),
             context,
             api_client_id,
+            publish_global,
         }))
     }
 
@@ -275,11 +275,11 @@ impl ElasticsearchService {
                     .as_bytes(),
                 ),
             )];
-            let mut scopes = vec![("global", 0), ("user", job.context.user_id)];
-            if let Some(id) = job.api_client_id {
-                scopes.push(("api_client", id));
-            }
-            for (scope, id) in scopes {
+            for (scope, id) in super::projection::asset_scopes(
+                job.context.user_id,
+                job.api_client_id,
+                job.publish_global,
+            ) {
                 targets.push((
                     self.inner.config.current_endpoint_index.as_str(),
                     sha256_hex(
@@ -375,6 +375,7 @@ mod tests {
             attempts: 1,
             cursor: None,
             api_client_id: None,
+            publish_global: true,
             context: ScanBatchContext {
                 task_id: "task".into(),
                 execution_id: "execution".into(),
@@ -515,7 +516,7 @@ mod tests {
             service.initialize(&pool).await?;
             {
                 let c=pool.get().await.map_err(|e|e.to_string())?;
-                c.batch_execute("UPDATE scan_task_execution SET execution_status='succeeded' WHERE id=1;
+                c.batch_execute("UPDATE scan_task_execution SET execution_status='succeeded',publish_global=TRUE WHERE id=1;
                     INSERT INTO scan_result_batch(execution_id,upload_id,batch_index,is_final,observation_count) VALUES(1,'upload',0,true,0);
                     INSERT INTO api_client(id,client_id,owner_user_id,name,kind,policy,requested_policy) VALUES(77,gen_random_uuid(),1,'Web fixture','personal','{}','{}');
                     UPDATE scan_task SET api_client_id=77 WHERE id=1;
@@ -538,7 +539,7 @@ mod tests {
             // search visibility deterministic without refreshing each page.
             service.send_json_request(ElasticsearchOperation::IndexAdmin,Method::POST,
                 &format!("/{},{}/_refresh",service.inner.config.execution_endpoint_index,service.inner.config.current_endpoint_index),|r|r).await?;
-            let job=WebJob { execution_id:1, token:Uuid::new_v4(),attempts:1,cursor:None,context:context.clone(),api_client_id:Some(77) };
+            let job=WebJob { execution_id:1, token:Uuid::new_v4(),attempts:1,cursor:None,context:context.clone(),api_client_id:Some(77), publish_global: true };
             let results=service.scan_query(ScanQueryIndex::CurrentEndpoints,&json!({"size":10,"query":{"match_all":{}}})).await?;
             let hits=results.pointer("/hits/hits").and_then(Value::as_array).ok_or("missing enriched hits")?;
             assert_eq!(hits.len(),3);
@@ -611,7 +612,7 @@ mod tests {
             service.persist_scan_batch_prepared(&other_context,std::slice::from_ref(&other),None).await?;
             service.send_json_request(ElasticsearchOperation::IndexAdmin,Method::POST,&format!("/{raw_index}/_refresh"),|r|r).await?;
             service.send_json_request(ElasticsearchOperation::BulkWrite,Method::POST,&update_path,|r|r.json(&json!({"script":{"source":"ctx._source.remove('service_observation_ref'); ctx._source.remove('web');"}}))).await?;
-            let other_job=WebJob { execution_id:1, token:Uuid::new_v4(),attempts:1,cursor:None,context:other_context.clone(),api_client_id:Some(77) };
+            let other_job=WebJob { execution_id:1, token:Uuid::new_v4(),attempts:1,cursor:None,context:other_context.clone(),api_client_id:Some(77), publish_global: true };
             for replay in [&other_job,&job] {
                 service.enrich_web_page(replay).await?;
                 let ambiguous=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,&format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;

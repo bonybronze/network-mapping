@@ -38,6 +38,97 @@ pub(crate) fn sanitize_result_item(item: ScannerResultItem) -> ScannerResultItem
     }
 }
 
+pub(super) fn validate_scanner_fields(
+    upload: &ScannerResultUpload,
+) -> Result<(), SaveScannerResultsError> {
+    if upload.observations.iter().any(|observation| {
+        matches!(
+            observation,
+            ScannerObservation::Service {
+                enrichment: Some(_),
+                ..
+            }
+        )
+    }) {
+        return Err(SaveScannerResultsError::InvalidUpload(
+            "scanner uploads cannot supply import enrichment".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_dns_question(
+    targets: &[String],
+    observation: &crate::dns::DnsObservation,
+) -> Result<(), SaveScannerResultsError> {
+    if crate::dns::canonical_scan_domain(&observation.question.name).is_ok_and(|name| {
+        targets.iter().any(|target| {
+            crate::dns::canonical_scan_domain(target).is_ok_and(|target| target == name)
+        })
+    }) {
+        return Ok(());
+    }
+    Err(SaveScannerResultsError::InvalidUpload(
+        "DNS observation is outside the assigned task targets".into(),
+    ))
+}
+
+pub(super) fn validate_endpoint_scope(
+    networks: &[ipnet::IpNet],
+    port_expression: &str,
+    profile: &str,
+    plan: &Value,
+    observations: &[NormalizedObservation],
+) -> Result<(), SaveScannerResultsError> {
+    let ports = port_expression
+        .split(',')
+        .map(crate::access::parse_port_range)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            SaveScannerResultsError::InvalidUpload("invalid stored task ports".into())
+        })?;
+    let has_stage = |stage: &str| {
+        plan.get("stages")
+            .and_then(Value::as_array)
+            .is_some_and(|stages| stages.iter().any(|item| item["type"] == stage))
+    };
+    for observation in observations {
+        let network = crate::scan_control::target::parse_ip_or_cidr(&observation.ip).map_err(
+            |source_error| SaveScannerResultsError::InvalidIp {
+                ip: observation.ip.clone(),
+                source: source_error,
+            },
+        )?;
+        let expected_protocol = if profile == "udp_inventory" {
+            "udp"
+        } else {
+            "tcp"
+        };
+        let allowed_kind = match observation.kind {
+            "port" => has_stage("port_discovery") || profile == "udp_inventory",
+            "service" => has_stage("service_detection") || profile == "dns_full",
+            "vulnerability" => has_stage("vulnerability_detection"),
+            _ => false,
+        };
+        if !networks.iter().any(|target| target.contains(&network))
+            || !ports
+                .iter()
+                .any(|&(first, last)| (first..=last).contains(&observation.port))
+            || (observation.kind != "vulnerability"
+                && observation
+                    .protocol
+                    .as_deref()
+                    .is_some_and(|p| p != expected_protocol && p != "unknown"))
+            || !allowed_kind
+        {
+            return Err(SaveScannerResultsError::InvalidUpload(
+                "endpoint observation is outside the assigned task scope".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn normalize_upload_observations(
     upload: &ScannerResultUpload,
 ) -> Result<Vec<NormalizedObservation>, SaveScannerResultsError> {
@@ -379,5 +470,47 @@ mod sanitize_nul_tests {
         .unwrap();
 
         assert!(normalize_upload_observations(&upload).is_err());
+    }
+
+    #[test]
+    fn vulnerability_protocol_keeps_application_label_within_task_scope() {
+        let upload: ScannerResultUpload = serde_json::from_value(serde_json::json!({
+            "protocol_version": 3,
+            "scanner_id": "00000000-0000-0000-0000-000000000001",
+            "task_id": "00000000-0000-0000-0000-000000000002",
+            "upload_id": "00000000-0000-0000-0000-000000000003",
+            "batch_index": 0,
+            "is_final": true,
+            "observations": [{
+                "kind": "vulnerability",
+                "ip": "192.0.2.1",
+                "port": 443,
+                "protocol": "https",
+                "template_id": "fixture",
+                "name": "Fixture",
+                "severity": "info",
+                "matched_at": "https://192.0.2.1/",
+                "source": "nuclei"
+            }]
+        }))
+        .unwrap();
+        let observations = normalize_upload_observations(&upload).unwrap();
+        let targets = ["192.0.2.1/32".parse().unwrap()];
+        let plan = serde_json::json!({"stages": [{"type": "vulnerability_detection"}]});
+        let validate = |targets: &[ipnet::IpNet], ports: &str, plan: &serde_json::Value| {
+            super::validate_endpoint_scope(
+                targets,
+                ports,
+                "vulnerability_scan",
+                plan,
+                &observations,
+            )
+        };
+
+        validate(&targets, "443", &plan).unwrap();
+        assert_eq!(observations[0].protocol.as_deref(), Some("https"));
+        assert!(validate(&["192.0.2.2/32".parse().unwrap()], "443", &plan).is_err());
+        assert!(validate(&targets, "80", &plan).is_err());
+        assert!(validate(&targets, "443", &serde_json::json!({"stages": []})).is_err());
     }
 }

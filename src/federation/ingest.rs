@@ -18,7 +18,7 @@ use crate::identity::hash_scanner_token;
 use crate::maxmind::MaxMindState;
 use crate::result_ingest::model::ImportEnrichment;
 use crate::result_ingest::{
-    SaveScannerResultsError, ScannerObservation, ScannerResultUpload, save_scanner_results,
+    ResultOrigin, SaveScannerResultsError, ScannerObservation, ScannerResultUpload, save_results,
 };
 
 /// typed 协议单批观察上限（与 result_ingest 校验一致）。
@@ -226,7 +226,7 @@ pub async fn write_es_batch(
         observations,
         results: Vec::new(),
     };
-    save_scanner_results(
+    save_results(
         pool,
         maxmind,
         elasticsearch,
@@ -234,6 +234,7 @@ pub async fn write_es_batch(
         &upload,
         token,
         pepper,
+        ResultOrigin::Federation,
     )
     .await
 }

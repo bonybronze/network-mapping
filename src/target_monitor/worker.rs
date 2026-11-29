@@ -1,6 +1,5 @@
 //! 目标监控调度：租约清扫 → 到期规则派发扫描任务 → 终态 diff 收尾 → 事件与清理。
 use crate::elasticsearch::{ElasticsearchService, ScanQueryIndex};
-use crate::maxmind::MaxMindState;
 use crate::system_maintenance::SystemMaintenanceState;
 use chrono::Utc;
 use deadpool_postgres::Pool;
@@ -16,7 +15,6 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) async fn run(
     pool: Pool,
     elasticsearch: ElasticsearchService,
-    maxmind: actix_web::web::Data<MaxMindState>,
     maintenance: actix_web::web::Data<SystemMaintenanceState>,
     mut stopping: watch::Receiver<bool>,
 ) {
@@ -25,7 +23,7 @@ pub(crate) async fn run(
             return;
         }
         if !maintenance.snapshot().await.enabled
-            && let Err(error) = tick(&pool, &elasticsearch, &maxmind).await
+            && let Err(error) = tick(&pool, &elasticsearch).await
         {
             tracing::warn!(event="TargetMonitorTickFailed", error_message=%error, "目标监控调度周期失败");
         }
@@ -36,13 +34,9 @@ pub(crate) async fn run(
     }
 }
 
-pub(super) async fn tick(
-    pool: &Pool,
-    elasticsearch: &ElasticsearchService,
-    maxmind: &MaxMindState,
-) -> Result<(), Error> {
+pub(super) async fn tick(pool: &Pool, elasticsearch: &ElasticsearchService) -> Result<(), Error> {
     crate::scan_control::dispatch::sweep_expired_leases(pool).await?;
-    dispatch_due(pool, maxmind).await?;
+    dispatch_due(pool).await?;
     finalize_runs(pool, elasticsearch).await?;
     cleanup(pool).await?;
     Ok(())
@@ -55,13 +49,16 @@ struct DueRule {
     owner_id: i32,
     owner_name: String,
     owner_role: i32,
+    revision: i64,
     target_type: String,
     targets: Vec<String>,
     ports: String,
     profile: String,
+    target_family: Option<String>,
 }
 
-pub(super) async fn dispatch_due(pool: &Pool, maxmind: &MaxMindState) -> Result<(), Error> {
+pub(super) async fn dispatch_due(pool: &Pool) -> Result<(), Error> {
+    cancel_unauthorized_tasks(pool).await?;
     let due: Vec<DueRule> = {
         let mut conn = pool.get().await?;
         let tx = conn.transaction().await?;
@@ -97,31 +94,20 @@ pub(super) async fn dispatch_due(pool: &Pool, maxmind: &MaxMindState) -> Result<
                 owner_id: row.get("created_by"),
                 owner_name: row.get("username"),
                 owner_role: row.get("role"),
+                revision: row.get("revision"),
                 target_type: row.get("target_type"),
                 targets: row.get("targets"),
                 ports: row.get("ports"),
                 profile: row.get("scan_profile"),
+                target_family: row.get("target_family"),
             });
         }
         tx.commit().await?;
         due
     };
     for rule in due {
-        match create_monitor_task(pool, maxmind, &rule).await {
-            Ok(task_id) => {
-                let metadata =
-                    json!({"target_monitor": {"rule_id": rule.rule_id, "run_id": rule.run_id}});
-                let conn = pool.get().await?;
-                conn.execute(
-                    "UPDATE scan_task SET task_source='monitor', generation_metadata=$2 WHERE task_id=$1",
-                    &[&task_id, &metadata],
-                ).await?;
-                conn.execute(
-                    "UPDATE target_monitor_run SET task_id=$2,status='running' WHERE id=$1",
-                    &[&rule.run_id, &task_id],
-                )
-                .await?;
-            }
+        match create_monitor_task(pool, &rule).await {
+            Ok(()) => {}
             Err(reason) => {
                 let conn = pool.get().await?;
                 conn.execute(
@@ -135,56 +121,92 @@ pub(super) async fn dispatch_due(pool: &Pool, maxmind: &MaxMindState) -> Result<
     Ok(())
 }
 
-async fn create_monitor_task(
-    pool: &Pool,
-    maxmind: &MaxMindState,
-    rule: &DueRule,
-) -> Result<String, &'static str> {
-    let capable: bool = pool.get().await.map_err(|_| "database_unavailable")?.query_one(
-        "SELECT EXISTS(SELECT 1 FROM scanner_info WHERE is_enable AND deleted_at IS NULL AND scan_capabilities->'profiles' ? $1)",
-        &[&rule.profile],
-    ).await.map_err(|_| "database_unavailable")?.get(0);
+async fn cancel_unauthorized_tasks(pool: &Pool) -> Result<(), Error> {
+    let mut conn = pool.get().await?;
+    let tx = conn.transaction().await?;
+    let affected = tx.query(
+        "UPDATE scan_task_execution e
+         SET execution_status=CASE WHEN e.execution_status='pending' THEN 'cancelled' ELSE e.execution_status END,
+             task_end_time=CASE WHEN e.execution_status='pending' THEN $1 ELSE e.task_end_time END,
+             cancel_requested=(e.execution_status='running'), failure_reason='monitor authorization changed'
+         FROM scan_task t WHERE t.id=e.task_id AND t.task_source='monitor'
+           AND e.execution_status IN ('pending','running') AND NOT e.cancel_requested
+           AND NOT monitor_scan_task_enabled(t) RETURNING e.task_id;",
+        &[&crate::clock::get_unix_epoch_ms()],
+    ).await?;
+    for id in affected
+        .iter()
+        .map(|r| r.get::<_, i32>(0))
+        .collect::<std::collections::HashSet<_>>()
+    {
+        crate::scan_control::dispatch::refresh_task_aggregate(&tx, id).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn create_monitor_task(pool: &Pool, rule: &DueRule) -> Result<(), &'static str> {
+    let mut conn = pool.get().await.map_err(|_| "database_unavailable")?;
+    let tx = conn
+        .transaction()
+        .await
+        .map_err(|_| "database_unavailable")?;
+    let capable: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM scanner_info WHERE is_enable AND deleted_at IS NULL
+           AND (dispatch_scope='shared' OR (dispatch_scope='dedicated' AND dispatch_owner_id=$2))
+           AND scan_capabilities->'profiles' ? $1)",
+            &[&rule.profile, &rule.owner_id],
+        )
+        .await
+        .map_err(|_| "database_unavailable")?
+        .get(0);
     if !capable {
         return Err("no_scanner");
     }
-    let remark = format!("目标监控：{}", rule.name);
-    if rule.target_type == "domain" {
-        let plan = crate::scan_control::creation::build_scan_plan("dns_records")
-            .map_err(|_| "invalid_plan")?;
-        let task_id = Uuid::now_v7().to_string();
-        let metadata = json!({"target_monitor": {"rule_id": rule.rule_id, "run_id": rule.run_id}});
-        let mut conn = pool.get().await.map_err(|_| "database_unavailable")?;
-        let tx = conn
-            .transaction()
-            .await
-            .map_err(|_| "database_unavailable")?;
-        crate::access::ensure_scan_authorized(&tx, rule.owner_id, None)
-            .await
-            .map_err(|error| match error {
-                crate::access::UpdateError::Forbidden => "authorization_changed",
-                _ => "database_unavailable",
-            })?;
-        let db_id: i32 = tx.query_one(
-            "INSERT INTO scan_task(user_id,task_id,task_initiator,task_target,task_port,task_level,remarks,dispatch_mode,address_family,scan_profile,scan_plan,task_kind,dns_targets,dns_resolvers,generation_metadata,task_source) \
-             VALUES($1,$2,$3,ARRAY[]::INET[],'53',1,$4,'automatic','ipv4','dns_records',$5,'dns',$6,'[]'::JSONB,$7,'monitor') RETURNING id",
-            &[&rule.owner_id,&task_id,&rule.owner_name,&remark,&plan,&rule.targets,&metadata],
-        ).await.map_err(|_| "database_unavailable")?.get(0);
-        tx.execute(
-            "INSERT INTO scan_task_execution(execution_id,task_id,requested_scanner_id) VALUES($1,$2,NULL)",
-            &[&Uuid::now_v7().to_string(), &db_id],
-        ).await.map_err(|_| "database_unavailable")?;
-        tx.commit().await.map_err(|_| "database_unavailable")?;
-        return Ok(task_id);
+    let authorized = tx
+        .query_opt(
+            "SELECT id FROM target_monitor_rule WHERE id=$1 AND revision=$2 AND enabled
+           AND deleted_at IS NULL AND monitor_targets_allowed(created_by,target_type,targets)
+           FOR SHARE;",
+            &[&rule.rule_id, &rule.revision],
+        )
+        .await
+        .map_err(|_| "database_unavailable")?
+        .is_some();
+    if !authorized {
+        return Err("authorization_changed");
     }
-    let task = crate::scan_control::creation::STask::new(
-        crate::scan_control::target::TargetIP::S(&rule.targets.join(",")),
-        &rule.owner_name,
-        Some(&rule.ports),
-        Some(&remark),
-    )
-    .map_err(|_| "invalid_targets")?;
     let plan = crate::scan_control::creation::build_scan_plan(&rule.profile)
         .map_err(|_| "invalid_plan")?;
+    let task_id = Uuid::now_v7().to_string();
+    let remark = format!("目标监控：{}", rule.name);
+    let metadata = json!({"target_monitor": {"rule_id": rule.rule_id, "run_id": rule.run_id, "rule_revision": rule.revision}});
+    let is_dns = rule.target_type == "domain";
+    let family = rule.target_family.as_deref().unwrap_or("ipv4");
+    let task_pk: i32 = tx.query_one(
+        "INSERT INTO scan_task (user_id,task_id,task_initiator,task_target,task_port,task_level,
+          remarks,dispatch_mode,address_family,scan_profile,scan_plan,task_kind,dns_targets,
+          dns_resolvers,generation_metadata,task_source)
+         VALUES ($1,$2,$3,CASE WHEN $4 THEN ARRAY[]::INET[] ELSE ARRAY(SELECT unnest($5::TEXT[])::INET) END,
+          $6,1,$7,CASE WHEN $4 THEN 'automatic' ELSE 'manual' END,$8,$9,$10,
+          CASE WHEN $4 THEN 'dns' ELSE 'ip' END,CASE WHEN $4 THEN $5 ELSE ARRAY[]::TEXT[] END,
+          '[]'::JSONB,$11,'monitor') RETURNING id;",
+        &[&rule.owner_id, &task_id, &rule.owner_name, &is_dns, &rule.targets, &rule.ports,
+          &remark, &family, &rule.profile, &plan, &metadata],
+    ).await.map_err(|_| "database_unavailable")?.get(0);
+    tx.execute(
+        "INSERT INTO scan_task_execution(execution_id,task_id) VALUES($1,$2)",
+        &[&Uuid::now_v7().to_string(), &task_pk],
+    )
+    .await
+    .map_err(|_| "database_unavailable")?;
+    tx.execute(
+        "UPDATE target_monitor_run SET task_id=$2,status='running' WHERE id=$1",
+        &[&rule.run_id, &task_id],
+    )
+    .await
+    .map_err(|_| "database_unavailable")?;
     let actor = crate::admin::UserBaseI {
         id: rule.owner_id,
         username: rule.owner_name.clone(),
@@ -193,32 +215,17 @@ async fn create_monitor_task(
         limit_login: false,
         enable_2fa: false,
     };
-    let created = task
-        .add(
-            pool,
-            1,
-            rule.owner_id,
-            "manual",
-            &[None],
-            &rule.profile,
-            &plan,
-            None,
-            &crate::audit::AuditContext::cli("target-monitor"),
-            &actor,
-            maxmind,
-        )
-        .await
-        .map_err(|error| {
-            if matches!(
-                error.downcast_ref::<crate::access::UpdateError>(),
-                Some(crate::access::UpdateError::Forbidden)
-            ) {
-                "authorization_changed"
-            } else {
-                "create_failed"
-            }
-        })?;
-    created.task_ids.into_iter().next().ok_or("create_failed")
+    let event = crate::audit::AuditEvent::user("task", "task.create", "success", &actor)
+        .resource("task", task_id);
+    crate::audit::write(
+        &tx,
+        &crate::audit::AuditContext::cli("target-monitor"),
+        &event,
+    )
+    .await
+    .map_err(|_| "database_unavailable")?;
+    tx.commit().await.map_err(|_| "database_unavailable")?;
+    Ok(())
 }
 
 async fn notify_skip(pool: &Pool, rule: &DueRule, reason: &str) -> Result<(), Error> {

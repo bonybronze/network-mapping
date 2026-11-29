@@ -43,7 +43,7 @@ async fn setup_with_receipt_count(
         .documents
         .retain(|(index, _), _| !index.contains("endpoints"));
     pool.get().await.unwrap().execute("INSERT INTO scan_result_batch(execution_id,upload_id,batch_index,is_final,observation_count,storage_backend,payload_checksum,storage_references) VALUES(1,'upload',0,true,$1,'elasticsearch',$2,$3)",&[&receipt_count,&receipt.payload_checksum,&json!(receipt.indices)]).await.unwrap();
-    pool.get().await.unwrap().batch_execute("UPDATE scan_task_execution SET execution_status='succeeded',result_ip_count=77,result_port_count=88").await.unwrap();
+    pool.get().await.unwrap().batch_execute("UPDATE scan_task_execution SET execution_status='succeeded',publish_global=TRUE,result_ip_count=77,result_port_count=88").await.unwrap();
     (pool, schema, fixture, service)
 }
 async fn cleanup(pool: &Pool, schema: &str) {
@@ -286,7 +286,7 @@ async fn live_transport_rebuild_resumes_and_preserves_raw_documents() {
         let receipt=writer.persist_scan_batch_prepared(&context,&observations,None).await?;
         service.refresh_rebuild_index(&source).await?;
         pool.get().await.map_err(|e|e.to_string())?.execute("INSERT INTO scan_result_batch(execution_id,upload_id,batch_index,is_final,observation_count,storage_backend,payload_checksum,storage_references) VALUES(1,'upload',0,false,984,'elasticsearch',$1,$2)",&[&receipt.payload_checksum,&json!(receipt.indices)]).await.map_err(|e|e.to_string())?;
-        pool.get().await.map_err(|e|e.to_string())?.batch_execute("UPDATE scan_task_execution SET execution_status='succeeded'").await.map_err(|e|e.to_string())?;
+        pool.get().await.map_err(|e|e.to_string())?.batch_execute("UPDATE scan_task_execution SET execution_status='succeeded',publish_global=TRUE WHERE id=1").await.map_err(|e|e.to_string())?;
         let source_identity=service.rebuild_source().await?;
         let raw_before=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::POST,&format!("/{source}/_search"),|r|r.json(&json!({"size":10,"sort":[{"observation_key":"asc"}]}))).await?;
         let stop=AtomicBool::new(false);
@@ -729,7 +729,7 @@ async fn full_size_pages_and_parallel_publication_preserve_execution_order() {
         2000,
     ))
     .unwrap();
-    pool.get().await.unwrap().batch_execute("INSERT INTO scan_task_execution(id,execution_id,task_id,execution_status) VALUES(2,'execution-2',1,'succeeded')").await.unwrap();
+    pool.get().await.unwrap().batch_execute("INSERT INTO scan_task_execution(id,execution_id,task_id,execution_status,publish_global) VALUES(2,'execution-2',1,'succeeded',TRUE)").await.unwrap();
     {
         let mut state = fixture.state.lock().unwrap();
         let ((index, _), source) = state.documents.iter().next().unwrap();
@@ -1120,5 +1120,38 @@ async fn new_index_mode_never_deletes_existing_projection_targets() {
             .any(|p| p.starts_with("DELETE "))
     );
     assert!(load(&pool, STATE_KEY).await.unwrap().is_none());
+    cleanup(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+async fn rebuild_excludes_unreviewed_historical_execution_from_global_scope() {
+    let (pool, schema, fixture, service) = setup(1).await;
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE scan_task_execution SET publish_global=FALSE WHERE id=1",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .rebuild_transport_endpoints(&pool, TransportRebuildMode::NewIndex)
+            .await
+            .unwrap(),
+        1
+    );
+    let scopes: Vec<_> = fixture
+        .state
+        .lock()
+        .unwrap()
+        .documents
+        .iter()
+        .filter(|((index, _), _)| index == &service.inner.config.current_endpoint_index)
+        .map(|(_, doc)| doc["scope_type"].clone())
+        .collect();
+    assert_eq!(scopes, [json!("user")]);
     cleanup(&pool, &schema).await;
 }

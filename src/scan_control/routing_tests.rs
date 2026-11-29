@@ -461,7 +461,7 @@ impl Fixture {
     async fn scanner(&self) -> Uuid {
         let id = Uuid::now_v7();
         let c = self.pool.get().await.unwrap();
-        c.execute("INSERT INTO scanner_info(scanner_id,name,create_user,runtime_token_hash,is_enable,last_seen_at,runtime_state,supports_ipv4,ipv4_ready,scan_capabilities) VALUES($1,$1,$2,$3,true,NOW(),'idle',true,true,$4)", &[&id.to_string(),&self.owner,&hash_scanner_token(&token(id),PEPPER).unwrap(),&json!({"profiles":["port_only","dns_records","vulnerability_scan"],"explicit_dns_resolvers":true})]).await.unwrap();
+        c.execute("INSERT INTO scanner_info(scanner_id,name,create_user,runtime_token_hash,is_enable,last_seen_at,runtime_state,supports_ipv4,ipv4_ready,scan_capabilities,dispatch_scope,publish_global) VALUES($1,$1,$2,$3,true,NOW(),'idle',true,true,$4,'shared',true)", &[&id.to_string(),&self.owner,&hash_scanner_token(&token(id),PEPPER).unwrap(),&json!({"profiles":["port_only","dns_records","vulnerability_scan"],"explicit_dns_resolvers":true})]).await.unwrap();
         id
     }
     async fn task(&self, mode: &str, requested: Option<Uuid>) -> (i32, Uuid, i32) {
@@ -1670,4 +1670,63 @@ async fn native_service_creation_and_preview_agree_on_node_capabilities() {
     assert_eq!(passive_tasks, 0);
     drop(app);
     f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+async fn dispatch_scope_blocks_unreviewed_and_cross_user_claims() {
+    let fixture = Fixture::new().await;
+    let scanner = fixture.scanner().await;
+    let (_, selected, _) = fixture.task("selected", Some(scanner)).await;
+    let connection = fixture.pool.get().await.unwrap();
+    let other: i32 = connection.query_one(
+        "INSERT INTO users(username,password,role) VALUES('dedicated_owner','unused',0) RETURNING id", &[],
+    ).await.unwrap().get(0);
+    connection
+        .execute(
+            "UPDATE scanner_info SET dispatch_scope='pending_review' WHERE scanner_id=$1",
+            &[&scanner.to_string()],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        apply_task(&fixture.pool, scanner, &token(scanner), PEPPER).await,
+        Err(ApplyTaskError::ScannerUnauthorized),
+    ));
+    connection.execute(
+        "UPDATE scanner_info SET dispatch_scope='dedicated', dispatch_owner_id=$2 WHERE scanner_id=$1",
+        &[&scanner.to_string(), &other],
+    ).await.unwrap();
+    assert!(matches!(
+        apply_task(&fixture.pool, scanner, &token(scanner), PEPPER).await,
+        Err(ApplyTaskError::NoTask),
+    ));
+    assert!(matches!(
+        recover_scanner_task(
+            &fixture.pool,
+            scanner,
+            Some(selected),
+            None,
+            &token(scanner),
+            PEPPER
+        )
+        .await,
+        Err(ApplyTaskError::NoTask),
+    ));
+    connection
+        .execute(
+            "UPDATE scanner_info SET dispatch_owner_id=$2 WHERE scanner_id=$1",
+            &[&scanner.to_string(), &fixture.owner],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        apply_task(&fixture.pool, scanner, &token(scanner), PEPPER)
+            .await
+            .unwrap()
+            .task_id,
+        selected,
+    );
+    drop(connection);
+    fixture.finish().await;
 }

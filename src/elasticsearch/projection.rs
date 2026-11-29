@@ -12,6 +12,7 @@ struct ProjectionJob {
     phase: String,
     context: ScanBatchContext,
     api_client_id: Option<i32>,
+    publish_global: bool,
 }
 
 pub(super) struct ProjectionPage {
@@ -27,6 +28,33 @@ pub(super) struct FetchedProjectionPage {
     pub(super) cursor: Option<Value>,
     pub(super) done: bool,
     pub(super) search_ms: u64,
+}
+
+pub(super) async fn load_projection_scopes<C: GenericClient + Sync>(
+    connection: &C,
+    execution_id: i32,
+) -> Result<(Option<i32>, bool), String> {
+    let row = connection
+        .query_one(
+            "SELECT t.api_client_id, scan_execution_global_allowed(t,e)
+         FROM scan_task t JOIN scan_task_execution e ON e.task_id=t.id WHERE e.id=$1",
+            &[&execution_id],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((row.get(0), row.get(1)))
+}
+
+pub(super) fn asset_scopes(
+    user_id: i32,
+    api_client_id: Option<i32>,
+    publish_global: bool,
+) -> impl Iterator<Item = (&'static str, i32)> {
+    publish_global
+        .then_some(("global", 0))
+        .into_iter()
+        .chain(std::iter::once(("user", user_id)))
+        .chain(api_client_id.map(|id| ("api_client", id)))
 }
 
 impl ElasticsearchService {
@@ -64,6 +92,8 @@ impl ElasticsearchService {
             .map_err(|e| e.to_string())?;
         let job = if let Some(row) = row {
             let database_id = row.get("execution_id");
+            let (api_client_id, publish_global) =
+                load_projection_scopes(&transaction, database_id).await?;
             Some(ProjectionJob {
                 database_id,
                 token,
@@ -71,7 +101,8 @@ impl ElasticsearchService {
                 cursor: row.get("cursor"),
                 phase: row.get("phase"),
                 context: load_scan_batch_context(&transaction, database_id).await?,
-                api_client_id: transaction.query_one("SELECT t.api_client_id FROM scan_task t JOIN scan_task_execution e ON e.task_id=t.id WHERE e.id=$1", &[&database_id]).await.map_err(|e|e.to_string())?.get(0),
+                api_client_id,
+                publish_global,
             })
         } else {
             None
@@ -196,7 +227,7 @@ impl ElasticsearchService {
                     return Ok(());
                 }
                 let page = self.with_projection_lease(pool, &job,
-                    self.promote_execution_page(&job.context, job.cursor.as_ref(), job.api_client_id)).await?;
+                    self.promote_execution_page(&job.context, job.cursor.as_ref(), job.api_client_id, job.publish_global)).await?;
                 self.checkpoint_projection(pool, &job, &page).await?;
                 info!(event = "ScanProjectionPageCompleted", execution_id = %job.context.execution_id,
                     endpoints = page.endpoints, final_page = page.done,
@@ -225,11 +256,15 @@ impl ElasticsearchService {
     }
 
     // Also used by the offline migration, which has no online outbox lease.
-    pub(super) async fn promote_execution(&self, context: &ScanBatchContext) -> Result<(), String> {
+    pub(super) async fn promote_execution(
+        &self,
+        context: &ScanBatchContext,
+        publish_global: bool,
+    ) -> Result<(), String> {
         let mut cursor = None;
         loop {
             let page = self
-                .promote_execution_page(context, cursor.as_ref(), None)
+                .promote_execution_page(context, cursor.as_ref(), None, publish_global)
                 .await?;
             cursor = page.cursor;
             if page.done {
@@ -308,6 +343,7 @@ impl ElasticsearchService {
         context: &ScanBatchContext,
         hits: &[Value],
         api_client_id: Option<i32>,
+        publish_global: bool,
     ) -> Result<u64, String> {
         // A page contains distinct endpoint keys and scopes. Its bulks can run
         // concurrently offline; the caller still waits for the entire page before
@@ -341,11 +377,9 @@ impl ElasticsearchService {
                 .get("port")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| "端点缺少 port".to_owned())?;
-            let mut scopes = vec![("global", 0), ("user", context.user_id)];
-            if let Some(id) = api_client_id {
-                scopes.push(("api_client", id));
-            }
-            for (scope_type, scope_id) in scopes {
+            for (scope_type, scope_id) in
+                asset_scopes(context.user_id, api_client_id, publish_global)
+            {
                 let mut scoped = source.clone();
                 scoped["scope_type"] = json!(scope_type);
                 scoped["scope_id"] = json!(scope_id);
@@ -398,10 +432,11 @@ impl ElasticsearchService {
         context: &ScanBatchContext,
         cursor: Option<&Value>,
         api_client_id: Option<i32>,
+        publish_global: bool,
     ) -> Result<ProjectionPage, String> {
         let page = self.fetch_projection_page(context, cursor).await?;
         let endpoints = self
-            .write_projection_page(context, &page.hits, api_client_id)
+            .write_projection_page(context, &page.hits, api_client_id, publish_global)
             .await?;
         Ok(ProjectionPage {
             cursor: page.cursor,

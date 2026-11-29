@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) const STATE_KEY: &str = "transport_endpoints_rebuild";
-pub(super) const FORMAT_VERSION: u32 = 1;
+pub(super) const FORMAT_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Execution {
@@ -9,6 +9,7 @@ pub(super) struct Execution {
     pub context: ScanBatchContext,
     pub succeeded: bool,
     pub api_client_id: Option<i32>,
+    pub publish_global: bool,
     #[serde(skip)]
     pub source_count: Option<u64>,
 }
@@ -150,7 +151,8 @@ pub(super) async fn executions(pool: &Pool) -> Result<Vec<Execution>, String> {
     let connection = pool.get().await.map_err(|e| e.to_string())?;
     let rows = connection.query(
         "SELECT jsonb_build_object('id',e.id,'succeeded',e.execution_status='succeeded',
-           'api_client_id',t.api_client_id,'context',jsonb_build_object(
+           'api_client_id',t.api_client_id,'publish_global',scan_execution_global_allowed(t,e),
+           'context',jsonb_build_object(
              'task_id',t.task_id,'execution_id',e.execution_id,'user_id',t.user_id,
              'task_source',t.task_source,'scanner_id',COALESCE(e.assigned_scanner_id,e.requested_scanner_id,'unknown'),
              'scanner_name',s.name,'upload_id','','batch_index',0,'is_final',false))

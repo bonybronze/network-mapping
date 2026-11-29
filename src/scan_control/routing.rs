@@ -325,7 +325,9 @@ pub async fn candidates<C: GenericClient + Sync>(
         EXISTS(SELECT 1 FROM scan_task_execution e WHERE e.assigned_scanner_id=s.scanner_id AND e.execution_status='running') AS busy, \
         (SELECT COUNT(*) FROM scan_task_routing r JOIN scan_task t ON t.id=r.task_id WHERE r.preferred_scanner_id=s.scanner_id \
          AND r.prefer_until>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT AND t.task_status='pending') AS reservations \
-        FROM scanner_info s WHERE s.is_enable AND s.deleted_at IS NULL AND s.accepting_tasks AND s.runtime_state <> 'stopping' \
+        FROM scanner_info s WHERE s.is_enable AND s.deleted_at IS NULL
+        AND (s.dispatch_scope='shared' OR (s.dispatch_scope='dedicated' AND s.dispatch_owner_id=$7))
+        AND s.accepting_tasks AND s.runtime_state <> 'stopping' \
         AND s.last_seen_at >= NOW()-({})*INTERVAL '1 second' \
         AND (($1='ipv4' AND s.supports_ipv4 AND s.ipv4_ready) OR ($1='ipv6' AND s.supports_ipv6 AND s.ipv6_ready)) \
         AND s.scan_capabilities->'profiles' ? $2 \
@@ -347,6 +349,7 @@ pub async fn candidates<C: GenericClient + Sync>(
                 &explicit,
                 &required_services,
                 &scan_plan,
+                &owner,
             ],
         )
         .await?;
@@ -401,7 +404,7 @@ pub fn claim_guard(scanner_parameter: &str) -> String {
         "(t.dispatch_mode <> 'automatic' OR NOT COALESCE((SELECT (document->>'enabled')::BOOLEAN FROM runtime_configuration WHERE namespace='scan_routing'),TRUE) \
        OR NOT EXISTS(SELECT 1 FROM scan_task_routing r JOIN scanner_info p ON p.scanner_id=r.preferred_scanner_id \
         WHERE r.task_id=t.id AND r.preferred_scanner_id <> {scanner_parameter} AND r.prefer_until>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT \
-        AND p.is_enable AND p.deleted_at IS NULL AND p.accepting_tasks AND p.runtime_state<>'stopping' \
+        AND user_scan_scanner_allowed(t, p.scanner_id) AND p.accepting_tasks AND p.runtime_state<>'stopping' \
         AND p.last_seen_at>=NOW()-({})*INTERVAL '1 second' \
         AND ((t.address_family='ipv4' AND p.supports_ipv4 AND p.ipv4_ready) OR (t.address_family='ipv6' AND p.supports_ipv6 AND p.ipv6_ready)) \
         AND p.scan_capabilities->'profiles' ? t.scan_profile \

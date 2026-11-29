@@ -3,7 +3,6 @@ use crate::admin::UserBaseI;
 use crate::audit::AuditContext;
 use crate::config::ElasticsearchConfig;
 use crate::elasticsearch::ElasticsearchService;
-use crate::maxmind::MaxMindState;
 use crate::runtime_config::{RuntimeSettings, RuntimeSettingsBootstrap};
 use deadpool_postgres::{Manager, Pool};
 use serde_json::json;
@@ -251,7 +250,6 @@ async fn dispatch_skips_without_scanner_then_creates_monitor_task_and_degrades_w
     .await
     .unwrap();
     let rule_id: Uuid = serde_json::from_value(rule["id"].clone()).unwrap();
-    let maxmind = MaxMindState::from_directory(std::path::Path::new("/nonexistent-maxmind"));
     let es = ElasticsearchService::new(
         serde_json::from_value::<ElasticsearchConfig>(json!({"enabled": false})).unwrap(),
     )
@@ -269,7 +267,7 @@ async fn dispatch_skips_without_scanner_then_creates_monitor_task_and_degrades_w
         .unwrap();
 
     // 无扫描器：运行跳过并产生站内提示。
-    worker::dispatch_due(&pool, &maxmind).await.unwrap();
+    worker::dispatch_due(&pool).await.unwrap();
     let row = pool
         .get()
         .await
@@ -297,8 +295,8 @@ async fn dispatch_skips_without_scanner_then_creates_monitor_task_and_degrades_w
 
     // 有扫描器：创建 task_source=monitor 的任务并关联运行。
     pool.get().await.unwrap().execute(
-        "INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable,scan_capabilities) \
-         VALUES('01952f0c-0000-7000-8000-000000000001',1,'hash',true,'{\"profiles\":{\"service_inventory\":{}}}'::JSONB)",
+        "INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable,scan_capabilities,dispatch_scope) \
+         VALUES('01952f0c-0000-7000-8000-000000000001',1,'hash',true,'{\"profiles\":{\"service_inventory\":{}}}'::JSONB,'shared')",
         &[],
     ).await.unwrap();
     pool.get()
@@ -310,7 +308,7 @@ async fn dispatch_skips_without_scanner_then_creates_monitor_task_and_degrades_w
         )
         .await
         .unwrap();
-    worker::dispatch_due(&pool, &maxmind).await.unwrap();
+    worker::dispatch_due(&pool).await.unwrap();
     let run = pool.get().await.unwrap().query_one(
         "SELECT id,task_id,status,target_type,targets,baseline FROM target_monitor_run WHERE rule_id=$1 ORDER BY id DESC LIMIT 1",
         &[&rule_id],
@@ -534,5 +532,80 @@ async fn startup_applies_inbox_and_monitor_migrations_for_older_init_files() {
         .get(0);
     assert!(severity_def.contains("info"));
     drop(c);
+    cleanup(pool, schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable NOTIFICATION_TEST_DATABASE_URL"]
+async fn revoked_monitor_policy_blocks_new_dispatch_and_cancels_queued_work() {
+    let (pool, schema) = database().await;
+    let settings = settings(&pool).await;
+    let audit = AuditContext::cli("target-monitor-revocation-test");
+    let member = user(2, 2);
+    let connection = pool.get().await.unwrap();
+    connection.batch_execute(
+        r#"INSERT INTO setting(item_type,key,value) VALUES('notification','monitor_user_enabled','true');
+           INSERT INTO scanner_info(scanner_id,create_user,is_enable,scan_capabilities,dispatch_scope)
+           VALUES('01952f0c-0000-7000-8000-000000000007',1,true,'{"profiles":["service_inventory"]}','shared');"#,
+    ).await.unwrap();
+    let first = rules::create(&pool, &member, &settings, ip_input(&["192.0.2.1"]), &audit)
+        .await
+        .unwrap();
+    let second = rules::create(&pool, &member, &settings, ip_input(&["192.0.2.2"]), &audit)
+        .await
+        .unwrap();
+    let first_id: Uuid = serde_json::from_value(first["id"].clone()).unwrap();
+    let second_id: Uuid = serde_json::from_value(second["id"].clone()).unwrap();
+    rules::run_now(&pool, &member, first_id, &audit)
+        .await
+        .unwrap();
+    worker::dispatch_due(&pool).await.unwrap();
+    assert!(
+        connection
+            .query_one(
+                "SELECT monitor_scan_task_enabled(t) FROM scan_task t WHERE task_source='monitor'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+    connection
+        .batch_execute("UPDATE setting SET value='false' WHERE item_type='notification' AND key='monitor_user_enabled';")
+        .await
+        .unwrap();
+    assert_eq!(
+        rules::run_now(&pool, &user(1, 1), second_id, &audit)
+            .await
+            .unwrap_err()
+            .status,
+        actix_web::http::StatusCode::FORBIDDEN
+    );
+    connection
+        .execute(
+            "UPDATE target_monitor_rule SET next_run_at=NOW() WHERE id=$1",
+            &[&second_id],
+        )
+        .await
+        .unwrap();
+    worker::dispatch_due(&pool).await.unwrap();
+    let executions = connection.query(
+        "SELECT e.execution_status FROM scan_task_execution e JOIN scan_task t ON t.id=e.task_id WHERE t.task_source='monitor'",
+        &[],
+    ).await.unwrap();
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].get::<_, String>(0), "cancelled");
+    assert_eq!(
+        connection
+            .query_one(
+                "SELECT skip_reason FROM target_monitor_run WHERE rule_id=$1",
+                &[&second_id],
+            )
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        "authorization_changed"
+    );
+    drop(connection);
     cleanup(pool, schema).await;
 }

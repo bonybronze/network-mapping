@@ -1269,9 +1269,9 @@ pub(crate) async fn scanner_heartbeat_handler(
             .query_opt(
                 "UPDATE scan_task_execution e SET lease_expires_at = CASE \
                  WHEN e.maintenance_hold THEN NULL
-                 WHEN NOT e.cancel_requested AND api_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$3) AND dns_scan_task_enabled(t) THEN $1::bigint
+                 WHEN NOT e.cancel_requested AND api_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$3) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) THEN $1::bigint
                  ELSE e.lease_expires_at END, cancel_requested=e.cancel_requested OR NOT
-                 (api_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$3) AND dns_scan_task_enabled(t)) FROM scan_task t \
+                 (api_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$3) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t)) FROM scan_task t \
                  WHERE e.task_id = t.id AND t.task_id = $2 AND e.assigned_scanner_id = $3 \
                  AND e.execution_status = 'running' RETURNING e.maintenance_hold, e.lease_expires_at, e.cancel_requested;",
                 &[&lease_expires_at, &task_id.to_string(), &scanner_id],
@@ -2271,35 +2271,41 @@ pub(crate) async fn create_task(
     let dispatch_mode = create_data.dispatch_mode.trim().to_lowercase();
 
     let access = crate::access::Access::from_request(&req);
-    let user_access_version =
-        if let Some(access) = access.as_ref().filter(|a| a.role != 1 && !a.legacy_user()) {
-            if !access.allows(crate::access::Permission::CreateScan)
-                || access.policy.as_ref().is_none_or(|policy| {
-                    dispatch_mode != "selected"
-                        || create_data.scanner_ids.is_empty()
-                        || !crate::scan_control::target::check_port(&create_data.port)
-                        || !create_data
-                            .scanner_ids
-                            .iter()
-                            .all(|id| policy.scanners.contains(id))
-                        || !policy.allows_targets(
-                            &task_info.ip,
-                            &[],
-                            &scan_profile,
-                            create_data.level as u8,
-                            task_info
-                                .port
-                                .unwrap_or(crate::scan_control::creation::DEFAULT_SCAN_PORTS),
-                        )
-                })
-            {
-                return HttpResponse::Forbidden()
-                    .json(json!({"success":false,"message":"扫描请求超出当前授权范围"}));
-            }
-            Some(access.version)
-        } else {
-            None
-        };
+    if access
+        .as_ref()
+        .is_some_and(crate::access::Access::legacy_user)
+    {
+        return HttpResponse::Forbidden()
+            .json(json!({"success":false,"message":"普通账号必须配置显式扫描授权"}));
+    }
+    let user_access_version = if let Some(access) = access.as_ref().filter(|a| a.role != 1) {
+        if !access.allows(crate::access::Permission::CreateScan)
+            || access.policy.as_ref().is_none_or(|policy| {
+                dispatch_mode != "selected"
+                    || create_data.scanner_ids.is_empty()
+                    || !crate::scan_control::target::check_port(&create_data.port)
+                    || !create_data
+                        .scanner_ids
+                        .iter()
+                        .all(|id| policy.scanners.contains(id))
+                    || !policy.allows_targets(
+                        &task_info.ip,
+                        &[],
+                        &scan_profile,
+                        create_data.level as u8,
+                        task_info
+                            .port
+                            .unwrap_or(crate::scan_control::creation::DEFAULT_SCAN_PORTS),
+                    )
+            })
+        {
+            return HttpResponse::Forbidden()
+                .json(json!({"success":false,"message":"扫描请求超出当前授权范围"}));
+        }
+        Some(access.version)
+    } else {
+        None
+    };
 
     let requested_scanners: Vec<Option<String>> = match dispatch_mode.as_str() {
         "automatic" if create_data.scanner_ids.is_empty() => vec![None],
@@ -2316,12 +2322,13 @@ pub(crate) async fn create_task(
             let query = format!(
                 "SELECT scanner_id FROM scanner_info WHERE scanner_id = ANY($1::text[]) \
                  AND is_enable = true AND deleted_at IS NULL AND {capability_filter} \
+                 AND (dispatch_scope='shared' OR (dispatch_scope='dedicated' AND dispatch_owner_id=$5)) \
                  AND scan_capabilities->'profiles' ? $2 \
                  AND COALESCE(scan_capabilities->'service_protocols','[]'::jsonb) @> $3::jsonb AND COALESCE((scan_capabilities->>'max_service_probes')::INT,0) >= jsonb_array_length($3::jsonb) \
                  {engine_gate};",
                 engine_gate = crate::scanner_config::required_stage_engine_gate("scanner_info", "$4::jsonb"),
             );
-            let rows = match connection.query(&query, &[&values, &scan_profile, &required_services, &scan_plan]).await {
+            let rows = match connection.query(&query, &[&values, &scan_profile, &required_services, &scan_plan, &user_id]).await {
                 Ok(rows) => rows,
                 Err(error) => { error_logs_error(&req, "ResolveTaskScannersError", "resolve_selected_scanners", &error); return HttpResponse::InternalServerError().finish(); }
             };
@@ -2341,12 +2348,13 @@ pub(crate) async fn create_task(
             let query = format!(
                 "SELECT scanner_id FROM scanner_info WHERE is_enable = true AND deleted_at IS NULL \
                  AND {capability_filter} \
+                 AND (dispatch_scope='shared' OR (dispatch_scope='dedicated' AND dispatch_owner_id=$4)) \
                  AND scan_capabilities->'profiles' ? $1 \
                  AND COALESCE(scan_capabilities->'service_protocols','[]'::jsonb) @> $2::jsonb AND COALESCE((scan_capabilities->>'max_service_probes')::INT,0) >= jsonb_array_length($2::jsonb) \
                  {engine_gate} ORDER BY scanner_id;",
                 engine_gate = crate::scanner_config::required_stage_engine_gate("scanner_info", "$3::jsonb"),
             );
-            let rows = match connection.query(&query, &[&scan_profile, &required_services, &scan_plan]).await {
+            let rows = match connection.query(&query, &[&scan_profile, &required_services, &scan_plan, &user_id]).await {
                 Ok(rows) => rows,
                 Err(error) => { error_logs_error(&req, "ResolveTaskScannersError", "resolve_all_scanners", &error); return HttpResponse::InternalServerError().finish(); }
             };
@@ -2511,34 +2519,40 @@ async fn create_dns_task(
     let dispatch_mode = input.dispatch_mode.trim().to_ascii_lowercase();
     let requires_explicit_resolvers = !dns_resolvers.is_empty();
     let access = crate::access::Access::from_request(&req);
-    let user_access_version =
-        if let Some(access) = access.as_ref().filter(|a| a.role != 1 && !a.legacy_user()) {
-            if !access.allows(crate::access::Permission::CreateScan)
-                || access.policy.as_ref().is_none_or(|policy| {
-                    dispatch_mode != "selected"
-                        || input.scanner_ids.is_empty()
-                        || !input
-                            .scanner_ids
-                            .iter()
-                            .all(|id| policy.scanners.contains(id))
-                        || requires_explicit_resolvers
-                        || resolved_scan.follow_up_profile.is_some()
-                        || !policy.allows_targets(
-                            &[],
-                            &domains,
-                            &resolved_scan.task_profile,
-                            input.level as u8,
-                            &task_port,
-                        )
-                })
-            {
-                return HttpResponse::Forbidden()
-                    .json(json!({"success":false,"message":"DNS 扫描请求超出当前授权范围"}));
-            }
-            Some(access.version)
-        } else {
-            None
-        };
+    if access
+        .as_ref()
+        .is_some_and(crate::access::Access::legacy_user)
+    {
+        return HttpResponse::Forbidden()
+            .json(json!({"success":false,"message":"普通账号必须配置显式扫描授权"}));
+    }
+    let user_access_version = if let Some(access) = access.as_ref().filter(|a| a.role != 1) {
+        if !access.allows(crate::access::Permission::CreateScan)
+            || access.policy.as_ref().is_none_or(|policy| {
+                dispatch_mode != "selected"
+                    || input.scanner_ids.is_empty()
+                    || !input
+                        .scanner_ids
+                        .iter()
+                        .all(|id| policy.scanners.contains(id))
+                    || requires_explicit_resolvers
+                    || resolved_scan.follow_up_profile.is_some()
+                    || !policy.allows_targets(
+                        &[],
+                        &domains,
+                        &resolved_scan.task_profile,
+                        input.level as u8,
+                        &task_port,
+                    )
+            })
+        {
+            return HttpResponse::Forbidden()
+                .json(json!({"success":false,"message":"DNS 扫描请求超出当前授权范围"}));
+        }
+        Some(access.version)
+    } else {
+        None
+    };
     let requires_ipv6_resolver = dns_resolvers.iter().any(|resolver| {
         resolver
             .ip
@@ -2567,13 +2581,14 @@ async fn create_dns_task(
                 .query(
                     &format!(
                         "SELECT 1 FROM scanner_info WHERE is_enable = true AND deleted_at IS NULL \
+                     AND (dispatch_scope='shared' OR (dispatch_scope='dedicated' AND dispatch_owner_id=$5)) \
                      AND supports_ipv4 AND ipv4_ready AND scan_capabilities->'profiles' ? $1 \
                      AND ($2 = FALSE OR COALESCE((scan_capabilities->>'explicit_dns_resolvers')::BOOLEAN, FALSE)) \
                      AND ($3 = FALSE OR (supports_ipv6 AND ipv6_ready)) \
                      {dns_engine_gate} \
                      LIMIT 1;"
                     ),
-                    &[&resolved_scan.task_profile, &requires_explicit_resolvers, &requires_ipv6_resolver, &dns_parent_plan],
+                    &[&resolved_scan.task_profile, &requires_explicit_resolvers, &requires_ipv6_resolver, &dns_parent_plan, &user.id],
                 )
                 .await
             {
@@ -2601,6 +2616,7 @@ async fn create_dns_task(
                     &format!(
                         "SELECT scanner_id FROM scanner_info WHERE scanner_id = ANY($1::text[]) \
                      AND is_enable = true AND deleted_at IS NULL AND supports_ipv4 AND ipv4_ready \
+                     AND (dispatch_scope='shared' OR (dispatch_scope='dedicated' AND dispatch_owner_id=$6)) \
                      AND scan_capabilities->'profiles' ? $2 \
                      AND ($3 = FALSE OR COALESCE((scan_capabilities->>'explicit_dns_resolvers')::BOOLEAN, FALSE)) \
                      AND ($4 = FALSE OR (supports_ipv6 AND ipv6_ready)) \
@@ -2608,7 +2624,7 @@ async fn create_dns_task(
                      ORDER BY scanner_id;",
                         engine_gate = crate::scanner_config::required_stage_engine_gate("scanner_info", "$5::jsonb"),
                     ),
-                    &[&values, &resolved_scan.task_profile, &requires_explicit_resolvers, &requires_ipv6_resolver, &dns_parent_plan],
+                    &[&values, &resolved_scan.task_profile, &requires_explicit_resolvers, &requires_ipv6_resolver, &dns_parent_plan, &user.id],
                 )
                 .await
             {
@@ -2633,13 +2649,14 @@ async fn create_dns_task(
                 .query(
                     &format!(
                         "SELECT scanner_id FROM scanner_info WHERE is_enable = true AND deleted_at IS NULL \
+                     AND (dispatch_scope='shared' OR (dispatch_scope='dedicated' AND dispatch_owner_id=$5)) \
                      AND supports_ipv4 AND ipv4_ready AND scan_capabilities->'profiles' ? $1 \
                      AND ($2 = FALSE OR COALESCE((scan_capabilities->>'explicit_dns_resolvers')::BOOLEAN, FALSE)) \
                      AND ($3 = FALSE OR (supports_ipv6 AND ipv6_ready)) \
                      {dns_engine_gate} \
                      ORDER BY scanner_id;"
                     ),
-                    &[&resolved_scan.task_profile, &requires_explicit_resolvers, &requires_ipv6_resolver, &dns_parent_plan],
+                    &[&resolved_scan.task_profile, &requires_explicit_resolvers, &requires_ipv6_resolver, &dns_parent_plan, &user.id],
                 )
                 .await
             {

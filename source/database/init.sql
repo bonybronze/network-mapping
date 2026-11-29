@@ -2010,3 +2010,11 @@ CREATE TABLE IF NOT EXISTS feishu_binding_reply (
     lease_until TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Scanner dispatch approval and trusted execution provenance.
+ALTER TABLE scanner_info ADD COLUMN IF NOT EXISTS dispatch_scope TEXT NOT NULL DEFAULT 'pending_review'
+    CHECK (dispatch_scope IN ('pending_review','dedicated','shared'));
+ALTER TABLE scanner_info ADD COLUMN IF NOT EXISTS dispatch_owner_id INTEGER REFERENCES users(id);
+ALTER TABLE scanner_info ADD COLUMN IF NOT EXISTS publish_global BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE scan_task_execution ADD COLUMN IF NOT EXISTS publish_global BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE scan_result_batch ADD COLUMN IF NOT EXISTS scope_validated BOOLEAN NOT NULL DEFAULT FALSE;

@@ -63,6 +63,23 @@ pub(crate) async fn validate_execution_upload_ids(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ResultOrigin {
+    Scanner,
+    DataImport,
+    Federation,
+}
+
+impl ResultOrigin {
+    pub(super) fn internal_task_source(self) -> Option<&'static str> {
+        match self {
+            Self::Scanner => None,
+            Self::DataImport => Some("import"),
+            Self::Federation => Some("federation"),
+        }
+    }
+}
+
 pub async fn save_scanner_results(
     pool: &deadpool_postgres::Pool,
     maxmind: &MaxMindState,
@@ -72,6 +89,33 @@ pub async fn save_scanner_results(
     token: &str,
     token_pepper: &str,
 ) -> Result<usize, SaveScannerResultsError> {
+    save_results(
+        pool,
+        maxmind,
+        elasticsearch,
+        dns_follow_up,
+        upload,
+        token,
+        token_pepper,
+        ResultOrigin::Scanner,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn save_results(
+    pool: &deadpool_postgres::Pool,
+    maxmind: &MaxMindState,
+    elasticsearch: &ElasticsearchService,
+    dns_follow_up: &dns_follow_up::DnsFollowUpConfig,
+    upload: &ScannerResultUpload,
+    token: &str,
+    token_pepper: &str,
+    origin: ResultOrigin,
+) -> Result<usize, SaveScannerResultsError> {
+    if matches!(origin, ResultOrigin::Scanner) {
+        super::validation::validate_scanner_fields(upload)?;
+    }
     let span = info_span!("ScanResultUpload",
         request_id = tracing::field::Empty,
         scanner_id = %upload.scanner_id, task_id = %upload.task_id,
@@ -92,6 +136,7 @@ pub async fn save_scanner_results(
             upload,
             token,
             token_pepper,
+            origin,
         )
         .await;
         stage.finish(result.is_ok());
@@ -101,6 +146,137 @@ pub async fn save_scanner_results(
     .await
 }
 
+/// Lock scanner credentials for each PG phase, without holding a lock during ES writes.
+pub(super) async fn scanner_ingest_permission(
+    tx: &deadpool_postgres::Transaction<'_>,
+    scanner_id: &str,
+    token_hash: &str,
+    origin: ResultOrigin,
+) -> Result<bool, SaveScannerResultsError> {
+    let internal = match origin {
+        ResultOrigin::Scanner => None,
+        ResultOrigin::DataImport => Some(crate::data_import::IMPORT_SCANNER_ID),
+        ResultOrigin::Federation => Some(crate::federation::FEDERATION_SCANNER_ID),
+    };
+    let scanner = tx
+        .query_opt(
+            "SELECT publish_global FROM scanner_info WHERE scanner_id=$1 AND runtime_token_hash=$2
+         AND is_enable AND deleted_at IS NULL AND (
+           ($3::TEXT IS NULL AND dispatch_scope IN ('shared','dedicated'))
+             OR scanner_id=$3
+         ) FOR SHARE;",
+            &[&scanner_id, &token_hash, &internal],
+        )
+        .await
+        .map_err(scanner_result_database_error)?
+        .ok_or(SaveScannerResultsError::ScannerUnauthorized)?;
+    Ok(internal.is_some() || scanner.get("publish_global"))
+}
+
+pub(super) async fn confirm_ingest_assignment(
+    tx: &deadpool_postgres::Transaction<'_>,
+    execution_id: i32,
+    scanner_id: &str,
+    origin: ResultOrigin,
+) -> Result<(), SaveScannerResultsError> {
+    if matches!(origin, ResultOrigin::Scanner) {
+        let monitor_rule = tx.query_opt(
+            "SELECT r.id FROM scan_task_execution e JOIN scan_task t ON t.id=e.task_id
+             JOIN target_monitor_rule r ON r.id::TEXT=t.generation_metadata#>>'{target_monitor,rule_id}'
+             WHERE e.id=$1 FOR SHARE OF r;",
+            &[&execution_id],
+        ).await.map_err(scanner_result_database_error)?;
+        if monitor_rule.is_some() {
+            crate::target_monitor::lock_policy(tx)
+                .await
+                .map_err(scanner_result_database_error)?;
+        }
+    }
+    let allowed = tx
+        .query_opt(
+            "SELECT e.id FROM scan_task_execution e JOIN scan_task t ON t.id=e.task_id
+         WHERE e.id=$1 AND e.assigned_scanner_id=$2 AND e.execution_status='running'
+           AND NOT e.cancel_requested
+           AND (t.task_source=$3 OR ($3::TEXT IS NULL AND api_scan_task_enabled(t)
+                AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t)
+                AND user_scan_scanner_allowed(t,$2))) FOR UPDATE OF e;",
+            &[&execution_id, &scanner_id, &origin.internal_task_source()],
+        )
+        .await
+        .map_err(scanner_result_database_error)?;
+    if allowed.is_none() {
+        return Err(SaveScannerResultsError::TaskNotOwned);
+    }
+    Ok(())
+}
+
+async fn validate_task_observations(
+    tx: &deadpool_postgres::Transaction<'_>,
+    task: &tokio_postgres::Row,
+    observations: &[NormalizedObservation],
+    dns: &[ScannerObservation],
+    dns_follow_up: &dns_follow_up::DnsFollowUpConfig,
+    execution_id: i32,
+) -> Result<(), SaveScannerResultsError> {
+    let profile: &str = task.get("scan_profile");
+    let domains: Vec<String> = task.get("dns_targets");
+    let targets: Vec<String> = task.get("targets");
+    let kind: &str = task.get("task_kind");
+    let legacy_dns = matches!(profile, "dns_ports" | "dns_full");
+    if !dns.is_empty() && (kind != "dns" || !legacy_dns && profile != "dns_records") {
+        return Err(SaveScannerResultsError::InvalidUpload(
+            "task does not accept DNS observations".into(),
+        ));
+    }
+    let mut dns_observations = Vec::new();
+    for item in dns {
+        if let ScannerObservation::Dns { observation } = item {
+            super::validation::validate_dns_question(&domains, observation)?;
+            dns_observations.push(observation);
+        }
+    }
+    if observations.is_empty() {
+        return Ok(());
+    }
+    let mut networks = targets
+        .iter()
+        .map(|target| crate::scan_control::target::parse_ip_or_cidr(target))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            SaveScannerResultsError::InvalidUpload("invalid stored task targets".into())
+        })?;
+    if kind == "dns" {
+        if !legacy_dns || !dns_follow_up.enabled {
+            return Err(SaveScannerResultsError::InvalidUpload(
+                "DNS task cannot submit endpoint results".into(),
+            ));
+        }
+        let prior = tx
+            .query(
+                "SELECT host(ip_address) FROM dns_resolved_address WHERE execution_id=$1",
+                &[&execution_id],
+            )
+            .await
+            .map_err(scanner_result_database_error)?;
+        let resolved = super::dns::resolved_dns_answer_ips(dns_observations);
+        networks = prior
+            .iter()
+            .filter_map(|row| row.get::<_, &str>(0).parse().ok())
+            .chain(resolved)
+            .filter(|ip| dns_follow_up.allows(*ip))
+            .map(ipnet::IpNet::from)
+            .collect();
+    }
+    super::validation::validate_endpoint_scope(
+        &networks,
+        task.get::<_, Option<&str>>("task_port").unwrap_or_default(),
+        profile,
+        &task.get("scan_plan"),
+        observations,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn save_scanner_results_inner(
     pool: &deadpool_postgres::Pool,
     maxmind: &MaxMindState,
@@ -109,6 +285,7 @@ async fn save_scanner_results_inner(
     upload: &ScannerResultUpload,
     token: &str,
     token_pepper: &str,
+    origin: ResultOrigin,
 ) -> Result<usize, SaveScannerResultsError> {
     let is_typed = matches!(upload.protocol_version, 2 | 3);
     if upload.protocol_version != 1 && !is_typed {
@@ -221,19 +398,16 @@ async fn save_scanner_results_inner(
     let scanner_id = upload.scanner_id.to_string();
 
     let stage = WriteStage::new("authenticate_execution");
-    let scanner = transaction.query_opt(
-        "SELECT id FROM scanner_info WHERE scanner_id = $1 AND runtime_token_hash = $2 AND is_enable = true;",
-        &[&scanner_id, &token_hash]
-    ).await.map_err(scanner_result_database_error)?;
-
-    if scanner.is_none() {
-        return Err(SaveScannerResultsError::ScannerUnauthorized);
-    }
+    scanner_ingest_permission(&transaction, &scanner_id, &token_hash, origin).await?;
 
     let task_row = transaction
         .query_opt(
             "SELECT t.id AS task_id, t.user_id, e.id AS execution_id, e.execution_id AS public_execution_id, \
-             e.execution_status, e.task_start_time, t.task_source, COALESCE(s.name, e.assigned_scanner_id) AS scanner_name \
+             e.execution_status, e.task_start_time, t.task_source, t.task_kind, t.scan_profile, t.scan_plan, \
+             COALESCE(t.task_target::TEXT[],ARRAY[]::TEXT[]) AS targets, t.dns_targets, t.task_port, \
+             COALESCE(s.name, e.assigned_scanner_id) AS scanner_name, \
+             NOT e.cancel_requested AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) \
+                 AND monitor_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$2) AS authorized \
              FROM scan_task t JOIN scan_task_execution e ON e.task_id = t.id \
              LEFT JOIN scanner_info s ON s.scanner_id = e.assigned_scanner_id \
              WHERE t.task_id = $1 AND e.assigned_scanner_id = $2 \
@@ -243,6 +417,22 @@ async fn save_scanner_results_inner(
         .await
         .map_err(scanner_result_database_error)?;
 
+    let task = task_row
+        .as_ref()
+        .ok_or(SaveScannerResultsError::TaskNotFound)?;
+    let stored_source: &str = task.get("task_source");
+    if let Some(expected) = origin.internal_task_source() {
+        if expected != stored_source {
+            return Err(SaveScannerResultsError::TaskNotOwned);
+        }
+    } else {
+        if matches!(stored_source, "import" | "federation")
+            || (task.get::<_, &str>("execution_status") == "running"
+                && !task.get::<_, bool>("authorized"))
+        {
+            return Err(SaveScannerResultsError::TaskNotOwned);
+        }
+    }
     stage.finish(true);
     let already_succeeded = task_row
         .as_ref()
@@ -256,7 +446,7 @@ async fn save_scanner_results_inner(
         task_start_time,
         task_source,
         scanner_name,
-    ): (i32, i32, i32, String, Option<i64>, String, Option<String>) = match task_row {
+    ): (i32, i32, i32, String, Option<i64>, String, Option<String>) = match task_row.as_ref() {
         Some(row) => (
             row.get("task_id"),
             row.get("user_id"),
@@ -358,6 +548,17 @@ async fn save_scanner_results_inner(
         )
         .await?;
         stage.finish(true);
+    }
+    if matches!(origin, ResultOrigin::Scanner) {
+        validate_task_observations(
+            &transaction,
+            task_row.as_ref().expect("authorized task"),
+            &normalized_observations,
+            &dns_upload.observations,
+            dns_follow_up,
+            execution_db_id,
+        )
+        .await?;
     }
     let observation_count = i32::try_from(normalized_observations.len()).map_err(|_| {
         SaveScannerResultsError::ObservationLimitExceeded {
@@ -529,7 +730,7 @@ async fn save_scanner_results_inner(
         stage.finish(true);
     }
     let storage_backend = "elasticsearch";
-    let (transaction, es_execution_summary) = {
+    let (transaction, es_execution_summary, may_publish_global) = {
         let stage = WriteStage::new("reserve_scan_receipt");
         let es_checksum = scan_batch_payload_checksum(&batch_context, &observation_rows)
             .map_err(SaveScannerResultsError::Storage)?;
@@ -595,8 +796,8 @@ async fn save_scanner_results_inner(
             transaction
                 .execute(
                     "INSERT INTO scan_result_batch (execution_id, upload_id, batch_index, is_final, observation_count, \
-                     protocol_version, payload_checksum, storage_backend, storage_references) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', '[]'::JSONB);",
+                     protocol_version, payload_checksum, storage_backend, storage_references, scope_validated) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', '[]'::JSONB, TRUE);",
                     &[
                         &execution_db_id,
                         &upload_id,
@@ -702,21 +903,9 @@ async fn save_scanner_results_inner(
             )
             .await
             .map_err(scanner_result_database_error)?;
-        let current_execution = transaction
-            .query_one("SELECT execution_status, assigned_scanner_id FROM scan_task_execution WHERE id = $1 FOR UPDATE", &[&execution_db_id])
-            .await.map_err(scanner_result_database_error)?;
-        if !matches!(
-            current_execution
-                .get::<_, String>("execution_status")
-                .as_str(),
-            "running" | "succeeded"
-        ) || current_execution
-            .get::<_, Option<String>>("assigned_scanner_id")
-            .as_deref()
-            != Some(scanner_id.as_str())
-        {
-            return Err(SaveScannerResultsError::TaskNotOwned);
-        }
+        let may_publish_global =
+            scanner_ingest_permission(&transaction, &scanner_id, &token_hash, origin).await?;
+        confirm_ingest_assignment(&transaction, execution_db_id, &scanner_id, origin).await?;
         let receipt = transaction
             .query_opt(
                 "UPDATE scan_result_batch SET storage_backend = $4, storage_references = $5 \
@@ -741,7 +930,7 @@ async fn save_scanner_results_inner(
             return Ok(0);
         };
         stage.finish(true);
-        (transaction, result.execution_summary)
+        (transaction, result.execution_summary, may_publish_global)
     };
     transaction.execute("UPDATE scan_task_execution SET asset_signature=COALESCE(asset_signature,repeat('0',256)::BIT(256)) # $2::TEXT::BIT(256) WHERE id=$1",
         &[&execution_db_id,&target_generated::history::fingerprint(&observation_rows)]).await.map_err(scanner_result_database_error)?;
@@ -792,13 +981,17 @@ async fn save_scanner_results_inner(
                 "UPDATE scan_task_execution SET execution_status = 'succeeded', task_end_time = $1, \
                  lease_expires_at = NULL, failure_reason = NULL, cancel_requested = false, \
                  maintenance_hold = FALSE, maintenance_hold_until = NULL, \
-                 result_ip_count = $3, result_port_count = $4, result_observation_count = $5 WHERE id = $2;",
+                 result_ip_count = $3, result_port_count = $4, result_observation_count = $5,
+                 publish_global = $6 AND NOT EXISTS(
+                    SELECT 1 FROM scan_result_batch b WHERE b.execution_id=$2 AND NOT b.scope_validated
+                 ) WHERE id = $2;",
                 &[
                     &get_unix_epoch_ms(),
                     &execution_db_id,
                     &execution_summary.ip_count,
                     &execution_summary.port_count,
                     &total_observation_count,
+                    &may_publish_global,
                 ],
             )
             .await

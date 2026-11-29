@@ -714,7 +714,7 @@ pub(super) async fn isolated_pool_with_size(max_size: usize) -> (Pool, String) {
 
 pub(super) async fn seed_execution(pool: &Pool) {
     pool.get().await.unwrap().batch_execute(
-        "INSERT INTO users(id,username,password) VALUES(1,'fixture','unused');
+        "INSERT INTO users(id,username,password,role) VALUES(1,'fixture','unused',1);
          INSERT INTO scan_task(id,user_id,task_id,task_initiator,task_target) VALUES(1,1,'task','fixture',ARRAY['192.0.2.1'::inet]);
          INSERT INTO scan_task_execution(id,execution_id,task_id,execution_status,result_ip_count,result_port_count,result_observation_count)
          VALUES(1,'execution',1,'running',0,0,0);"
@@ -1032,10 +1032,10 @@ pub(super) async fn seed_dns_upload(
     let token_hash =
         crate::identity::hash_scanner_token("fixture-token", "fixture-pepper").unwrap();
     let client = pool.get().await.unwrap();
-    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable) VALUES($1,1,$2,true)", &[&scanner,&token_hash]).await.unwrap();
+    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable,dispatch_scope,publish_global) VALUES($1,1,$2,true,'shared',true)", &[&scanner,&token_hash]).await.unwrap();
     client
         .execute(
-            "UPDATE scan_task SET task_id=$1, task_kind='dns', scan_profile='dns_records' WHERE id=1",
+            "UPDATE scan_task SET task_id=$1, task_kind='dns', scan_profile='dns_records', dns_targets=ARRAY['example.com'] WHERE id=1",
             &[&task],
         )
         .await
@@ -1287,13 +1287,13 @@ async fn task_claim_keeps_selected_priority_then_uses_public_queue() {
     let client = pool.get().await.unwrap();
     client
         .execute(
-            "INSERT INTO users(id,username,password) VALUES(1,'fixture','unused')",
+            "INSERT INTO users(id,username,password,role) VALUES(1,'fixture','unused',1)",
             &[],
         )
         .await
         .unwrap();
-    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable) VALUES($1,1,$2,true)", &[&scanner.to_string(),&token_hash]).await.unwrap();
-    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable) VALUES($1,1,$2,true)", &[&second_scanner.to_string(),&second_token_hash]).await.unwrap();
+    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable,dispatch_scope,publish_global) VALUES($1,1,$2,true,'shared',true)", &[&scanner.to_string(),&token_hash]).await.unwrap();
+    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable,dispatch_scope,publish_global) VALUES($1,1,$2,true,'shared',true)", &[&second_scanner.to_string(),&second_token_hash]).await.unwrap();
     client.execute("INSERT INTO scan_task(id,user_id,task_id,task_initiator,task_target,task_level,task_create_time) VALUES(1,1,$1,'fixture',ARRAY['192.0.2.1'::inet],1,2),(2,1,$2,'fixture',ARRAY['192.0.2.2'::inet],4,1)", &[&selected_task.to_string(), &public_task.to_string()]).await.unwrap();
     client.execute("INSERT INTO scan_task_execution(id,execution_id,task_id,requested_scanner_id) VALUES(1,'selected-execution',1,$1),(2,'public-execution',2,NULL)", &[&scanner.to_string()]).await.unwrap();
     drop(client);
@@ -1370,10 +1370,12 @@ async fn durable_upload_recovery_rotates_an_execution_with_a_different_upload_id
         crate::identity::hash_scanner_token("fixture-token", "fixture-pepper").unwrap();
     let client = pool.get().await.unwrap();
     client
-        .batch_execute("INSERT INTO users(id,username,password) VALUES(1,'fixture','unused')")
+        .batch_execute(
+            "INSERT INTO users(id,username,password,role) VALUES(1,'fixture','unused',1)",
+        )
         .await
         .unwrap();
-    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable) VALUES($1,1,$2,true)", &[&scanner.to_string(), &token_hash]).await.unwrap();
+    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable,dispatch_scope,publish_global) VALUES($1,1,$2,true,'shared',true)", &[&scanner.to_string(), &token_hash]).await.unwrap();
     client.execute("INSERT INTO scan_task(id,user_id,task_id,task_initiator,task_target,task_status) VALUES(1,1,$1,'fixture',ARRAY['192.0.2.1'::inet],'running')", &[&task_id.to_string()]).await.unwrap();
     client.execute("INSERT INTO scan_task_execution(id,execution_id,task_id,requested_scanner_id,assigned_scanner_id,execution_status,attempt_count,task_start_time,lease_expires_at) VALUES(1,'old-execution',1,$1,$1,'running',1,1,1)", &[&scanner.to_string()]).await.unwrap();
     client.execute("INSERT INTO scan_result_batch(execution_id,upload_id,batch_index,is_final,observation_count,protocol_version,storage_backend) VALUES(1,'old-upload',0,false,500,3,'elasticsearch')", &[]).await.unwrap();
@@ -1439,10 +1441,12 @@ async fn fresh_recovery_rotates_an_execution_that_already_has_batches() {
         crate::identity::hash_scanner_token("fixture-token", "fixture-pepper").unwrap();
     let client = pool.get().await.unwrap();
     client
-        .batch_execute("INSERT INTO users(id,username,password) VALUES(1,'fixture','unused')")
+        .batch_execute(
+            "INSERT INTO users(id,username,password,role) VALUES(1,'fixture','unused',1)",
+        )
         .await
         .unwrap();
-    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable) VALUES($1,1,$2,true)", &[&scanner.to_string(), &token_hash]).await.unwrap();
+    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable,dispatch_scope,publish_global) VALUES($1,1,$2,true,'shared',true)", &[&scanner.to_string(), &token_hash]).await.unwrap();
     client.execute("INSERT INTO scan_task(id,user_id,task_id,task_initiator,task_target,task_status) VALUES(1,1,$1,'fixture',ARRAY['192.0.2.1'::inet],'running')", &[&task_id.to_string()]).await.unwrap();
     client.execute("INSERT INTO scan_task_execution(id,execution_id,task_id,requested_scanner_id,assigned_scanner_id,execution_status,attempt_count,task_start_time,lease_expires_at) VALUES(1,'old-execution',1,$1,$1,'running',1,1,1)", &[&scanner.to_string()]).await.unwrap();
     client.execute("INSERT INTO scan_result_batch(execution_id,upload_id,batch_index,is_final,observation_count,protocol_version,storage_backend) VALUES(1,'old-upload',0,false,500,3,'elasticsearch')", &[]).await.unwrap();
@@ -1505,10 +1509,12 @@ async fn expired_execution_claim_rotates_existing_batches_for_the_next_scanner()
         crate::identity::hash_scanner_token("second-fixture-token", "fixture-pepper").unwrap();
     let client = pool.get().await.unwrap();
     client
-        .batch_execute("INSERT INTO users(id,username,password) VALUES(1,'fixture','unused')")
+        .batch_execute(
+            "INSERT INTO users(id,username,password,role) VALUES(1,'fixture','unused',1)",
+        )
         .await
         .unwrap();
-    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable) VALUES($1,1,'unused',true),($2,1,$3,true)", &[&first_scanner.to_string(), &second_scanner.to_string(), &second_token_hash]).await.unwrap();
+    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable,dispatch_scope,publish_global) VALUES($1,1,'unused',true,'shared',true),($2,1,$3,true,'shared',true)", &[&first_scanner.to_string(), &second_scanner.to_string(), &second_token_hash]).await.unwrap();
     client.execute("INSERT INTO scan_task(id,user_id,task_id,task_initiator,task_target,task_status) VALUES(1,1,$1,'fixture',ARRAY['192.0.2.1'::inet],'running')", &[&task_id.to_string()]).await.unwrap();
     client.execute("INSERT INTO scan_task_execution(id,execution_id,task_id,assigned_scanner_id,execution_status,attempt_count,task_start_time,lease_expires_at) VALUES(1,'old-execution',1,$1,'running',1,1,1)", &[&first_scanner.to_string()]).await.unwrap();
     client.execute("INSERT INTO scan_result_batch(execution_id,upload_id,batch_index,is_final,observation_count,protocol_version,storage_backend) VALUES(1,'old-upload',0,false,500,3,'elasticsearch')", &[]).await.unwrap();
@@ -1562,10 +1568,12 @@ async fn concurrent_task_claims_do_not_assign_one_execution_twice() {
         crate::identity::hash_scanner_token("second-token", "fixture-pepper").unwrap();
     let client = pool.get().await.unwrap();
     client
-        .batch_execute("INSERT INTO users(id,username,password) VALUES(1,'fixture','unused')")
+        .batch_execute(
+            "INSERT INTO users(id,username,password,role) VALUES(1,'fixture','unused',1)",
+        )
         .await
         .unwrap();
-    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable) VALUES($1,1,$2,true),($3,1,$4,true)", &[&first_scanner.to_string(), &first_hash, &second_scanner.to_string(), &second_hash]).await.unwrap();
+    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable,dispatch_scope,publish_global) VALUES($1,1,$2,true,'shared',true),($3,1,$4,true,'shared',true)", &[&first_scanner.to_string(), &first_hash, &second_scanner.to_string(), &second_hash]).await.unwrap();
     client.execute("INSERT INTO scan_task(id,user_id,task_id,task_initiator,task_target) VALUES(1,1,$1,'fixture',ARRAY['192.0.2.1'::inet])", &[&task_id.to_string()]).await.unwrap();
     client
         .batch_execute(
@@ -1637,10 +1645,12 @@ async fn no_task_result_commits_bounded_cancel_reaping() {
         crate::identity::hash_scanner_token("fixture-token", "fixture-pepper").unwrap();
     let client = pool.get().await.unwrap();
     client
-        .batch_execute("INSERT INTO users(id,username,password) VALUES(1,'fixture','unused')")
+        .batch_execute(
+            "INSERT INTO users(id,username,password,role) VALUES(1,'fixture','unused',1)",
+        )
         .await
         .unwrap();
-    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable) VALUES($1,1,$2,true)", &[&scanner.to_string(), &token_hash]).await.unwrap();
+    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable,dispatch_scope,publish_global) VALUES($1,1,$2,true,'shared',true)", &[&scanner.to_string(), &token_hash]).await.unwrap();
     client.execute("INSERT INTO scan_task(id,user_id,task_id,task_initiator,task_target,task_status) VALUES(1,1,$1,'fixture',ARRAY['192.0.2.1'::inet],'running')", &[&task_id.to_string()]).await.unwrap();
     client.execute("INSERT INTO scan_task_execution(id,execution_id,task_id,execution_status,assigned_scanner_id,lease_expires_at,cancel_requested) VALUES(1,'execution',1,'running','other-scanner',$1,true)", &[&(crate::clock::get_unix_epoch_ms() - 1)]).await.unwrap();
     drop(client);
@@ -1703,7 +1713,7 @@ async fn task_claim_plan_avoids_global_scans_and_disk_sort_at_scale() {
     let mut client = pool.get().await.unwrap();
     client
         .batch_execute(
-            "INSERT INTO users(id,username,password) VALUES(1,'fixture','unused');
+            "INSERT INTO users(id,username,password,role) VALUES(1,'fixture','unused',1);
              INSERT INTO scanner_info(scanner_id,create_user,is_enable) VALUES
                  ('00000000-0000-0000-0000-000000000001',1,true);
              INSERT INTO scan_task(id,user_id,task_id,task_initiator,task_target,task_level,task_create_time)
@@ -1819,7 +1829,7 @@ async fn uploads_recover_without_pg_facts_and_reject_changed_completed_batches()
     let token_hash =
         crate::identity::hash_scanner_token("fixture-token", "fixture-pepper").unwrap();
     let client = pool.get().await.unwrap();
-    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable) VALUES($1,1,$2,true)", &[&scanner,&token_hash]).await.unwrap();
+    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable,dispatch_scope,publish_global) VALUES($1,1,$2,true,'shared',true)", &[&scanner,&token_hash]).await.unwrap();
     client
         .execute("UPDATE scan_task SET task_id=$1 WHERE id=1", &[&task])
         .await
@@ -2503,7 +2513,7 @@ async fn save_upload_fixture(
         pool,
         &crate::maxmind::MaxMindState::from_directory("/tmp/nm-es-no-maxmind"),
         service,
-        &crate::dns_follow_up::DnsFollowUpConfig::default(),
+        &fixture_dns_scope(),
         upload,
         "fixture-token",
         "fixture-pepper",
@@ -2520,6 +2530,14 @@ pub(super) fn port_observation() -> crate::result_ingest::model::ScannerObservat
     .unwrap()
 }
 
+fn fixture_dns_scope() -> crate::dns_follow_up::DnsFollowUpConfig {
+    crate::dns_follow_up::DnsFollowUpConfig {
+        enabled: true,
+        authorized_cidrs: vec!["192.0.2.0/24".into()],
+        ..Default::default()
+    }
+}
+
 async fn seed_mixed_upload(pool: &Pool) -> crate::result_ingest::model::ScannerResultUpload {
     let mut upload = seed_dns_upload(pool).await;
     pool.get()
@@ -2529,6 +2547,19 @@ async fn seed_mixed_upload(pool: &Pool) -> crate::result_ingest::model::ScannerR
         .await
         .unwrap();
     upload.protocol_version = 3;
+    if let crate::result_ingest::ScannerObservation::Dns { observation } =
+        &mut upload.observations[0]
+    {
+        observation.response_code = "NOERROR".into();
+        observation.answers.push(crate::dns::DnsAnswer {
+            record_type: "A".into(),
+            value: "192.0.2.1".into(),
+            ttl: 60,
+            priority: None,
+            weight: None,
+            port: None,
+        });
+    }
     upload.observations.push(port_observation());
     upload
 }
@@ -2580,7 +2611,7 @@ async fn many_month_final_is_bounded_and_recovers_from_later_chunk_failure() {
                 .await
                 .unwrap()
                 .batch_execute(
-                    "UPDATE scan_task SET task_kind='ip',scan_profile='port_only' WHERE id=1",
+                    "UPDATE scan_task SET task_kind='ip',scan_profile='port_only',task_target=ARRAY['192.0.0.0/23'::INET] WHERE id=1",
                 )
                 .await
                 .unwrap();
@@ -2754,7 +2785,7 @@ async fn empty_final_uses_all_execution_months_and_excludes_unrelated_history() 
     pool.get()
         .await
         .unwrap()
-        .batch_execute("UPDATE scan_task SET task_kind='ip', scan_profile='port_only' WHERE id=1")
+        .batch_execute("UPDATE scan_task SET task_kind='ip',scan_profile='port_only',task_target=ARRAY['192.0.2.0/24'::INET] WHERE id=1")
         .await
         .unwrap();
     for (batch, observed_at) in [1767225600000_i64, 1769904000000_i64]
@@ -3002,11 +3033,14 @@ async fn mixed_upload_keeps_dns_only_and_endpoint_only_batches_in_one_sequence()
         let service = fixture.service();
         let mut upload = seed_mixed_upload(&pool).await;
         let dns = upload.observations[0].clone();
-        upload.observations = if dns_last {
-            vec![port_observation()]
-        } else {
-            vec![dns.clone()]
-        };
+        if dns_last {
+            upload.observations = vec![port_observation()];
+            assert!(matches!(
+                save_upload_fixture(&pool, &service, &upload).await,
+                Err(crate::result_ingest::SaveScannerResultsError::InvalidUpload(_))
+            ));
+        }
+        upload.observations = vec![dns];
         assert_eq!(
             save_upload_fixture(&pool, &service, &upload).await.unwrap(),
             1
@@ -3025,11 +3059,7 @@ async fn mixed_upload_keeps_dns_only_and_endpoint_only_batches_in_one_sequence()
         assert_eq!(status, "running");
         upload.batch_index = Some(2);
         upload.is_final = Some(true);
-        upload.observations = if dns_last {
-            vec![dns]
-        } else {
-            vec![port_observation()]
-        };
+        upload.observations = vec![port_observation()];
         assert!(matches!(
             save_upload_fixture(&pool, &service, &upload).await,
             Err(
@@ -3319,10 +3349,12 @@ async fn recovery_failure_reports_are_idempotent_and_stop_after_three_failures()
     let hash = crate::identity::hash_scanner_token("fixture-token", "fixture-pepper").unwrap();
     let client = pool.get().await.unwrap();
     client
-        .batch_execute("INSERT INTO users(id,username,password) VALUES(1,'fixture','unused')")
+        .batch_execute(
+            "INSERT INTO users(id,username,password,role) VALUES(1,'fixture','unused',1)",
+        )
         .await
         .unwrap();
-    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable) VALUES($1,1,$2,true)",&[&scanner.to_string(),&hash]).await.unwrap();
+    client.execute("INSERT INTO scanner_info(scanner_id,create_user,runtime_token_hash,is_enable,dispatch_scope,publish_global) VALUES($1,1,$2,true,'shared',true)",&[&scanner.to_string(),&hash]).await.unwrap();
     client.execute("INSERT INTO scan_task(id,user_id,task_id,task_initiator,task_target,task_status) VALUES(1,1,$1,'fixture',ARRAY['192.0.2.1'::inet],'running')",&[&task.to_string()]).await.unwrap();
     client.execute("INSERT INTO scan_task_execution(id,execution_id,task_id,assigned_scanner_id,execution_status,attempt_count,lease_expires_at) VALUES(1,'execution',1,$1,'running',1,1)",&[&scanner.to_string()]).await.unwrap();
     drop(client);
@@ -3424,4 +3456,84 @@ async fn startup_checks_version_before_index_writes_and_reports_actual_version()
             assert!(!runtime.connected && !runtime.read_ready);
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable STORAGE_TEST_DATABASE_URL and local HTTP sockets"]
+async fn upload_enforces_assigned_scope_and_preserves_confirmed_retry() {
+    let (pool, schema) = isolated_pool().await;
+    let fixture = EsFixture::start();
+    let service = fixture.service();
+    let mut upload = seed_dns_upload(&pool).await;
+    let connection = pool.get().await.unwrap();
+    connection
+        .batch_execute(
+            r#"UPDATE scan_task SET task_kind='ip',scan_profile='port_only',task_port='443',
+            scan_plan='{"stages":[{"type":"port_discovery"}]}'::JSONB,dns_targets='{}';"#,
+        )
+        .await
+        .unwrap();
+    upload.observations = vec![port_observation()];
+    upload.is_final = Some(true);
+    let mut outside = upload.clone();
+    if let crate::result_ingest::ScannerObservation::Port { ip, .. } = &mut outside.observations[0]
+    {
+        *ip = "198.51.100.7".into();
+    }
+    use crate::result_ingest::SaveScannerResultsError;
+    assert!(matches!(
+        save_upload_fixture(&pool, &service, &outside).await,
+        Err(SaveScannerResultsError::InvalidUpload(_))
+    ));
+    let mut wrong_port = upload.clone();
+    if let crate::result_ingest::ScannerObservation::Port { port, .. } =
+        &mut wrong_port.observations[0]
+    {
+        *port = 80;
+    }
+    assert!(matches!(
+        save_upload_fixture(&pool, &service, &wrong_port).await,
+        Err(SaveScannerResultsError::InvalidUpload(_))
+    ));
+    let mut import = upload.clone();
+    import.observations = vec![
+        serde_json::from_value(json!({
+            "kind":"service","ip":"192.0.2.1","port":443,"protocol":"tcp","source":"fixture",
+            "enrichment":{"title":"import-only"}
+        }))
+        .unwrap(),
+    ];
+    assert!(
+        matches!(save_upload_fixture(&pool, &service, &import).await, Err(SaveScannerResultsError::InvalidUpload(message)) if message.contains("enrichment"))
+    );
+    assert_eq!(
+        connection
+            .query_one("SELECT COUNT(*) FROM scan_result_batch", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    assert_eq!(
+        save_upload_fixture(&pool, &service, &upload).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        save_upload_fixture(&pool, &service, &upload).await.unwrap(),
+        0
+    );
+    assert!(
+        connection
+            .query_one(
+                "SELECT publish_global FROM scan_task_execution WHERE id=1",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+    connection
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
 }
