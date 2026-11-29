@@ -266,7 +266,6 @@ impl Access {
                 "/api/access"
                     | "/api/userinfo/get"
                     | "/api/totp/get"
-                    | "/api/totp/bind"
                     | "/api/user/security/login-ip-allowlist"
                     | "/api/version"
                     | "/api/user/login-records"
@@ -279,7 +278,11 @@ impl Access {
         if ((*method == Method::POST)
             && matches!(
                 path,
-                "/api/totp/verify" | "/api/user/password/update" | "/api/userinfo/update"
+                "/api/totp/verify"
+                    | "/api/totp/bind"
+                    | "/api/user/password/update"
+                    | "/api/userinfo/update"
+                    | "/api/user/security/verify"
             ))
             || (*method == Method::PUT && path == "/api/user/security/login-ip-allowlist")
         {

@@ -806,42 +806,6 @@ pub fn smtp_send_error_message(error: &dyn std::error::Error) -> String {
 
 // 创建 TOTP 结构体
 //
-pub async fn totp_struct(
-    username: String,
-    d_key: &str,
-    pool: &deadpool_postgres::Pool,
-) -> Result<Option<TOTP>, Box<dyn std::error::Error>> {
-    let c = pool.get().await?;
-
-    match c.query_opt(
-        "SELECT id, totp_secret FROM users WHERE limit_login = false AND enable_2fa = true AND username = $1;",
-        &[&username]
-    ).await? {
-        Some(r) => {
-            // 从数据库中获取 base64 编码后的数据
-            let tmp_secret = r.get::<_, String>("totp_secret");
-            let t_d_key = openssl::base64::decode_block(d_key)?;
-            // 将 secret 解码
-            let decode_secret = openssl::base64::decode_block(&tmp_secret)?;
-            // 解密 secret
-            let decrypt_result = decrypt_data(&decode_secret, &t_d_key)?;
-            Ok(Some(
-                TOTP::new(
-                Algorithm::SHA1,
-                6,
-                1,
-                30,
-                decrypt_result,
-                Some("Network Mapping".to_string()),
-                username
-            )?))
-        },
-        None => {
-            Ok(None)
-        }
-    }
-}
-
 /// 检查 2FA 是否已绑定
 ///
 pub async fn check_twofa_bind(
@@ -862,11 +826,22 @@ pub async fn check_twofa_bind(
 /// TOTP 密钥创建
 ///
 pub async fn bind_twofa(
-    username: String,
+    user_id: i32,
     session: &str,
     pool: &deadpool_postgres::Pool,
     e_key: &str,
 ) -> Result<TotpBindingAttempt, Box<dyn std::error::Error>> {
+    let mut c = pool.get().await?;
+    let transaction = c.transaction().await?;
+    let username: String = transaction
+        .query_opt(
+            "SELECT username FROM users WHERE id=$1 AND NOT enable_2fa AND NOT limit_login
+         AND deleted_at IS NULL AND disabled_at IS NULL FOR UPDATE",
+            &[&user_id],
+        )
+        .await?
+        .ok_or("当前账号不可用于绑定 2FA")?
+        .get(0);
     let secret32 = Secret::generate_secret();
     let totp = TOTP::new(
         Algorithm::SHA1,
@@ -878,8 +853,6 @@ pub async fn bind_twofa(
         username.clone(),
     )?;
     let url = totp.get_url();
-    let mut c = pool.get().await?;
-    let transaction = c.transaction().await?;
     let encryption_key = openssl::base64::decode_block(e_key)?;
     let (nonce, tag, ciphertext) = encrypt_data(&secret32.to_bytes()?, &encryption_key)?;
     let mut encrypted = Vec::new();
@@ -892,11 +865,11 @@ pub async fn bind_twofa(
     let attempt_id = Uuid::new_v4();
     let updated = transaction
         .execute(
-            "UPDATE session SET pending_totp_secret = $1, pending_totp_expires_at = $2, pending_totp_attempt_id = $5 \
-         WHERE token = $3 AND is_enable = true AND deleted_at IS NULL \
-         AND totp_verify_successful = true \
-         AND user_id = (SELECT id FROM users WHERE username = $4 AND enable_2fa = false);",
-            &[&encrypted_secret, &expires_at, &session, &username, &attempt_id],
+            "UPDATE session SET pending_totp_secret = $1, pending_totp_expires_at = $2, pending_totp_attempt_id = $5, pending_totp_authorized = TRUE \
+         WHERE token = $3 AND is_enable AND deleted_at IS NULL AND totp_verify_successful \
+         AND user_id=$4 AND account_binding_verified_until>clock_timestamp() \
+         AND create_time+ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000",
+            &[&encrypted_secret, &expires_at, &session, &user_id, &attempt_id],
         )
         .await?;
     if updated != 1 {
@@ -912,7 +885,7 @@ pub async fn bind_twofa(
 
 /// 验证当前会话中的临时 TOTP 密钥，并在成功后正式启用 2FA。
 pub async fn confirm_twofa_binding(
-    username: &str,
+    user_id: i32,
     session: &str,
     token: &str,
     pool: &deadpool_postgres::Pool,
@@ -920,23 +893,32 @@ pub async fn confirm_twofa_binding(
 ) -> Result<TotpBindingConfirmation, Box<dyn std::error::Error>> {
     let mut conn = pool.get().await?;
     let transaction = conn.transaction().await?;
-    let row = transaction
+    let account = transaction
         .query_opt(
-            "SELECT u.id, s.pending_totp_secret, s.pending_totp_expires_at, s.pending_totp_attempt_id \
-         FROM session s JOIN users u ON u.id = s.user_id \
-         WHERE s.token = $1 AND s.is_enable = true AND s.deleted_at IS NULL \
-         AND s.totp_verify_successful = true \
-         AND u.username = $2 AND u.enable_2fa = false FOR UPDATE;",
-            &[&session, &username],
+            "SELECT username FROM users WHERE id=$1 AND NOT enable_2fa AND NOT limit_login
+         AND deleted_at IS NULL AND disabled_at IS NULL FOR UPDATE",
+            &[&user_id],
         )
         .await?;
-    let Some(row) = row else {
+    let session = transaction
+        .query_opt(
+            "SELECT pending_totp_secret, pending_totp_expires_at, pending_totp_attempt_id
+         FROM session WHERE token=$1 AND user_id=$2 AND is_enable AND deleted_at IS NULL
+           AND totp_verify_successful AND pending_totp_authorized
+           AND account_binding_verified_until>clock_timestamp()
+           AND create_time+ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000
+         FOR UPDATE",
+            &[&session, &user_id],
+        )
+        .await?;
+    let (Some(account), Some(row)) = (account, session) else {
         return Ok(TotpBindingConfirmation {
             attempt_id: None,
             expires_in_ms: None,
             rejection: Some(TotpBindingRejection::SessionIneligible),
         });
     };
+    let username: &str = account.get("username");
     let attempt_id = row.get::<_, Option<Uuid>>("pending_totp_attempt_id");
     let Some(pending_secret) = row.get::<_, Option<String>>("pending_totp_secret") else {
         return Ok(TotpBindingConfirmation {
@@ -982,11 +964,13 @@ pub async fn confirm_twofa_binding(
         });
     }
 
-    let user_id: i32 = row.get("id");
-    let enabled = transaction.execute(
-        "UPDATE users SET totp_secret = $1, enable_2fa = true WHERE id = $2 AND enable_2fa = false;",
-        &[&pending_secret, &user_id],
-    ).await?;
+    let enabled = transaction
+        .execute(
+            "UPDATE users SET totp_secret=$1, enable_2fa=TRUE, totp_last_step=NULL,
+             totp_attempt_count=0, totp_attempt_window=NULL WHERE id=$2 AND NOT enable_2fa",
+            &[&pending_secret, &user_id],
+        )
+        .await?;
     if enabled != 1 {
         return Err("启用 2FA 影响的用户数量异常".into());
     }
@@ -1068,35 +1052,6 @@ pub async fn totp_token_verify(
     }
 }
 
-/// totp 验证状态更改
-pub async fn totp_verify_status_change(
-    session: &str,
-    pool: &deadpool_postgres::Pool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = pool.get().await?;
-    let db_transaction = conn.transaction().await?;
-    let r = db_transaction
-        .execute(
-            "UPDATE session SET totp_verify_successful = true \
-             WHERE token = $1 AND is_enable = TRUE AND deleted_at IS NULL;",
-            &[&session],
-        )
-        .await?;
-    if r == 0 {
-        warn!(
-            event = "ChangeTotpStatus",
-            path = "fn totp_verify_status_change",
-            message = "没有更改 totp verify 状态"
-        );
-        Ok(())
-    } else if r == 1 {
-        db_transaction.commit().await?;
-        Ok(())
-    } else {
-        Err(format!("更改 totp verify status 影响 {} 行", r).into())
-    }
-}
-
 /// 解除 2FA 绑定
 ///
 /// **该操作只能由管理员操作**,
@@ -1110,7 +1065,7 @@ pub async fn unbind_2fa(
     let db_transaction = c.transaction().await?;
     let r = db_transaction
         .execute(
-            "UPDATE users SET enable_2fa = false, totp_secret = NULL WHERE username = $1;",
+            "UPDATE users SET enable_2fa=FALSE, totp_secret=NULL, totp_last_step=NULL, totp_attempt_count=0, totp_attempt_window=NULL WHERE username=$1;",
             &[&username],
         )
         .await?;
@@ -1241,64 +1196,6 @@ pub async fn get_user_info(
 pub struct UserBaseInfo {
     pub username: String,
     pub email: String,
-}
-
-/// 更新用户信息
-///
-pub async fn update_user_info(
-    username: &str,
-    role: i32,
-    new_user_info: &UserBaseInfo,
-    pool: &deadpool_postgres::Pool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut database_conn = pool.get().await?;
-    let conn_transaction = database_conn.transaction().await?;
-
-    let result = conn_transaction
-        .execute(
-            "UPDATE users SET username = $1, email = $2 WHERE username = $3 AND role = $4;",
-            &[
-                &new_user_info.username,
-                &new_user_info.email,
-                &username,
-                &role,
-            ],
-        )
-        .await?;
-
-    match result {
-        // 更改成功
-        1 => {
-            conn_transaction.commit().await?;
-            Ok(())
-        }
-
-        // 没有更改任何条目
-        0 => {
-            warn!(
-                event = "UpdateUserInfo",
-                path = "fn update_user_info",
-                message = "没有更改任何条目，可能是该用户不存在或数据异常"
-            );
-            Ok(())
-        }
-
-        // 更改了多行，这是不允许的，所以不会提交事务
-        affected_rows => {
-            error!(
-                event = "UpdateUserInfoError",
-                operation = "update_user_info",
-                error_kind = "data_integrity",
-                error_code = "user_update_affected_multiple_rows",
-                error_message = "user update affected more than one row",
-                retryable = false,
-                outcome = "transaction_rolled_back",
-                username,
-                affected_rows,
-            );
-            Err("更改了多行".into())
-        }
-    }
 }
 
 /// 从数据库中获取系统配置

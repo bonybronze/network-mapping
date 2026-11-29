@@ -194,47 +194,40 @@ pub(crate) async fn step_up(
     v: &Value,
 ) -> Result<Value> {
     allowed_keys(v, &["password", "totp"])?;
-    let password = v["password"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 256)
-        .ok_or_else(|| ApiError::bad("请输入密码"))?;
-    let c = pool.get().await?;
-    if c.query_opt("INSERT INTO api_console_verification_attempt(user_id,bucket_start,attempts) VALUES($1,date_trunc('minute',NOW()),1) ON CONFLICT(user_id,bucket_start) DO UPDATE SET attempts=api_console_verification_attempt.attempts+1 WHERE api_console_verification_attempt.attempts<5 RETURNING attempts",&[&user.id]).await?.is_none(){return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS,"verification_rate_limited","验证次数过多，请一分钟后重试"));}
-    drop(c);
-    let info = crate::identity::get_password_and_id_from_database(pool, &user.username)
-        .await
-        .map_err(|_| ApiError::unavailable())?
-        .ok_or_else(auth::unauthorized)?;
-    if info.0 != user.id || !crate::identity::verify_password(password, &info.1) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "verification_failed",
-            "密码或验证码无效",
-        ));
+    let password = v["password"].as_str().unwrap_or_default();
+    let session = {
+        use actix_web::HttpMessage;
+        req.extensions().get::<crate::admin::UserSession>().cloned()
     }
-    if user.enable_2fa {
-        let config = req
-            .app_data::<web::Data<crate::config::ServerConfig>>()
-            .ok_or_else(ApiError::unavailable)?;
-        let totp = crate::admin::totp_struct(user.username.clone(), &config.encrypt_key, pool)
-            .await
-            .map_err(|_| ApiError::unavailable())?
-            .ok_or_else(auth::unauthorized)?;
-        if !totp
-            .check_current(v["totp"].as_str().unwrap_or(""))
-            .map_err(|_| ApiError::unavailable())?
-        {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "verification_failed",
-                "密码或验证码无效",
-            ));
-        }
+    .ok_or_else(auth::unauthorized)?;
+    let encryption_key = req
+        .app_data::<web::Data<crate::config::ServerConfig>>()
+        .map_or("", |config| config.encrypt_key.as_str());
+    let mut client = pool.get().await?;
+    let tx = client.transaction().await?;
+    use crate::account_security::Verification;
+    if let Verification::Denied(error) = crate::account_security::verify_credentials(
+        &tx,
+        user.id,
+        &session.session,
+        password,
+        v["totp"].as_str().unwrap_or_default(),
+        encryption_key,
+    )
+    .await?
+    {
+        tx.commit().await?;
+        return Err(error);
     }
-    let c = pool.get().await?;
-    c.execute("INSERT INTO api_console_verification(session_hash,user_id,expires_at) VALUES($1,$2,NOW()+INTERVAL '5 minutes') ON CONFLICT(session_hash) DO UPDATE SET expires_at=EXCLUDED.expires_at",&[&session_hash(req)?,&user.id]).await?;
+    tx.execute(
+        "INSERT INTO api_console_verification(session_hash,user_id,expires_at)
+         VALUES($1,$2,clock_timestamp()+INTERVAL '5 minutes')
+         ON CONFLICT(session_hash) DO UPDATE SET expires_at=EXCLUDED.expires_at",
+        &[&session_hash(req)?, &user.id],
+    )
+    .await?;
     auth::audit(
-        &c,
+        &tx,
         None,
         "user",
         &user.id.to_string(),
@@ -244,8 +237,10 @@ pub(crate) async fn step_up(
         &json!({"verified":true}),
     )
     .await?;
+    tx.commit().await?;
     Ok(json!({"verified":true,"expires_in":300}))
 }
+
 async fn invoke(
     req: &HttpRequest,
     pool: &Pool,

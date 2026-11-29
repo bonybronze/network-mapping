@@ -6,11 +6,12 @@ use std::ops::Deref;
 use std::time::Instant;
 use tracing::{error, warn};
 
+use crate::account_security::{self, Purpose, TotpCheck, VerificationInput};
 use crate::admin::{
     AddScanner, GetUserInfoH, ScannerRegisterData, ScannerRegistrationUnauthorized, Unbind2FAH,
     UserBaseI, UserBaseInfo, UserSession, VerifyTotp, bind_twofa, check_twofa_bind,
-    confirm_twofa_binding, get_scanner, get_scanners, get_user_info, scanner_register, totp_struct,
-    totp_token_verify, totp_verify_status_change, unbind_2fa, update_user_info, web_add_scanner,
+    confirm_twofa_binding, get_scanner, get_scanners, get_user_info, scanner_register, unbind_2fa,
+    web_add_scanner,
 };
 use crate::audit::{AuditContext, AuditEvent, write as write_audit, write_standalone};
 use crate::client_ip::request_ip;
@@ -381,10 +382,30 @@ async fn totp_config_h(
     }
 }
 
-/// 绑定 2FA 验证器
-///
-/// 直接返回 optauth url
-#[get("/api/totp/bind")]
+#[post("/api/user/security/verify")]
+async fn verify_account_action(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    session: UserSession,
+    config: web::Data<ServerConfig>,
+    input: web::Json<VerificationInput>,
+) -> HttpResponse {
+    let result = account_security::verify_for_purpose(
+        &pool,
+        &user,
+        &session.session,
+        &input,
+        &config.encrypt_key,
+        &AuditContext::from_request(&req),
+    )
+    .await
+    .map(|()| json!({"verified":true,"expires_in":300}));
+    crate::open_api::response(&req, result)
+}
+
+/// 绑定 2FA 验证器并返回 otpauth URL。
+#[post("/api/totp/bind")]
 async fn bind_twofa_h(
     req: HttpRequest,
     pool: web::Data<deadpool_postgres::Pool>,
@@ -394,8 +415,19 @@ async fn bind_twofa_h(
 ) -> impl Responder {
     let pool_r = pool.get_ref();
 
+    if let Err(error) = account_security::require_recent(
+        pool_r,
+        user_base_i.id,
+        &session.session,
+        Purpose::TotpBinding,
+    )
+    .await
+    {
+        return crate::open_api::response(&req, Err(error));
+    }
+
     match bind_twofa(
-        user_base_i.username,
+        user_base_i.id,
         &session.session,
         pool_r,
         &s_config.encrypt_key,
@@ -411,7 +443,9 @@ async fn bind_twofa_h(
                 binding_attempt_id = %binding.attempt_id,
                 expires_at_ms = binding.expires_at_ms,
             );
-            HttpResponse::Ok().json(json!({"success": true, "data": binding.url}))
+            HttpResponse::Ok()
+                .insert_header(("Cache-Control", "no-store"))
+                .json(json!({"success": true, "data": binding.url}))
         }
         Err(e) => {
             set_reason(&req, "totp_bind_initialization_failed");
@@ -437,11 +471,19 @@ async fn verify_totp_h(
     s_config: web::Data<ServerConfig>,
 ) -> impl Responder {
     let database_conn = pool.get_ref();
-    let username = user_base_i.username.clone();
-
     if !user_base_i.enable_2fa {
+        if let Err(error) = account_security::require_recent(
+            database_conn,
+            user_base_i.id,
+            &session.session,
+            Purpose::TotpBinding,
+        )
+        .await
+        {
+            return crate::open_api::response(&req, Err(error));
+        }
         return match confirm_twofa_binding(
-            &username,
+            user_base_i.id,
             &session.session,
             &info.token,
             database_conn,
@@ -579,90 +621,78 @@ async fn verify_totp_h(
         }
     }
 
-    let totp = match totp_struct(username, &s_config.encrypt_key, database_conn).await {
-        Ok(Some(tmp)) => tmp,
-        Ok(None) => {
-            set_reason(&req, "totp_login_secret_missing");
-            info_logs(&req, "TOTPSecretNotFound", "查找用户的 totp secret 错误");
-            return HttpResponse::NotFound().finish();
-        }
-        Err(e) => {
-            set_reason(&req, "totp_login_secret_load_failed");
-            error_logs_error(&req, "生成 TOTP 结构体错误", "load_totp_secret", e.as_ref());
-            return HttpResponse::InternalServerError().finish();
-        }
-    };
-
-    match totp_token_verify(totp, &info.token).await {
-        Ok(true) => match totp_verify_status_change(&session.session, database_conn).await {
-            Ok(_) => {
-                let mut audit_event = AuditEvent::user(
-                    "authentication",
-                    "auth.totp_verify",
-                    "success",
-                    &user_base_i,
+    match account_security::verify_login_totp(
+        database_conn,
+        user_base_i.id,
+        &session.session,
+        &info.token,
+        &s_config.encrypt_key,
+    )
+    .await
+    {
+        Ok(TotpCheck::Accepted) => {
+            let mut audit_event = AuditEvent::user(
+                "authentication",
+                "auth.totp_verify",
+                "success",
+                &user_base_i,
+            );
+            audit_event.response_status = Some(200);
+            write_standalone(
+                database_conn,
+                &AuditContext::from_request(&req),
+                &audit_event,
+            )
+            .await;
+            if let Err(error_value) = record_completed_login(
+                database_conn,
+                &AuditContext::from_request(&req),
+                user_base_i.id,
+                &user_base_i.username,
+                "password_totp",
+            )
+            .await
+            {
+                error_logs(
+                    &req,
+                    "RecordCompletedTotpLoginError",
+                    &error_value.to_string(),
                 );
-                audit_event.response_status = Some(200);
-                write_standalone(
+                if let Err(logout_error) = log_out(
+                    &session.session,
                     database_conn,
-                    &AuditContext::from_request(&req),
-                    &audit_event,
-                )
-                .await;
-                if let Err(error_value) = record_completed_login(
-                    database_conn,
-                    &AuditContext::from_request(&req),
-                    user_base_i.id,
-                    &user_base_i.username,
-                    "password_totp",
+                    "login_rollback",
+                    Some(user_base_i.id),
                 )
                 .await
                 {
                     error_logs(
                         &req,
-                        "RecordCompletedTotpLoginError",
-                        &error_value.to_string(),
+                        "RollbackTotpLoginSessionError",
+                        &logout_error.to_string(),
                     );
-                    if let Err(logout_error) = log_out(
-                        &session.session,
-                        database_conn,
-                        "login_rollback",
-                        Some(user_base_i.id),
-                    )
-                    .await
-                    {
-                        error_logs(
-                            &req,
-                            "RollbackTotpLoginSessionError",
-                            &logout_error.to_string(),
-                        );
-                    }
-                    return HttpResponse::InternalServerError().json(json!({
-                        "success": false,
-                        "message": "登录状态保存失败，请重新登录"
-                    }));
                 }
-                queue_login_notification(
-                    database_conn.clone(),
-                    s_config.encrypt_key.clone(),
-                    user_base_i.id,
-                    user_base_i.username.clone(),
-                    request_source_ip(&req),
-                );
-                HttpResponse::Ok().finish()
+                return HttpResponse::InternalServerError().json(json!({
+                    "success": false,
+                    "message": "登录状态保存失败，请重新登录"
+                }));
             }
-            Err(error_value) => {
-                set_reason(&req, "totp_login_session_update_failed");
-                error_logs_error(
-                    &req,
-                    "TotpSessionUpdateError",
-                    "update_totp_session",
-                    error_value.as_ref(),
-                );
-                HttpResponse::InternalServerError().finish()
-            }
-        },
-        Ok(false) => {
+            queue_login_notification(
+                database_conn.clone(),
+                s_config.encrypt_key.clone(),
+                user_base_i.id,
+                user_base_i.username.clone(),
+                request_source_ip(&req),
+            );
+            HttpResponse::Ok().finish()
+        }
+        Ok(TotpCheck::RateLimited) => {
+            set_reason(&req, "totp_login_rate_limited");
+            HttpResponse::TooManyRequests()
+                .insert_header(("Retry-After", "60"))
+                .json(json!({"success":false,"message":"验证码尝试次数过多，请一分钟后重试"}))
+        }
+        Ok(TotpCheck::Rejected) => {
             set_reason(&req, "totp_login_code_mismatch");
             let mut audit_event = AuditEvent::user(
                 "authentication",
@@ -700,16 +730,7 @@ async fn verify_totp_h(
             );
             HttpResponse::Unauthorized().finish()
         }
-        Err(e) => {
-            set_reason(&req, "totp_login_verification_failed");
-            error_logs_error(
-                &req,
-                "TOTPTokenVerifyError",
-                "verify_totp_token",
-                e.as_ref(),
-            );
-            HttpResponse::InternalServerError().finish()
-        }
+        Err(error) => crate::open_api::response(&req, Err(error)),
     }
 }
 
@@ -814,29 +835,21 @@ async fn get_user_info_h(
 async fn update_user_info_h(
     req: HttpRequest,
     new_user_i: web::Json<UserBaseInfo>,
-    pool: web::Data<deadpool_postgres::Pool>,
+    pool: web::Data<Pool>,
     user_base_i: UserBaseI,
-) -> impl Responder {
-    let pool_ref = pool.get_ref();
-
-    match update_user_info(
-        &user_base_i.username,
-        user_base_i.role,
+    session: UserSession,
+) -> HttpResponse {
+    match account_security::update_profile(
+        &pool,
+        &user_base_i,
+        &session.session,
         &new_user_i,
-        pool_ref,
+        &AuditContext::from_request(&req),
     )
     .await
     {
-        Ok(()) => HttpResponse::Ok(),
-        Err(e) => {
-            error_logs_error(
-                &req,
-                "UpdateUserInfoError",
-                "update_user_information",
-                e.as_ref(),
-            );
-            HttpResponse::InternalServerError()
-        }
+        Ok(()) => HttpResponse::Ok().finish(),
+        Err(error) => crate::open_api::response(&req, Err(error)),
     }
 }
 
