@@ -114,7 +114,7 @@ mod tests {
             .unwrap()
             .documents
             .retain(|(index, _), _| !index.contains("endpoints"));
-        pool.get().await.unwrap().batch_execute("UPDATE scan_task_execution SET execution_status='succeeded' WHERE id=1;INSERT INTO scan_result_batch(execution_id,upload_id,batch_index,is_final,observation_count,storage_backend) VALUES(1,'upload',0,true,3,'elasticsearch');INSERT INTO scan_projection_outbox(execution_id,cursor,phase,attempts,last_error,claim_token,lease_expires_at) VALUES(1,'[\"192.0.2.1\",53]'::jsonb,'promoting',3,'legacy cursor',gen_random_uuid(),NOW()+INTERVAL '1 hour');").await.unwrap();
+        pool.get().await.unwrap().batch_execute("UPDATE scan_task_execution SET execution_status='succeeded',publish_global=TRUE WHERE id=1;INSERT INTO scan_result_batch(execution_id,upload_id,batch_index,is_final,observation_count,storage_backend) VALUES(1,'upload',0,true,3,'elasticsearch');INSERT INTO scan_projection_outbox(execution_id,cursor,phase,attempts,last_error,claim_token,lease_expires_at) VALUES(1,'[\"192.0.2.1\",53]'::jsonb,'promoting',3,'legacy cursor',gen_random_uuid(),NOW()+INTERVAL '1 hour');").await.unwrap();
         pool.get()
             .await
             .unwrap()

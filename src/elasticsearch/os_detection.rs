@@ -461,7 +461,7 @@ mod tests {
             service.initialize(&pool).await?;
             {
                 let c=pool.get().await.map_err(|e|e.to_string())?;
-                c.batch_execute("UPDATE scan_task_execution SET execution_status='succeeded' WHERE id=1;
+                c.batch_execute("UPDATE scan_task_execution SET execution_status='succeeded',publish_global=TRUE WHERE id=1;
                     INSERT INTO scan_result_batch(execution_id,upload_id,batch_index,is_final,observation_count) VALUES(1,'upload',0,true,0);
                     INSERT INTO api_client(id,client_id,owner_user_id,name,kind,policy,requested_policy) VALUES(77,gen_random_uuid(),1,'OS fixture','personal','{}','{}');
                     UPDATE scan_task SET api_client_id=77 WHERE id=1;
