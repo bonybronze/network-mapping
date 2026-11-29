@@ -3,6 +3,10 @@ use crate::elasticsearch::storage_tests::{
     EsFixture, isolated_pool_with_size, port_observation, seed_dns_upload, seed_execution,
 };
 
+// Allow one projection action (including its inline script), but force two
+// actions to be split independently of the page and document count settings.
+const TEST_PROJECTION_BULK_BYTES: usize = 20 * 1024;
+
 async fn seed(pool: &Pool, fixture: &EsFixture, count: usize) {
     seed_execution(pool).await;
     pool.get().await.unwrap().batch_execute(
@@ -28,7 +32,7 @@ fn service(fixture: &EsFixture) -> ElasticsearchService {
         url: fixture.url.clone(),
         projection_page_size: 2,
         projection_pages_per_tick: 1,
-        projection_bulk_max_bytes: 16 * 1024,
+        projection_bulk_max_bytes: TEST_PROJECTION_BULK_BYTES,
         projection_lease_seconds: 3,
         projection_heartbeat_seconds: 1,
         bulk_batch_size: 100, // the byte limit must split pages independently
@@ -297,7 +301,7 @@ async fn projection_resumes_pages_and_retries_refresh_without_republishing() {
             state
                 .projection_bulk_sizes
                 .iter()
-                .all(|bytes| *bytes <= 16 * 1024)
+                .all(|bytes| *bytes <= TEST_PROJECTION_BULK_BYTES)
         );
         assert_eq!(
             state
