@@ -667,8 +667,10 @@ mod tests {
             let mut federation_context=context.clone();
             federation_context.task_source="federation".into();
             federation_context.execution_id="federation-execution".into();
-            let federation_web=json!({"status":"identified","inference_scope":"federation",
-                "technologies":[{"id":"nginx","version":"1.99","basis":"federation"},{"id":"react","basis":"federation"}]});
+            let federation_web=serde_json::to_value(crate::federation::ingest::web_inference(&[
+                crate::data_import::csv::TechEntry { id:"nginx".into(), version:Some("1.99".into()) },
+                crate::data_import::csv::TechEntry { id:"react".into(), version:None },
+            ], at+900).unwrap()).map_err(|e|e.to_string())?;
             let mut incoming=json!({"kind":"service","ip_address":"192.0.2.1","port":2222,
                 "protocol":"tcp","service":"http","banner":"federation initial","observation_key":"remote",
                 "import_policy":"overwrite"});
