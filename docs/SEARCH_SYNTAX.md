@@ -1,7 +1,8 @@
 # 资产搜索语法与 API
 
 本文档描述 Network-Mapping 高级搜索的结果语义、查询语法、字段、标签行为、API、限制和
-兼容策略。前端搜索页使用 `POST /api/search/v2`，旧版单条件搜索接口暂时保留。
+兼容策略。前端搜索页的测绘模式使用 `POST /api/search/v2`，统计模式使用
+`POST /api/search/statistics`。旧版单条件搜索接口暂时保留。
 
 ## 1. 搜索结果语义
 
@@ -632,6 +633,52 @@ GET /api/search/values?field=service
 可等待这次有时限的刷新，前端同时展示已有的常用建议。失败或无刷新名额时，重试间隔为
 10 秒，缺少可用缓存时返回空列表。浏览器会按 `retry_after_ms` 复用内存中的列表，并在
 本地匹配输入前缀。接口响应带有 `Cache-Control: private, no-store`。
+
+### 8.5 搜索统计
+
+使用与测绘模式相同的搜索表达式，汇总当前端点投影中所有匹配的可见端点。需要有效会话、
+CSRF 请求头和读取结果权限。管理员读取全局投影，其他账号读取自己的用户投影。统计只读取
+现有索引，不触发联测或自动生成扫描任务。
+
+```http
+POST /api/search/statistics
+Content-Type: application/json
+```
+
+```json
+{
+  "query": "country = CN AND port IN (80, 443)",
+  "group_by": "service"
+}
+```
+
+`group_by` 必填，可选 `service`（识别服务）、`port`（端口号）、`protocol`（传输协议）、
+`country`（国家／地区代码）。端口分组按端口号合并，TCP 和 UDP 端点分别计入端点总数。
+
+```json
+{
+  "query": "country = CN AND port IN (80, 443)",
+  "group_by": "service",
+  "data": {
+    "total": 12,
+    "buckets": [
+      {"key": "https", "count": 8},
+      {"key": "http", "count": 3}
+    ],
+    "missing_count": 1,
+    "count_error_upper_bound": 0
+  }
+}
+```
+
+`total` 是精确的端点数，不受结果分页或 10,000 条浏览窗口限制。 `buckets` 最多返回 10 个
+已知分组，按端点数降序排列。 `key` 始终为字符串，包括端口号。 `missing_count` 单独计数，
+不占用 Top 10 名额。页面用分组端点数除以 `total` 计算占比。分片聚合误差上界
+`count_error_upper_bound` 大于 0 时，已知分组的排名和计数可能近似。
+
+请求参数无效返回 HTTP `400`。语法错误沿用 [语法错误响应](#83-语法错误)，含 UTF-16
+位置。索引不可用、查询超时或分片失败返回 HTTP `503`，不返回部分结果。
+成功响应带有 `Cache-Control: private, no-store`。
 
 ## 9. 查询限制与安全
 

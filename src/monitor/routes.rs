@@ -316,6 +316,7 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
         "提交扫描器凭据重签",
     ),
     ("POST /api/search/v2", "资产搜索"),
+    ("POST /api/search/statistics", "搜索统计"),
     ("POST /api/syslog/backfill", "下发 syslog 历史回填任务"),
     (
         "POST /api/syslog/backfill/{id}/cancel",

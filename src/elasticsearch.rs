@@ -14,10 +14,12 @@ use tokio::sync::{Notify, Semaphore};
 mod domain_discovery;
 mod os_detection;
 mod projection;
+mod search_statistics;
 mod search_values;
 mod transport_rebuild;
 mod web_detection;
 use os_detection::service_observation_reference;
+pub(crate) use search_statistics::SearchStatisticsGroup;
 pub(crate) use search_values::SearchValueField;
 use tokio::time::{interval, sleep, timeout};
 use tracing::{error, info, warn};
@@ -190,6 +192,18 @@ fn asset_search_scope(role: i32, user_id: i32) -> (&'static str, i32) {
     } else {
         ("user", user_id)
     }
+}
+
+fn scoped_asset_query(scope_type: &str, scope_id: i32, filter: Value) -> Value {
+    json!({
+        "bool": {
+            "filter": [
+                {"term": {"scope_type": scope_type}},
+                {"term": {"scope_id": scope_id}},
+                filter
+            ]
+        }
+    })
 }
 
 #[derive(Clone)]
@@ -2176,15 +2190,7 @@ impl ElasticsearchService {
             "size": limit,
             "track_total_hits": true,
             "_source": {"excludes": ["http_body", "favicon.data_base64"]},
-            "query": {
-                "bool": {
-                    "filter": [
-                        {"term": {"scope_type": scope_type}},
-                        {"term": {"scope_id": scope_id}},
-                        filter
-                    ]
-                }
-            },
+            "query": scoped_asset_query(scope_type, scope_id, filter),
             "sort": sort.clauses()
         });
         let search_index = { &self.inner.config.current_endpoint_index };
@@ -2257,15 +2263,7 @@ impl ElasticsearchService {
         let body = json!({
             "size": 0,
             "track_total_hits": true,
-            "query": {
-                "bool": {
-                    "filter": [
-                        {"term": {"scope_type": scope_type}},
-                        {"term": {"scope_id": scope_id}},
-                        filter
-                    ]
-                }
-            }
+            "query": scoped_asset_query(scope_type, scope_id, filter)
         });
         let search_index = { &self.inner.config.current_endpoint_index };
         let result = self
@@ -2430,12 +2428,12 @@ impl ElasticsearchService {
                         },
                     )
                     .await?;
+                validate_scan_search_response(&response)?;
                 *es_took_ms += response.get("took").and_then(Value::as_i64).unwrap_or(0);
                 let buckets = response
                     .pointer("/aggregations/addresses/buckets")
                     .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
+                    .ok_or_else(|| "Elasticsearch 资产条件查询响应缺少地址分组".to_owned())?;
                 addresses.extend(buckets.iter().filter_map(|bucket| {
                     bucket
                         .pointer("/key/ip")
@@ -2555,6 +2553,7 @@ impl ElasticsearchService {
                     },
                 )
                 .await?;
+            validate_scan_search_response(&response)?;
             *es_took_ms += response.get("took").and_then(Value::as_i64).unwrap_or(0);
             let hits = response
                 .pointer("/hits/hits")
