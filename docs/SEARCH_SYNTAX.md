@@ -653,7 +653,9 @@ Content-Type: application/json
 ```
 
 `group_by` 必填，可选 `service`（识别服务）、`port`（端口号）、`protocol`（传输协议）、
-`country`（国家／地区代码）。端口分组按端口号合并，TCP 和 UDP 端点分别计入端点总数。
+`country`（国家／地区代码）、`tech`（技术栈 ID）。端口分组按端口号合并，TCP 和 UDP 端点分别
+计入端点总数。技术栈按 ID 统计使用该技术的端点数。同一端点在每个技术分组中最多计一次，
+可计入多个技术分组。没有已识别技术的端点计入 `missing_count`。
 
 ```json
 {
@@ -667,14 +669,22 @@ Content-Type: application/json
     ],
     "missing_count": 1,
     "count_error_upper_bound": 0
-  }
+  },
+  "took_ms": 18,
+  "es_took_ms": 7,
+  "es_wall_ms": 16
 }
 ```
 
 `total` 是精确的端点数，不受结果分页或 10,000 条浏览窗口限制。 `buckets` 最多返回 10 个
 已知分组，按端点数降序排列。 `key` 始终为字符串，包括端口号。 `missing_count` 单独计数，
-不占用 Top 10 名额。页面用分组端点数除以 `total` 计算占比。分片聚合误差上界
+不占用 Top 10 名额。页面用分组端点数除以 `total` 计算占比。技术栈分组的占比之和可能超过
+100%。分片聚合误差上界
 `count_error_upper_bound` 大于 0 时，已知分组的排名和计数可能近似。
+
+`took_ms` 是服务端处理统计请求的总耗时，`es_took_ms` 是 Elasticsearch 自报的耗时，
+`es_wall_ms` 是 Elasticsearch 查询路径的墙钟耗时，三项均以毫秒计。涉及
+`has_endpoint` 或域名条件时，Elasticsearch 耗时包含条件扩展。
 
 请求参数无效返回 HTTP `400`。语法错误沿用 [语法错误响应](#83-语法错误)，含 UTF-16
 位置。索引不可用、查询超时或分片失败返回 HTTP `503`，不返回部分结果。

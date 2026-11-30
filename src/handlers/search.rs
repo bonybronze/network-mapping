@@ -306,21 +306,26 @@ pub(crate) async fn search_statistics(
     payload: web::Json<SearchStatisticsRequest>,
     user: UserBaseI,
 ) -> HttpResponse {
+    let started = std::time::Instant::now();
     let query = payload.query.trim();
     let filter = match compile_search_filter(query) {
         Ok(filter) => filter,
         Err(response) => return response,
     };
+    let es_started = std::time::Instant::now();
     match elasticsearch
         .search_statistics(user.role, user.id, filter, payload.group_by)
         .await
     {
-        Ok(statistics) => HttpResponse::Ok()
+        Ok((statistics, es_took_ms)) => HttpResponse::Ok()
             .insert_header(("Cache-Control", "private, no-store"))
             .json(serde_json::json!({
                 "query": query,
                 "group_by": payload.group_by,
                 "data": statistics,
+                "took_ms": started.elapsed().as_millis() as i64,
+                "es_took_ms": es_took_ms,
+                "es_wall_ms": es_started.elapsed().as_millis() as i64,
             })),
         Err(error_value) if error_value.starts_with("DOMAIN_RESULT_TOO_BROAD:") => {
             domain_result_too_broad(&error_value)

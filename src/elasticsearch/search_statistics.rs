@@ -4,6 +4,8 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::handlers::search_dsl::{Field, es_field};
+
 const TOP_LIMIT: usize = 10;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -13,15 +15,17 @@ pub(crate) enum SearchStatisticsGroup {
     Port,
     Protocol,
     Country,
+    Tech,
 }
 
 impl SearchStatisticsGroup {
-    fn field(self) -> &'static str {
+    fn field(self) -> Field {
         match self {
-            Self::Service => "service",
-            Self::Port => "port",
-            Self::Protocol => "protocol",
-            Self::Country => "country_code",
+            Self::Service => Field::Service,
+            Self::Port => Field::Port,
+            Self::Protocol => Field::Protocol,
+            Self::Country => Field::Country,
+            Self::Tech => Field::Technology,
         }
     }
 }
@@ -47,7 +51,7 @@ impl ElasticsearchService {
         user_id: i32,
         filter: Value,
         group_by: SearchStatisticsGroup,
-    ) -> Result<SearchStatistics, String> {
+    ) -> Result<(SearchStatistics, i64), String> {
         if !self.can_read() {
             return Err("Elasticsearch 搜索读路径尚未就绪".to_owned());
         }
@@ -66,9 +70,10 @@ impl ElasticsearchService {
                 |request| request.json(&body),
             )
             .await?;
-        let statistics = parse_response(&result)?;
+        let statistics = parse_response(&result, group_by)?;
+        took_ms += result.get("took").and_then(Value::as_i64).unwrap_or(0);
         self.mark_success();
-        Ok(statistics)
+        Ok((statistics, took_ms))
     }
 }
 
@@ -78,19 +83,31 @@ fn request_body(
     filter: Value,
     group_by: SearchStatisticsGroup,
 ) -> Value {
-    let field = group_by.field();
+    let field = es_field(group_by.field());
+    let mut groups = json!({"terms": {"field": field, "size": TOP_LIMIT, "shard_size": 100}});
+    let missing = match group_by.field().nested_search_path() {
+        Some(path) => {
+            // Report parent endpoints. The indexed tech list normally has one entry per ID.
+            groups["aggs"] = json!({"endpoints": {"reverse_nested": {}}});
+            groups = json!({"nested": {"path": path}, "aggs": {"terms": groups}});
+            json!({"filter": {"bool": {"must_not": {
+                "nested": {"path": path, "query": {"exists": {"field": field}}}
+            }}}})
+        }
+        None => json!({"missing": {"field": field}}),
+    };
     json!({
         "size": 0,
         "track_total_hits": true,
         "query": scoped_asset_query(scope_type, scope_id, filter),
-        "aggs": {
-            "groups": {"terms": {"field": field, "size": TOP_LIMIT, "shard_size": 100}},
-            "missing": {"missing": {"field": field}}
-        }
+        "aggs": {"groups": groups, "missing": missing}
     })
 }
 
-fn parse_response(result: &Value) -> Result<SearchStatistics, String> {
+fn parse_response(
+    result: &Value,
+    group_by: SearchStatisticsGroup,
+) -> Result<SearchStatistics, String> {
     validate_scan_search_response(result)?;
     let invalid = || "Elasticsearch 返回了无效的搜索统计数据".to_owned();
     if result
@@ -108,12 +125,21 @@ fn parse_response(result: &Value) -> Result<SearchStatistics, String> {
         .pointer("/aggregations/missing/doc_count")
         .and_then(Value::as_u64)
         .ok_or_else(invalid)?;
-    let count_error_upper_bound = result
-        .pointer("/aggregations/groups/doc_count_error_upper_bound")
+    let nested = group_by.field().nested_search_path().is_some();
+    let (groups, count_path) = if nested {
+        (
+            &result["aggregations"]["groups"]["terms"],
+            "/endpoints/doc_count",
+        )
+    } else {
+        (&result["aggregations"]["groups"], "/doc_count")
+    };
+    let count_error_upper_bound = groups
+        .get("doc_count_error_upper_bound")
         .and_then(Value::as_u64)
         .ok_or_else(invalid)?;
-    let buckets = result
-        .pointer("/aggregations/groups/buckets")
+    let buckets = groups
+        .get("buckets")
         .and_then(Value::as_array)
         .ok_or_else(invalid)?;
     let buckets = buckets
@@ -124,7 +150,10 @@ fn parse_response(result: &Value) -> Result<SearchStatistics, String> {
                 Value::Number(key) if key.is_u64() => key.to_string(),
                 _ => return Err(invalid()),
             };
-            let count = bucket["doc_count"].as_u64().ok_or_else(invalid)?;
+            let count = bucket
+                .pointer(count_path)
+                .and_then(Value::as_u64)
+                .ok_or_else(invalid)?;
             Ok(SearchStatisticsBucket { key, count })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -170,7 +199,8 @@ mod tests {
                 "missing": {"doc_count": 4}
             }
         });
-        let statistics = parse_response(&response).expect("complete response");
+        let statistics =
+            parse_response(&response, SearchStatisticsGroup::Port).expect("complete response");
         assert_eq!(statistics.total, 12345);
         assert_eq!(statistics.buckets[0].key, "443");
         assert_eq!(statistics.buckets[0].count, 11);
@@ -178,12 +208,53 @@ mod tests {
         assert_eq!(statistics.count_error_upper_bound, 2);
 
         response["hits"]["total"]["relation"] = json!("gte");
-        assert!(parse_response(&response).is_err());
+        assert!(parse_response(&response, SearchStatisticsGroup::Port).is_err());
         response["hits"]["total"]["relation"] = json!("eq");
         response["_shards"]["failed"] = json!(1);
-        assert!(parse_response(&response).is_err());
+        assert!(parse_response(&response, SearchStatisticsGroup::Port).is_err());
         response["_shards"]["failed"] = json!(0);
         response["timed_out"] = json!(true);
-        assert!(parse_response(&response).is_err());
+        assert!(parse_response(&response, SearchStatisticsGroup::Port).is_err());
+    }
+
+    #[test]
+    fn technology_statistics_count_parent_endpoints_per_id() {
+        let group = serde_json::from_value::<SearchStatisticsGroup>(json!("tech")).unwrap();
+        let body = request_body("user", 7, json!({"match_all": {}}), group);
+        assert_eq!(body["aggs"]["groups"]["nested"]["path"], "web.technologies");
+        assert_eq!(
+            body["aggs"]["groups"]["aggs"]["terms"]["terms"]["field"],
+            "web.technologies.id",
+        );
+        assert_eq!(
+            body["aggs"]["groups"]["aggs"]["terms"]["aggs"]["endpoints"]["reverse_nested"],
+            json!({}),
+        );
+        assert_eq!(
+            body["aggs"]["missing"]["filter"]["bool"]["must_not"]["nested"]["query"],
+            json!({"exists": {"field": "web.technologies.id"}}),
+        );
+        let response = json!({
+            "timed_out": false, "_shards": {"failed": 0},
+            "hits": {"total": {"value": 4, "relation": "eq"}},
+            "aggregations": {
+                "groups": {"doc_count": 8, "terms": {"doc_count_error_upper_bound": 0, "buckets": [
+                    {"key": "vue", "doc_count": 4, "endpoints": {"doc_count": 3}},
+                    {"key": "nginx", "doc_count": 4, "endpoints": {"doc_count": 3}}
+                ]}},
+                "missing": {"doc_count": 1}
+            }
+        });
+        let statistics = parse_response(&response, group).unwrap();
+        assert_eq!(statistics.total, 4);
+        assert_eq!(statistics.missing_count, 1);
+        assert_eq!(
+            statistics
+                .buckets
+                .iter()
+                .map(|bucket| bucket.count)
+                .collect::<Vec<_>>(),
+            [3, 3]
+        );
     }
 }
