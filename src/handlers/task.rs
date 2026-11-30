@@ -1888,6 +1888,9 @@ async fn get_task(
         generation_metadata.as_ref(),
     );
     let retry_allowed = task.get::<_, Option<i32>>("api_client_id").is_none()
+        && generation_metadata
+            .as_ref()
+            .is_none_or(|metadata| metadata.get("automatic_domain").is_none())
         && crate::access::Access::from_request(&req).is_some_and(|access| {
             access.allows(crate::access::Permission::RetryScan)
                 && (access.role == 1
