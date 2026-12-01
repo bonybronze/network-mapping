@@ -272,7 +272,7 @@ ES 示例关闭认证，只适用于隔离的单宿主机网络。生产应按 [
 server-data 保存诊断与可选 MaxMind 数据，server-logs 保存滚动 JSON 日志；数据库分别有独立数据卷。
 docker stdout 日志限制为 3×10MiB，应用文件日志仍需外部保留/轮转管理。
 不要执行 `down -v` 清空生产数据。启动依赖健康检查仅控制启动顺序；服务端健康探针报告
-`/healthz` 的近期 PG/ES 就绪状态，不检查前端资源或完整业务流程。pgBackRest Web 桥接默认关闭，备份由独立服务或宿主机负责。
+`/healthz` 的近期 PG/ES 就绪状态，不检查前端资源或完整业务流程。Docker 的数据备份由宿主机、独立备份服务或数据库平台负责。
 
 ## 首次登录与联调
 
@@ -297,6 +297,12 @@ sudo curl --fail --show-error --silent --cacert docker/runtime/tls/ca.pem \
 随后从浏览器和**实际扫描节点**访问正式域名，检查静态资源、管理员登录和 API 鉴权。`SERVER_TLS_NAME` 只用于容器探针，不会创建 DNS 记录，也不会让客户端自动信任证书。使用 443 代理入口时，节点配置的是代理域名及 443，而非 Compose 内部服务名 `server` 或容器监听端口。
 
 在控制台创建扫描器，按[扫描端部署指南](https://github.com/wshijiang/Network-Mapping-Scanner/blob/main/docs/DEPLOYMENT.md)完成注册。确认心跳、`accepting_tasks`、地址族/profile、首个授权任务、结果上传及搜索。`healthy` 表示近期 PG/ES 检查通过，不替代这组验收。
+
+## Docker 备份
+
+Docker 服务端禁用控制台的 pgBackRest 管理。该规则同时适用于环境变量配置和挂载 TOML。控制台隐藏「数据备份」，备份汇总、任务及日志查询、手动备份和 WAL 检查 API 对已登录管理员返回 `403` 和 `backup_management_unavailable`。已有备份任务及审计记录保留。
+
+升级已有自定义桥接时，先将备份调度迁到宿主机、独立备份服务或数据库平台，并验证任务能成功执行。旧 `NM__BACKUP__ENABLED=true` 或 TOML `backup.enabled=true` 会在启动时提示该设置不生效。部署仍需按恢复目标保存配对的 PostgreSQL 备份、Elasticsearch 快照、配置和长期密钥。
 
 ## 升级与恢复
 

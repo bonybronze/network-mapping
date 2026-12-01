@@ -76,7 +76,7 @@ directory = "/var/lib/network-mapping/data-export"
 
 [backup]
 enabled = false
-# 默认镜像没有 pgBackRest/sudo；需独立准备二进制、配置、账户与访问权限。
+# Docker 禁用应用内备份管理。保留本节用于兼容既有挂载配置。
 # binary = "/usr/bin/pgbackrest"
 # stanza = "network_mapping"
 # 可选路径，无默认值；省略时采用 pgBackRest 的默认配置查找规则。

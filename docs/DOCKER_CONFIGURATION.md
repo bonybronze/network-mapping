@@ -213,22 +213,20 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 | `NM__PWD_HASH__T` | 整数 | `2` | Argon2id 迭代次数，需满足 Argon2 参数约束 |
 | `NM__PWD_HASH__P` | 整数 | `2` | Argon2id 并行度，需满足 Argon2 参数约束 |
 
-### pgBackRest 桥接
+### 旧版 pgBackRest 桥接参数
 
 | 环境变量 | 类型 | 容器默认值 | 作用与约束 |
 | --- | --- | --- | --- |
-| `NM__BACKUP__ENABLED` | 布尔值 | `false` | 是否启用 Web 备份桥接 |
-| `NM__BACKUP__BINARY` | 路径字符串 | `/usr/bin/pgbackrest` | 启用后必须为绝对路径 |
-| `NM__BACKUP__STANZA` | 字符串 | `network_mapping` | 非空，仅字母、数字、下划线、连字符 |
-| `NM__BACKUP__CONFIG_FILE` | 可选路径字符串 | 未设置 | 使用 pgBackRest 默认查找规则；设置后使用指定配置文件 |
-| `NM__BACKUP__RUN_AS_USER` | 可选字符串 | 未设置 | 默认以服务进程用户执行；指定后通过 sudo 切换到有效的非 root 本机账户 |
-| `NM__BACKUP__SUDO_BINARY` | 路径字符串 | `/usr/bin/sudo` | 指定 RUN_AS_USER 时使用，必须为绝对路径 |
-| `NM__BACKUP__COMMAND_TIMEOUT_SECONDS` | 整数，秒 | `21600` | 命令超时，必须大于 0 |
-| `NM__BACKUP__MAX_OUTPUT_BYTES` | 整数，字节 | `1048576` | 命令输出上限，至少 4096 |
+| `NM__BACKUP__ENABLED` | 布尔值 | `false` | Docker 始终禁用应用内备份管理，设为 `true` 时启动输出提示 |
+| `NM__BACKUP__BINARY` | 路径字符串 | `/usr/bin/pgbackrest` | 旧配置的 pgBackRest 路径 |
+| `NM__BACKUP__STANZA` | 字符串 | `network_mapping` | 旧配置的 stanza 名称 |
+| `NM__BACKUP__CONFIG_FILE` | 可选路径字符串 | 未设置 | 旧配置的 pgBackRest 配置文件 |
+| `NM__BACKUP__RUN_AS_USER` | 可选字符串 | 未设置 | 旧配置的执行账户 |
+| `NM__BACKUP__SUDO_BINARY` | 路径字符串 | `/usr/bin/sudo` | 旧配置的 sudo 路径 |
+| `NM__BACKUP__COMMAND_TIMEOUT_SECONDS` | 整数，秒 | `21600` | 旧配置的命令超时 |
+| `NM__BACKUP__MAX_OUTPUT_BYTES` | 整数，字节 | `1048576` | 旧配置的命令输出上限 |
 
-默认服务端镜像未安装 pgBackRest 或 sudo，也未挂载 PG 数据与备份仓库。
-仅设 `ENABLED=true` 不足以提供可用备份；默认由独立服务或宿主机负责。
-如需桥接，先按[备份指南](PGBACKREST_BACKUP.md)准备二进制、配置、账户和访问路径。
+这些变量保留用于兼容既有环境文件。Docker 使用宿主机、独立备份服务或数据库平台备份数据，迁移步骤见 [Docker 备份](DOCKER.md#docker-备份)。原生部署仍可按 [pgBackRest 备份指南](PGBACKREST_BACKUP.md) 配置控制台管理。
 
 ## 仅作为数据库初始值的 env 参数
 

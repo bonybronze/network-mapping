@@ -61,17 +61,13 @@ pub async fn run(args: Clis) -> io::Result<()> {
         return crate::service_products::execute_rules_command(command);
     }
 
-    let (config, mut config_check) = match args.config_source {
+    let (mut config, mut config_check) = match args.config_source {
         config::ConfigSource::File => config::Config::from_file_with_check(&args.config)?,
         config::ConfigSource::Env => config::Config::from_env_with_check()?,
     };
+    let docker = config::is_docker_deployment();
     let deployment = crate::config_check::DeploymentInfo {
-        kind: if config::is_docker_deployment() {
-            "docker"
-        } else {
-            "native"
-        }
-        .into(),
+        kind: if docker { "docker" } else { "native" }.into(),
         config_source: match args.config_source {
             config::ConfigSource::File => "file",
             config::ConfigSource::Env => "env",
@@ -88,6 +84,20 @@ pub async fn run(args: Clis) -> io::Result<()> {
         deployment.listener.as_deref().unwrap_or_default()
     );
     config_check.deployment = Some(deployment);
+    if docker {
+        if config.backup.enabled {
+            eprintln!(
+                "Docker 部署已禁用应用内备份管理，backup.enabled 不生效。请在应用容器外运行备份。"
+            );
+        }
+        config.backup.enabled = false;
+        config_check
+            .items
+            .retain(|item| !item.field.starts_with("backup."));
+        config_check
+            .public_fields
+            .retain(|field| !field.starts_with("backup."));
+    }
 
     let log_file_rolling = match config.log.file_rolling {
         0 => LogRollingMode::Daily,
@@ -507,7 +517,8 @@ pub async fn run(args: Clis) -> io::Result<()> {
             network_proxy.clone(),
         ),
     );
-    if let Ok(client) = db_pool.get().await
+    if !docker
+        && let Ok(client) = db_pool.get().await
         && let Err(error_value) = client
             .execute(
                 "UPDATE backup_job SET status = 'failed', finished_at = NOW(), \
@@ -725,7 +736,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
         OpenSourceCatalog::from_embedded()
             .map_err(|error| io::Error::other(format!("开源项目清单格式错误: {error}")))?,
     );
-    let backup_manager = web::Data::new(BackupManager::new(config.backup.clone()));
+    let backup_manager = web::Data::new(BackupManager::new(config.backup, !docker));
 
     info!(target: "server::startup",
         address = %format!("{}:{}", server_host, server_port),

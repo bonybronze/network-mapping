@@ -1,4 +1,11 @@
-use actix_web::{HttpRequest, HttpResponse, Responder, get, post, web};
+use actix_web::{
+    Error, HttpRequest, HttpResponse, Responder,
+    body::MessageBody,
+    dev::{ServiceRequest, ServiceResponse},
+    get,
+    middleware::{Next, from_fn},
+    post, web,
+};
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
 use serde::{Deserialize, Serialize};
@@ -11,6 +18,36 @@ use crate::admin::UserBaseI;
 use crate::audit::{AuditContext, AuditEvent, write_standalone};
 use crate::backup::{BackupManager, CommandResult};
 use crate::logs::write::{error_diagnostics, error_logs_error};
+
+pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
+    cfg.service(
+        web::scope("/api/admin/backups")
+            .wrap(from_fn(require_backup_management))
+            .service(backup_summary)
+            .service(list_backup_jobs)
+            .service(get_backup_job)
+            .service(create_backup_job)
+            .service(create_backup_check),
+    );
+}
+
+async fn require_backup_management(
+    req: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<impl MessageBody>, Error> {
+    if !req
+        .app_data::<web::Data<BackupManager>>()
+        .is_some_and(|manager| manager.management_allowed())
+    {
+        let response = HttpResponse::Forbidden().json(json!({
+            "success": false,
+            "code": "backup_management_unavailable",
+            "message": "当前部署不提供应用内备份管理"
+        }));
+        return Ok(req.into_response(response).map_into_right_body());
+    }
+    Ok(next.call(req).await?.map_into_left_body())
+}
 
 #[derive(Clone, Copy, Debug)]
 enum BackupOperation {
@@ -114,7 +151,7 @@ fn job_from_row(row: tokio_postgres::Row, include_logs: bool) -> BackupJobRespon
     }
 }
 
-#[get("/api/admin/backups/summary")]
+#[get("/summary")]
 pub(crate) async fn backup_summary(
     req: HttpRequest,
     pool: web::Data<Pool>,
@@ -165,7 +202,7 @@ pub(crate) async fn backup_summary(
     }
 }
 
-#[get("/api/admin/backups/jobs")]
+#[get("/jobs")]
 pub(crate) async fn list_backup_jobs(
     req: HttpRequest,
     pool: web::Data<Pool>,
@@ -238,7 +275,7 @@ pub(crate) async fn list_backup_jobs(
     }))
 }
 
-#[get("/api/admin/backups/jobs/{job_id}")]
+#[get("/jobs/{job_id}")]
 pub(crate) async fn get_backup_job(
     req: HttpRequest,
     pool: web::Data<Pool>,
@@ -288,7 +325,7 @@ pub(crate) async fn get_backup_job(
     }
 }
 
-#[post("/api/admin/backups/jobs")]
+#[post("/jobs")]
 pub(crate) async fn create_backup_job(
     req: HttpRequest,
     pool: web::Data<Pool>,
@@ -314,7 +351,7 @@ pub(crate) async fn create_backup_job(
     enqueue_job(req, pool, manager, &user, operation, remark).await
 }
 
-#[post("/api/admin/backups/check")]
+#[post("/check")]
 pub(crate) async fn create_backup_check(
     req: HttpRequest,
     pool: web::Data<Pool>,
@@ -547,6 +584,62 @@ fn log_backup_job_database_error(
 #[cfg(test)]
 mod tests {
     use super::{normalize_remark, parse_backup_type};
+
+    #[actix_web::test]
+    async fn disabled_management_blocks_every_backup_route_before_handler_extraction() {
+        use super::{BackupManager, configure, json, web};
+        use crate::config::BackupConfig;
+        use actix_web::{
+            App, HttpMessage,
+            dev::Service,
+            http::{Method, StatusCode},
+        };
+
+        let manager = BackupManager::new(
+            BackupConfig {
+                enabled: true,
+                ..BackupConfig::default()
+            },
+            false,
+        );
+        let app = actix_web::test::init_service(
+            App::new()
+                .app_data(web::Data::new(manager))
+                .wrap_fn(|req, service| {
+                    req.extensions_mut().insert(crate::admin::UserBaseI {
+                        id: 1,
+                        username: "admin".into(),
+                        role: crate::access::ADMIN,
+                        email: None,
+                        limit_login: false,
+                        enable_2fa: false,
+                    });
+                    service.call(req)
+                })
+                .configure(configure),
+        )
+        .await;
+        for (method, path) in [
+            (Method::GET, "/api/admin/backups/summary"),
+            (Method::GET, "/api/admin/backups/jobs"),
+            (
+                Method::GET,
+                "/api/admin/backups/jobs/00000000-0000-0000-0000-000000000001",
+            ),
+            (Method::POST, "/api/admin/backups/jobs"),
+            (Method::POST, "/api/admin/backups/check"),
+        ] {
+            let request = actix_web::test::TestRequest::default()
+                .method(method)
+                .uri(path)
+                .set_json(json!({"type": "full"}))
+                .to_request();
+            let response = actix_web::test::call_service(&app, request).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+            let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+            assert_eq!(body["code"], "backup_management_unavailable", "{path}");
+        }
+    }
 
     #[test]
     fn backup_type_is_allowlisted() {

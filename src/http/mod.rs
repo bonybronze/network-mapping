@@ -114,11 +114,7 @@ fn operations(cfg: &mut web::ServiceConfig) {
     cfg.service(handlers::requests::request_summary);
     cfg.service(handlers::requests::request_performance);
     cfg.service(handlers::health::list_health_alerts);
-    cfg.service(handlers::backup::backup_summary);
-    cfg.service(handlers::backup::list_backup_jobs);
-    cfg.service(handlers::backup::get_backup_job);
-    cfg.service(handlers::backup::create_backup_job);
-    cfg.service(handlers::backup::create_backup_check);
+    handlers::backup::configure(cfg);
     cfg.service(handlers::health::monitor_operations);
 }
 
