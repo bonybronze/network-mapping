@@ -160,6 +160,10 @@ nginx 和 Apache HTTP Server 分别通过 `tech = nginx` 和 `tech = apache` 查
 | `asyncrat_family` | AsyncRAT / DcRAT | 主体、颁发者、自签名、9999 年到期与 SHA512-RSA 组合；`suspected`，不细分共享模板的具体家族 |
 | `sliver` | Sliver / Multiplayer | 默认多人管理端的主体、颁发者、非自签名与 ECDSA 签名组合；`suspected`，不表示已发现植入体通信监听器 |
 | `qakbot` | QakBot | 历史证书主体与颁发者的完整结构组合；`suspected`，`basis=historical_certificate_heuristic`，家族归属需复核 |
+| `bitrat` | BitRAT | 主体和颁发者均为 `CN=BitRAT`，且明确自签名；`suspected` |
+| `quasarrat` | QuasarRAT | 主体和颁发者均为 `CN=Quasar Server CA`，且明确自签名；`suspected` |
+| `orcusrat` | OrcusRAT | 主体和颁发者均为 `CN=OrcusServerCertificate`，且明确自签名；`suspected` |
+| `venomrat_branch` | VenomRAT 分支 | 主体和颁发者均为 `CN=VenomRAT`，且明确自签名；`suspected`，归属粒度为共享模板的分支 |
 | `mythic` | Mythic / Web UI | 管理页标题、挂载节点、manifest 与构建脚本路径组合。`suspected`，`basis=http_management_fingerprint` |
 | `empire` | Empire / Starkiller | 管理页标题、挂载节点、模块脚本与 Starkiller 专属 `noscript` 提示组合。`suspected`，`basis=http_management_fingerprint` |
 
@@ -176,6 +180,14 @@ QakBot 规则参考 2023 年公开研究的历史证书结构，要求同一叶�
 新增规则复用已有原始握手，不需要导入 IOC 或新增扫描器配置，不发送 C2 专属通信或控制消息。只使用叶证书；HTTPS 只使用首次响应的证书，不把链证书、跳转目的站或正文中的产品名字归给源端口。回归使用合成字段及普通/矛盾/不完整证书反例，不代表已完成真实部署或全版本认证。
 
 研究与实现依据：[Sliver 管理端 TLS 配置](https://github.com/BishopFox/sliver/blob/v1.5.42/server/transport/mtls.go)、[Sliver CA 生成](https://github.com/BishopFox/sliver/blob/v1.5.42/server/certs/ca.go)、[Sliver 证书生成](https://github.com/BishopFox/sliver/blob/v1.5.42/server/certs/certs.go)、[QakBot 历史证书研究](https://www.embeeresearch.io/advanced-threat-intel-queries-catching-83-qakbot-servers-with-regex-censys-and-tls-certificates/)。
+
+### RAT 默认证书
+
+规则 v9 复用扫描器现有 TLS／HTTPS 响应里的叶证书。主体和颁发者均按完整 DN 做 ASCII 大小写无关比较，同一张证书的 `signature.self_signed` 还须明确为 `true`。使用自定义证书的部署可能漏检。VenomRAT 的部分衍生版本共享模板，命中统一展示为 VenomRAT 分支。候选表示观测到对应证书模板，软件版本、当前用途和感染状态仍需独立证据。
+
+HTTPS 重定向时使用首次响应的证书。扫描器在握手出错前已保存叶证书且所需字段完整时，仍可产生候选，采集覆盖标为 `partial`。启用新规则后可用 `product IN (bitrat, quasarrat, orcusrat, venomrat_branch)` 查询。存量数据按[端点投影重建说明](#存储升级与回滚)回放，沿用原始观测时间。
+
+研究与实现依据：[BitRAT 流量样本](https://corelight.com/blog/detecting-bitrat-c2-over-https)、[Quasar 默认证书生成](https://github.com/quasar/Quasar/blob/master/Quasar.Server/Forms/FrmCertificate.cs#L440)、[OrcusRAT 证书研究](https://www.trendmicro.com/content/dam/trendmicro/global/en/research/21/i/ssl-tls-technical-brief/ssl-tls-technical-brief.pdf#page=8)、[VenomRAT 分支证书研究](https://censys.com/blog/asyncrat-family-threat-overview/)。
 
 ### Mythic 与 Empire 管理端
 
@@ -200,6 +212,7 @@ QakBot 规则参考 2023 年公开研究的历史证书结构，要求同一叶�
 ```text
 service = https AND product = cobalt_strike
 product IN (cobalt_strike, asyncrat_family, sliver, qakbot)
+product IN (bitrat, quasarrat, orcusrat, venomrat_branch)
 product IN (mythic, empire)
 product = xmrig
 product = "xmrig@6.24.0"
@@ -238,7 +251,7 @@ EXISTS(product)
 
 证据路径相对于该次服务观察，实际数组下标随观察排列变化。原始数据已清理时，详情仍可展示保存的规则依据。
 
-内置产品规则版本为 **8**。产品规则 v6 将 Sliver、Mythic 和 Empire 条件移入可独立加载的 JSON 规则包。v7 将输出收窄为 C2 候选，v8 增加 XMRig 服务声明。外部规则包沿用原有格式。结果按服务观察时间更新，旧观察或旧规则产生的结果标记为 `stale`。[规则格式、校验与回放](SERVICE_PRODUCT_RULES.md)
+内置产品规则版本为 **9**。产品规则 v6 将 Sliver、Mythic 和 Empire 条件移入可独立加载的 JSON 规则包。v7 将输出收窄为 C2 候选，v8 增加 XMRig 服务声明，v9 增加四类 RAT 证书候选。外部规则包沿用原有格式。结果按服务观察时间更新，旧观察或旧规则产生的结果标记为 `stale`。[规则格式、校验与回放](SERVICE_PRODUCT_RULES.md)
 
 先升级服务端，再升级控制台。新版服务端立即在搜索与详情中过滤已退役的普通产品 ID。详情在原始数据确属该次服务观察时可即时重算。要从 Elasticsearch 的存量文档中清除旧条目，并统一更新产品状态和规则版本，按 [存储升级与回滚](#存储升级与回滚) 重建端点投影。重建使用原始观察，保留证据时间，无需重新探测。优先使用新索引模式，保留原索引以便回滚。
 

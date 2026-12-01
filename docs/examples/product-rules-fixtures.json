@@ -1288,5 +1288,488 @@
         }
       ]
     }
+  },
+  {
+    "name": "bitrat-https-leaf",
+    "expected_rule_ids": [
+      "bitrat_default_leaf"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "expected_paths": [
+      "/evidence/0/result/response/request/tls_log/handshake_log/server_certificates/certificate/parsed"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "request": {
+                "tls_log": {
+                  "handshake_log": {
+                    "server_certificates": {
+                      "certificate": {
+                        "parsed": {
+                          "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                          "subject_dn": "CN=BitRAT",
+                          "issuer_dn": "CN=BitRAT",
+                          "signature": {
+                            "self_signed": true
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "quasarrat-default-leaf",
+    "expected_rule_ids": [
+      "quasarrat_default_leaf"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "expected_paths": [
+      "/evidence/0/result/handshake_log/server_certificates/certificate/parsed"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "CN=Quasar Server CA",
+                    "issuer_dn": "CN=Quasar Server CA",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "orcusrat-default-leaf",
+    "expected_rule_ids": [
+      "orcusrat_default_leaf"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "expected_paths": [
+      "/evidence/0/result/handshake_log/server_certificates/certificate/parsed"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "CN=OrcusServerCertificate",
+                    "issuer_dn": "CN=OrcusServerCertificate",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "venomrat-branch-default-leaf",
+    "expected_rule_ids": [
+      "venomrat_branch_default_leaf"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "expected_paths": [
+      "/evidence/0/result/handshake_log/server_certificates/certificate/parsed"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "CN=VenomRAT",
+                    "issuer_dn": "CN=VenomRAT",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "quasarrat-leaf-received-before-tls-error",
+    "expected_rule_ids": [
+      "quasarrat_default_leaf"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "partial",
+    "expected_paths": [
+      "/evidence/0/result/handshake_log/server_certificates/certificate/parsed"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "tls-error",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "CN=Quasar Server CA",
+                    "issuer_dn": "CN=Quasar Server CA",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "rat-leaf-name-substring",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "CN=BitRAT demo",
+                    "issuer_dn": "CN=BitRAT demo",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "rat-leaf-unrelated-issuer",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "CN=VenomRAT",
+                    "issuer_dn": "CN=inventory.example",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "rat-leaf-explicitly-not-self-signed",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "CN=OrcusServerCertificate",
+                    "issuer_dn": "CN=OrcusServerCertificate",
+                    "signature": {
+                      "self_signed": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "rat-leaf-truncated-self-signed-field",
+    "expected_rule_ids": [],
+    "expected_status": "insufficient_evidence",
+    "expected_coverage": "partial",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "CN=BitRAT",
+                    "issuer_dn": "CN=BitRAT"
+                  }
+                }
+              }
+            }
+          },
+          "truncated": true
+        }
+      ]
+    }
+  },
+  {
+    "name": "rat-leaf-fields-from-different-responses",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "CN=BitRAT",
+                    "issuer_dn": "CN=inventory.example",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "request": {
+                "tls_log": {
+                  "handshake_log": {
+                    "server_certificates": {
+                      "certificate": {
+                        "parsed": {
+                          "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                          "subject_dn": "CN=inventory.example",
+                          "issuer_dn": "CN=BitRAT",
+                          "signature": {
+                            "self_signed": true
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "rat-certificate-only-in-chain",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "CN=inventory.example",
+                    "issuer_dn": "CN=inventory.example",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                },
+                "chain": [
+                  {
+                    "parsed": {
+                      "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "subject_dn": "CN=VenomRAT",
+                      "issuer_dn": "CN=VenomRAT",
+                      "signature": {
+                        "self_signed": true
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "rat-certificate-only-on-redirect-destination",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "request": {
+                "tls_log": {
+                  "handshake_log": {
+                    "server_certificates": {
+                      "certificate": {
+                        "parsed": {
+                          "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                          "subject_dn": "CN=BitRAT",
+                          "issuer_dn": "CN=BitRAT",
+                          "signature": {
+                            "self_signed": true
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "redirect_response_chain": [
+              {
+                "status_code": 302,
+                "request": {
+                  "tls_log": {
+                    "handshake_log": {
+                      "server_certificates": {
+                        "certificate": {
+                          "parsed": {
+                            "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "subject_dn": "CN=inventory.example",
+                            "issuer_dn": "CN=inventory.example",
+                            "signature": {
+                              "self_signed": true
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "rat-name-only-in-html-title",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>VenomRAT</title>"
+            }
+          }
+        }
+      ]
+    }
   }
 ]

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "ruleset_revision": 8,
+  "ruleset_revision": 9,
   "rules": [
     {
       "id": "sliver_multiplayer_certificate",
@@ -16,6 +16,65 @@
         ]
       },
       "references": ["https://github.com/BishopFox/sliver/blob/v1.5.42/server/transport/mtls.go"]
+    },
+    {
+      "id": "bitrat_default_leaf",
+      "product": { "id": "bitrat", "name": "BitRAT" },
+      "source": "tls_leaf",
+      "basis": "certificate_template",
+      "match": {
+        "all": [
+          { "field": "subject_dn", "op": "eq_ignore_ascii_case", "value": "CN=BitRAT" },
+          { "field": "issuer_dn", "op": "eq_ignore_ascii_case", "value": "CN=BitRAT" },
+          { "field": "self_signed", "op": "eq", "value": true }
+        ]
+      },
+      "references": ["https://corelight.com/blog/detecting-bitrat-c2-over-https"]
+    },
+    {
+      "id": "quasarrat_default_leaf",
+      "product": { "id": "quasarrat", "name": "QuasarRAT" },
+      "source": "tls_leaf",
+      "basis": "certificate_template",
+      "match": {
+        "all": [
+          { "field": "subject_dn", "op": "eq_ignore_ascii_case", "value": "CN=Quasar Server CA" },
+          { "field": "issuer_dn", "op": "eq_ignore_ascii_case", "value": "CN=Quasar Server CA" },
+          { "field": "self_signed", "op": "eq", "value": true }
+        ]
+      },
+      "references": [
+        "https://github.com/quasar/Quasar/blob/master/Quasar.Server/Forms/FrmCertificate.cs#L440",
+        "https://corelight.com/blog/quasar-rat-detection"
+      ]
+    },
+    {
+      "id": "orcusrat_default_leaf",
+      "product": { "id": "orcusrat", "name": "OrcusRAT" },
+      "source": "tls_leaf",
+      "basis": "certificate_template",
+      "match": {
+        "all": [
+          { "field": "subject_dn", "op": "eq_ignore_ascii_case", "value": "CN=OrcusServerCertificate" },
+          { "field": "issuer_dn", "op": "eq_ignore_ascii_case", "value": "CN=OrcusServerCertificate" },
+          { "field": "self_signed", "op": "eq", "value": true }
+        ]
+      },
+      "references": ["https://www.trendmicro.com/content/dam/trendmicro/global/en/research/21/i/ssl-tls-technical-brief/ssl-tls-technical-brief.pdf#page=8"]
+    },
+    {
+      "id": "venomrat_branch_default_leaf",
+      "product": { "id": "venomrat_branch", "name": "VenomRAT branch" },
+      "source": "tls_leaf",
+      "basis": "certificate_template",
+      "match": {
+        "all": [
+          { "field": "subject_dn", "op": "eq_ignore_ascii_case", "value": "CN=VenomRAT" },
+          { "field": "issuer_dn", "op": "eq_ignore_ascii_case", "value": "CN=VenomRAT" },
+          { "field": "self_signed", "op": "eq", "value": true }
+        ]
+      },
+      "references": ["https://censys.com/blog/asyncrat-family-threat-overview/"]
     },
     {
       "id": "mythic_management_html",

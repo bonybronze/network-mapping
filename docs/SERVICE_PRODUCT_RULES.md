@@ -2,7 +2,7 @@
 
 [服务产品识别](SERVICE_PROTOCOLS.md#服务产品识别) · [搜索语法](SEARCH_SYNTAX.md)
 
-服务端从规则 v6 起从 JSON 读取 Mythic、Empire / Starkiller 和 Sliver 的匹配条件。使用现有证据类型添加 C2 候选规则时，可以直接替换规则包并重启服务。Cobalt Strike、AsyncRAT / DcRAT 和 QakBot 继续由内置代码判定。内置 v7 收窄为 C2 候选，v8 增加内置 XMRig 声明判定。外部规则的证据来源及规则文件格式保持兼容。JARM 继续作为独立 TLS 观察。
+服务端从规则 v6 起从 JSON 读取 Mythic、Empire / Starkiller 和 Sliver 的匹配条件。使用现有证据类型添加 C2 候选规则时，可以直接替换规则包并重启服务。Cobalt Strike、AsyncRAT / DcRAT 和 QakBot 继续由内置代码判定。内置 v7 收窄为 C2 候选，v8 增加内置 XMRig 声明判定，v9 增加 BitRAT、QuasarRAT、OrcusRAT 和 VenomRAT 分支的证书候选。外部规则的证据来源及规则文件格式保持兼容。JARM 继续作为独立 TLS 观察。
 
 ## 导出、校验和启用
 
@@ -22,6 +22,8 @@ file = "product-rules.json"
 ```
 
 文件模式下，相对路径以配置文件所在目录为基准。环境模式使用 `NM__PRODUCT_RULES__FILE`，相对路径以进程工作目录为基准。容器中可将规则文件只读挂载。省略配置或使用空字符串时加载内置包。外部包替换内置可配置规则全集，保留现有规则时需将它们一并放入文件。显式配置的文件缺失或校验失败会阻止服务启动。
+
+使用外部规则包的部署可从新版服务端导出 v9，将需要的 RAT 规则合并到现用包，递增现用修订号，再执行校验和回放。[RAT 规则判定范围](SERVICE_PROTOCOLS.md#rat-默认证书)
 
 服务启动日志的 `ProductRulesLoaded` 事件包含来源、修订号、摘要和规则条数。将其与 `validate` 的结果核对。详情的 `product_identification.ruleset_revision` 与 `ruleset_sha256` 可核对实际执行过的规则包。
 
