@@ -11,6 +11,7 @@ use crate::{
     admin::UserBaseI,
     audit::{AuditContext, AuditEvent},
     elasticsearch::ElasticsearchService,
+    limits::Limits,
 };
 use actix_web::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -23,9 +24,7 @@ use uuid::Uuid;
 pub use automatic_config::AutomaticDomainConfig;
 pub use routes::configure;
 pub(crate) use worker::run;
-pub const MAX_NAMES: usize = 5000;
 pub const MAX_CERTIFICATES: usize = 50;
-pub const MAX_EVIDENCE_NAMES: usize = 10_000;
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
@@ -110,6 +109,8 @@ pub struct Evidence {
     pub candidates: Vec<Candidate>,
     pub certificates: Vec<Certificate>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub truncation_reasons: BTreeSet<String>,
     pub incomplete_certificates: usize,
     pub source_errors: Vec<String>,
 }
@@ -121,18 +122,25 @@ impl Evidence {
             candidates: vec![],
             certificates: vec![],
             truncated: false,
+            truncation_reasons: BTreeSet::new(),
             incomplete_certificates: 0,
             source_errors: vec![],
         }
     }
-    fn rebuild(&mut self, related: bool) {
+    fn truncate(&mut self, reason: &str) {
+        self.truncated = true;
+        self.truncation_reasons.insert(reason.to_owned());
+    }
+
+    fn rebuild(&mut self, related: bool, limit: usize) {
         let mut names = BTreeMap::<String, BTreeSet<i64>>::new();
+        let mut truncated = false;
         for cert in &self.certificates {
             for name in &cert.names {
                 let plain = name.strip_prefix("*.").unwrap_or(name);
                 if within_seed(plain, &self.seed) || (related && cert.full_san) {
-                    if !names.contains_key(name) && names.len() >= MAX_NAMES {
-                        self.truncated = true;
+                    if !names.contains_key(name) && names.len() >= limit {
+                        truncated = true;
                         continue;
                     }
                     let ids = names.entry(name.clone()).or_default();
@@ -141,6 +149,9 @@ impl Evidence {
                     }
                 }
             }
+        }
+        if truncated {
+            self.truncate("discovery_names");
         }
         self.candidates = names
             .into_iter()

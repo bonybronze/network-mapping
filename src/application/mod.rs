@@ -61,10 +61,33 @@ pub async fn run(args: Clis) -> io::Result<()> {
         return crate::service_products::execute_rules_command(command);
     }
 
-    let (config, config_check) = match args.config_source {
+    let (config, mut config_check) = match args.config_source {
         config::ConfigSource::File => config::Config::from_file_with_check(&args.config)?,
         config::ConfigSource::Env => config::Config::from_env_with_check()?,
     };
+    let deployment = crate::config_check::DeploymentInfo {
+        kind: if config::is_docker_deployment() {
+            "docker"
+        } else {
+            "native"
+        }
+        .into(),
+        config_source: match args.config_source {
+            config::ConfigSource::File => "file",
+            config::ConfigSource::Env => "env",
+        }
+        .into(),
+        transport: config.tls.transport().into(),
+        listener: Some(format!("{}:{}", config.server.host, config.server.port)),
+    };
+    eprintln!(
+        "部署方式={} 配置来源={} 连接模式={} 监听={}",
+        deployment.kind,
+        deployment.config_source,
+        deployment.transport,
+        deployment.listener.as_deref().unwrap_or_default()
+    );
+    config_check.deployment = Some(deployment);
 
     let log_file_rolling = match config.log.file_rolling {
         0 => LogRollingMode::Daily,

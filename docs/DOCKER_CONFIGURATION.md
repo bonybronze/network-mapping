@@ -95,11 +95,13 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 | `NM__SERVER__ENCRYPT_KEY` | 字符串 | 无可用默认值，必填 | 32 字节 Base64 密钥，通常为 44 字符；用 `openssl rand -base64 32` 生成并长期保存 |
 | `NM__SERVER__MAX_BODY_SIZE` | 整数，字节 | `67108864` | 全局请求体上限，必须大于 0；部分接口有独立上限，见[扫描器诊断](SCANNER_DIAGNOSTICS.md) |
 | `NM__SECURITY__SCANNER_TOKEN_PEPPER` | 字符串 | 无可用默认值，必填 | 去除首尾空白后至少 32 字符，建议 `openssl rand -hex 32`；变更会使已有扫描器令牌失效 |
-| `NM__TLS__ENABLED` | 布尔 | `true` | 服务端 TLS 开关；关闭后只允许回环 IP 监听，证书可省略。 |
+| `NM__TLS__ENABLED` | 布尔 | `true` | 服务端 TLS 开关。关闭时可省略证书，监听规则由 `NM__TLS__DOCKER_HTTP` 决定 |
+| `NM__TLS__DOCKER_HTTP` | 字符串 | `disabled` | `disabled` 保留原生回环规则，`local` 为宿主机回环发布，`reverse_proxy` 为可信 HTTPS 反代 |
+| `NM__TLS__PROXY_PEER` | IP 字面量 | 未设置 | `reverse_proxy` 必填，填写服务端实际看到的代理来源 IP |
 | `NM__TLS__CERTIFICATE_CHAIN_FILE` | 路径字符串 | `/etc/network-mapping/tls/cert.pem` | PEM 证书链，需与私钥匹配 |
 | `NM__TLS__PRIVATE_KEY_FILE` | 路径字符串 | `/etc/network-mapping/tls/key.pem` | PEM 私钥，需允许 UID 10001 读取 |
 
-服务端默认提供 HTTPS，旧配置保持 TLS 开启。设置 `NM__TLS__ENABLED=false` 后仅允许回环 IP 监听，证书可省略；Linux 本地 HTTP 使用独立的 `compose.host.example.yml`，标准 bridge 端口映射无法访问容器回环监听。
+服务端默认提供 HTTPS。标准 bridge Compose 可显式选择本机 HTTP 或可信反代。容器镜像通过 `NM_DEPLOYMENT=docker` 声明部署方式，`--config-source` 另行选择环境变量或 TOML。Linux host 网络仍可使用独立的 `compose.host.example.yml`，并监听回环地址。[连接模式与示例](DOCKER.md#docker-连接模式)
 标准 Compose 将 `docker/runtime/tls` 挂载到 `/etc/network-mapping/tls`，HTTPS 探针用 `ca.pem` 验证证书；`SERVER_TLS_CA_FILE` 可覆盖该路径。HTTP 探针不读取 CA。改变证书路径或目录时需同步调整挂载。
 
 端口映射为 `${SERVER_BIND_ADDRESS}:${SERVER_PUBLISH_PORT}:${NM__SERVER__PORT}`。

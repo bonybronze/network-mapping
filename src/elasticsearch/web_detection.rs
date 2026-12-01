@@ -1,7 +1,7 @@
 //! Resumable Web enrichment. PG clients never cross Elasticsearch I/O.
 use super::os_detection::service_evidence_reference;
 use super::*;
-use crate::web_detection::{MAX_TECHNOLOGIES, RULESET_REVISION, infer};
+use crate::web_detection::{MAX_TECHNOLOGIES, RULESET_REVISION, infer_with_excerpt_limit};
 
 struct WebJob {
     execution_id: i32,
@@ -171,7 +171,15 @@ impl ElasticsearchService {
         let Some(job) = self.claim_web_job(pool).await? else {
             return Ok(false);
         };
-        let work = self.enrich_web_page(&job);
+        let work = async {
+            let connection = pool.get().await.map_err(|error| error.to_string())?;
+            let excerpt_bytes = crate::limits::read(&connection)
+                .await?
+                .value
+                .evidence_excerpt_bytes;
+            drop(connection);
+            self.enrich_web_page(&job, excerpt_bytes).await
+        };
         tokio::pin!(work);
         let mut heartbeat = interval(Duration::from_secs(
             self.inner.config.projection_heartbeat_seconds,
@@ -215,7 +223,11 @@ impl ElasticsearchService {
         Ok(true)
     }
 
-    async fn enrich_web_page(&self, job: &WebJob) -> Result<(Option<Value>, bool), String> {
+    async fn enrich_web_page(
+        &self,
+        job: &WebJob,
+        excerpt_bytes: usize,
+    ) -> Result<(Option<Value>, bool), String> {
         let size = self.inner.config.projection_page_size.clamp(1, 64);
         let mut query = json!({"size":size,"track_total_hits":false,
             "query":{"bool":{"filter":[{"term":{"execution_id":job.context.execution_id}},{"term":{"kind":"service"}}]}},
@@ -266,13 +278,12 @@ impl ElasticsearchService {
             let service = source.get("service").and_then(Value::as_str);
             let banner = source.get("banner").and_then(Value::as_str);
             let reference = format!("{index}/{id}");
-            let web = infer(
+            let web = infer_with_excerpt_limit(
                 service,
-                banner,
                 source.get("data"),
-                port,
                 at,
                 Some(&reference),
+                excerpt_bytes,
             );
             let allow_legacy = self
                 .web_legacy_evidence_is_unique(
@@ -410,14 +421,20 @@ mod tests {
                 is_final: true,
             },
         };
-        let (cursor, done) = service.enrich_web_page(&job).await.unwrap();
+        let (cursor, done) = service
+            .enrich_web_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES)
+            .await
+            .unwrap();
         assert!(!done);
         assert_eq!(
             cursor,
             Some(json!(["192.0.2.1", 2222, 1000, "service-2222"]))
         );
         job.cursor = cursor;
-        let (_, done) = service.enrich_web_page(&job).await.unwrap();
+        let (_, done) = service
+            .enrich_web_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES)
+            .await
+            .unwrap();
         assert!(done);
         let state = fixture.state.lock().unwrap();
         assert_eq!(state.query_bodies.len(), 5);
@@ -609,13 +626,13 @@ mod tests {
             ] {
                 let mut changed=serde_json::Map::new();changed.insert(field.into(),value);
                 service.send_json_request(ElasticsearchOperation::BulkWrite,Method::POST,&update_path,|r|r.json(&json!({"doc":changed}))).await?;
-                service.enrich_web_page(&job).await?;
+                service.enrich_web_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES).await?;
                 let unchanged=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,&format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;
                 assert!(unchanged["_source"]["web"].is_null(),"legacy guard failed: {field}");
                 let mut restored=serde_json::Map::new();restored.insert(field.into(),current["_source"][field].clone());
                 service.send_json_request(ElasticsearchOperation::BulkWrite,Method::POST,&update_path,|r|r.json(&json!({"doc":restored}))).await?;
             }
-            service.enrich_web_page(&job).await?;
+            service.enrich_web_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES).await?;
             let current=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,&format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;
             assert_eq!(current["_source"]["web"]["status"],"identified");
             assert_eq!(current["_source"]["execution_id"],port_context.execution_id);
@@ -636,7 +653,7 @@ mod tests {
             service.send_json_request(ElasticsearchOperation::BulkWrite,Method::POST,&update_path,|r|r.json(&json!({"script":{"source":"ctx._source.remove('service_observation_ref'); ctx._source.remove('web');"}}))).await?;
             let other_job=WebJob { execution_id:1, token:Uuid::new_v4(),attempts:1,cursor:None,context:other_context.clone(),api_client_id:Some(77), publish_global: true };
             for replay in [&other_job,&job] {
-                service.enrich_web_page(replay).await?;
+                service.enrich_web_page(replay, crate::limits::DEFAULT_EXCERPT_BYTES).await?;
                 let ambiguous=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,&format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;
                 assert!(ambiguous["_source"]["web"].is_null(),"ambiguous legacy response must not be selected");
                 assert!(ambiguous["_source"]["service_observation_ref"].is_null());
@@ -647,8 +664,8 @@ mod tests {
             let event=endpoint_projection_document(&context,&observation,at);
             let mut bulk=String::new();append_projection_update(&mut bulk,&service.inner.config.current_endpoint_index,&current_id,&event)?;
             service.send_bulk_with_retry("/_bulk",&bulk,false).await?;
-            service.enrich_web_page(&job).await?;
-            service.enrich_web_page(&other_job).await?;
+            service.enrich_web_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES).await?;
+            service.enrich_web_page(&other_job, crate::limits::DEFAULT_EXCERPT_BYTES).await?;
             let exact=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,&format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;
             assert_eq!(exact["_source"]["web"]["status"],"identified");
             assert_eq!(exact["_source"]["service_observation_ref"]["id"],raw_id);
@@ -709,7 +726,7 @@ mod tests {
                 &format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;
             assert_eq!(before_enrichment["_source"]["web"]["technologies"],federation_web["technologies"]);
             for _ in 0..2 {
-                service.enrich_web_page(&job).await?;
+                service.enrich_web_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES).await?;
                 let enriched=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,
                     &format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;
                 let projected=&enriched["_source"];
@@ -778,14 +795,14 @@ mod tests {
             let current_id=sha256_hex(format!("user\0{}\0{}\0{}\0tcp",1,"192.0.2.1",2222).as_bytes());
             let mut bulk=String::new(); append_projection_update(&mut bulk,&service.inner.config.current_endpoint_index,&current_id,&event)?;
             let response=service.send_bulk_with_retry("/_bulk",&bulk,false).await?;assert_eq!(response["errors"],false);
-            service.enrich_web_page(&job).await?;
+            service.enrich_web_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES).await?;
             let current=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,&format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;
             assert_eq!(current["_source"]["web"]["status"],"pending");
             let raw_after=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,&format!("/{raw_index}/_doc/{raw_id}"),|r|r).await?;
             assert_eq!(raw_before["_source"],raw_after["_source"]);
             // Deletion must not recreate current assets or poison a replay queue.
             service.send_json_request(ElasticsearchOperation::IndexAdmin,Method::DELETE,&format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;
-            service.enrich_web_page(&job).await?;
+            service.enrich_web_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES).await?;
             // Retrying the same raw upload after enrichment is still identical.
             service.persist_scan_batch_prepared(&context,&[observation],None).await?;
             Ok::<(),String>(())

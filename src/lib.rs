@@ -43,6 +43,7 @@ pub mod trusted_proxy;
 pub mod rir; // 该模块用于从五大 RIR 获取 ASN 和组织等信息
 
 // 自己的中间件
+pub mod limits;
 pub mod middlewares;
 pub mod open_api;
 pub mod open_source;

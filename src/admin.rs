@@ -185,6 +185,8 @@ pub struct ScannerInfo {
     pub network_capabilities_updated_at: Option<DateTime<Utc>>,
     pub scan_capabilities: serde_json::Value,
     pub scan_capabilities_updated_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<serde_json::Value>,
     pub latency: Option<ScannerLatencyInfo>,
 }
 
@@ -1922,6 +1924,7 @@ const SCANNER_INFO_SELECT: &str = "\
            s.is_run, s.is_enable, s.remark, s.tag, s.supports_ipv4, s.supports_ipv6, \
            s.ipv4_ready, s.ipv6_ready, s.public_ipv4, s.public_ipv6, s.network_status_reason, \
            s.network_capabilities_updated_at, s.scan_capabilities, s.scan_capabilities_updated_at, \
+           s.local_config_check->'deployment' AS deployment, \
            s.latency_rtt_us, s.latency_network_rtt_us, s.latency_server_processing_us, \
            s.latency_measured_at, \
            (s.latency_measured_at IS NULL OR s.latency_measured_at < NOW() - (@latency_stale_seconds@) * INTERVAL '1 second') \
@@ -2007,6 +2010,7 @@ fn scanner_info_from_row(row: &Row) -> ScannerInfo {
         network_capabilities_updated_at: row.get("network_capabilities_updated_at"),
         scan_capabilities: row.get("scan_capabilities"),
         scan_capabilities_updated_at: row.get("scan_capabilities_updated_at"),
+        deployment: row.get("deployment"),
         latency,
     }
 }

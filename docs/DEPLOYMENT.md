@@ -233,7 +233,7 @@ enabled = false
 # 关闭 TLS 后可省略 certificate_chain_file 和 private_key_file，也不会读取已有证书路径
 ```
 
-关闭 TLS 时只接受回环 IP 字面量：IPv4 的 `127.0.0.0/8` 或 IPv6 的 `::1`。`0.0.0.0`、`::`、内网/公网地址和 `localhost` 等主机名均会在连接数据库前被拒绝；不会自动修改监听地址。程序直接绑定校验通过的 IP，不通过 DNS 解析。该开关与 PostgreSQL 的 `database.tls`、Elasticsearch 的 HTTPS 配置互相独立。
+原生部署关闭 TLS 时只接受 IPv4 `127.0.0.0/8` 或 IPv6 `::1` 的回环 IP 字面量。程序直接绑定校验通过的 IP。应用端 TLS 与 PostgreSQL 的 `database.tls`、Elasticsearch 的 HTTPS 配置独立。Docker bridge 容器可显式选择本机 HTTP 或反代 HTTPS，配置及端口映射见 [Docker 连接模式](DOCKER.md#docker-连接模式)。
 
 本机可通过 `curl --fail http://127.0.0.1:9999/login` 验证页面；本地 HTTP 会话 Cookie 不设 `Secure`，响应不下发 HSTS，HttpOnly 和 SameSite 规则继续生效。原有浏览器 HSTS 缓存可能仍将曾访问的域名升级到 HTTPS。
 
@@ -455,7 +455,7 @@ sudo journalctl -u network-mapping-server -n 100 --no-pager
 | PG 连接或初始化失败 | 实际 TCP 密码认证、库名、角色/schema 所有权、SQL 文件路径和读取权限 |
 | ES 校验失败 | 版本、认证、CA、索引权限及已有回执关联；禁止用空索引掩盖丢失数据 |
 | TLS 加载失败 | PEM 文件、私钥与证书匹配、服务用户权限 |
-| 关闭 TLS 后拒绝启动 | `server.host` 必须为回环 IP 字面量，例如 `127.0.0.1` 或 `::1`；不能沿用 `0.0.0.0` |
+| 关闭 TLS 后拒绝启动 | 原生部署请使用 `127.0.0.1` 或 `::1` 等回环 IP。Docker bridge 使用通配监听时请配置[本机 HTTP 或可信反代](DOCKER.md#docker-连接模式) |
 | 页面或资源 404 | `frontend.directory` 下四个入口和 `assets/` 是否来自完整构建 |
 | systemd 反复重启 | 绝对 ExecStart、用户、WorkingDirectory、文件权限及 journal 中首个错误 |
 | 改 TOML 后策略不变 | 该策略可能已入库，应在运行时配置页发布 |

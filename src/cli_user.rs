@@ -33,6 +33,7 @@ pub async fn execute(
     data_export: &crate::data_export::DataExportConfig,
 ) -> CliResult {
     match command {
+        ServerCommand::Limits { command } => crate::limits::execute(pool, command).await,
         ServerCommand::Intel { command } => crate::threat_intel::cli::execute(command, pool).await,
         ServerCommand::User { command } => execute_user(command, pool, password_config).await,
         ServerCommand::Syslog { command } => {

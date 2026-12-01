@@ -146,6 +146,13 @@ async fn get_runtime_config_h(
             .json(json!({"success": false, "message": "仅管理员可以读取运行时配置"}));
     }
     match namespace.as_str() {
+        crate::limits::NAMESPACE => {
+            let Ok(client) = pool.get().await else { return HttpResponse::ServiceUnavailable().finish() };
+            match crate::limits::read(&client).await {
+                Ok(value) => HttpResponse::Ok().json(json!({"success": true, "data": RuntimeConfigResponse { namespace: crate::limits::NAMESPACE, revision: value.revision, document: value.value }})),
+                Err(_) => HttpResponse::ServiceUnavailable().finish(),
+            }
+        }
         STATISTICS_CACHE_NAMESPACE => {
             let client = match pool.get().await { Ok(c)=>c, Err(_)=>return HttpResponse::ServiceUnavailable().finish() };
             match client.query_one("SELECT document,revision FROM runtime_configuration WHERE namespace=$1", &[&STATISTICS_CACHE_NAMESPACE]).await {
@@ -246,6 +253,7 @@ pub(crate) async fn runtime_config_history(
             | SCANNER_HEALTH_NAMESPACE
             | STATISTICS_CACHE_NAMESPACE
             | SYSLOG_NAMESPACE
+            | crate::limits::NAMESPACE
     ) {
         return HttpResponse::NotFound()
             .json(json!({"success": false, "message": "此配置域不支持历史查看"}));
@@ -295,7 +303,7 @@ async fn save_runtime_config_h(
     }
 
     macro_rules! publish {
-        ($namespace:expr, $parse:ident, $target:ident, $after:expr) => {{
+        ($namespace:expr, $parse:path, $target:ident, $after:expr) => {{
             let value = match $parse(body.document.clone()) {
                 Ok(value) => value,
                 Err(message) => return HttpResponse::BadRequest().json(json!({"success": false, "message": message})),
@@ -330,6 +338,12 @@ async fn save_runtime_config_h(
     }
 
     match namespace.as_str() {
+        crate::limits::NAMESPACE => publish!(
+            crate::limits::NAMESPACE,
+            crate::limits::parse,
+            limits,
+            |_| {}
+        ),
         STATISTICS_CACHE_NAMESPACE => publish!(
             STATISTICS_CACHE_NAMESPACE,
             parse_statistics_cache,

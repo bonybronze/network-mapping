@@ -23,7 +23,24 @@ crt.sh endpoint 固定为 `https://crt.sh/`，需允许后端出站访问；读�
 
 每个用户最多 3 个活动作业、每小时 20 次新作业，全局最多 100 个活动作业。进行中的同种子同模式作业会复用；成功/部分结果默认缓存 24 小时；强制刷新仍有 5 分钟同查询冷却。首次版本集中串行处理，单作业最长外部查询预算 100 秒，租约 3 分钟，最多尝试 3 次，按次数乘 30 秒退避。重启后过期租约可以恢复。
 
-每个 JSON 响应最多 16 MiB、处理最多 20,000 条来源行，每作业最多 50 个证书记录和 5,000 个名称；单证书下载最多 1 MiB；同一快照的证书名称总量最多 10,000 项，关系聚合也有同等预算和最多 50 个证书记录。超过上限明确标记。证书关系详情最多合并最近 20 个匹配快照；页面有截断提示。
+在「运行策略 → 扫描与解析 → 发现与证据上限」查看或发布新上限，修改和恢复默认值都会生成修订。CLI 使用同一数据库、校验和修订历史。
+
+| 参数 | 默认 | 范围 |
+| --- | ---: | ---: |
+| 单次发现的去重名称数 `discovery_names` | 10,000 | 1–20,000 |
+| 每份快照的证书 SAN 名称总量 `certificate_names` | 20,000 | 1–40,000，至少等于 `discovery_names` |
+| 单条系统线索或 Web 技术栈证据摘录 `evidence_excerpt_bytes` | 1,024 字节 | 128–4,096 字节 |
+
+```sh
+network_mapping_server --config ./config.toml limits show
+network_mapping_server --config ./config.toml limits set --discovery-names 15000 --certificate-names 30000 --change-reason '扩大域名发现快照'
+network_mapping_server --config ./config.toml limits reset
+docker compose exec server /opt/network-mapping/bin/network_mapping_server --config-source env limits show
+```
+
+每个作业在首次领取时固定上限，重试沿用该快照。新设置对后续领取的作业和后续技术证据处理生效。完成结果仍可按作业查询。需要用更高预算重新发现时，新建或强制刷新作业，仍受现有冷却约束。
+
+每个 JSON 响应最多 16 MiB，处理最多 20,000 条来源行。每作业最多保留 50 个证书记录，单证书下载最多 1 MiB。证书关系最多合并最近 20 个匹配快照，并采用当前名称和 SAN 预算。部分结果会标记名称、证书或来源处理预算。自动库存枚举分批读取，只有完整结果才能清理消失的候选。
 
 ## 存储与权限
 
@@ -38,7 +55,7 @@ PostgreSQL 的 domain_discovery_job 保存作业、所有者、租约、配额�
 - POST /api/domain-discovery/jobs：seed、include_related、refresh；返回 job 与 reused。
 - GET /api/domain-discovery/jobs：当前用户最近 100 个作业。
 - GET /api/domain-discovery/jobs/{id}：作业摘要。
-- GET /api/domain-discovery/jobs/{id}/results：证据、当前排除项、已提交 DNS 任务。
+- `GET /api/domain-discovery/jobs/{id}/results` 返回证据、排除项和已提交的 DNS 任务。`page=0` 启用每页 100 条的分页，支持 `search` 和 `relation`，返回 `pagination`、当前页名称及证书元数据。`certificate_id` 与 `page` 可按页读取该作业证书的名称。省略分页参数可读取完整快照。支持 `truncation_reasons` 的作业会同时返回触达的预算。
 - POST /api/domain-discovery/jobs/{id}/cancel：取消排队或执行中的发现；不能撤回已发出的外部查询。
 - POST /api/domain-discovery/jobs/{id}/dns-tasks：domains 数组，1–500 项，必须属于该作业的具体发现名称。
 - GET /api/domains/{domain}/relations：当前用户已存域名及其子域的已有证书关系，返回来源作业与完整性；根域本身不在 SAN 时仍能展示已发现的子域。

@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS domain_discovery_job (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE domain_discovery_job ADD COLUMN IF NOT EXISTS limits_snapshot JSONB;
 CREATE INDEX IF NOT EXISTS domain_discovery_owner_idx ON domain_discovery_job(owner_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS domain_discovery_pending_idx ON domain_discovery_job(available_at,created_at) WHERE status IN ('pending','running');
 CREATE TABLE IF NOT EXISTS domain_discovery_dns_target (

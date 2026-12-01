@@ -1,5 +1,5 @@
+use super::Evidence;
 use super::automatic_config::{AutomaticDomainConfig, Mode, Source};
-use super::{Evidence, MAX_NAMES};
 use crate::{
     audit::{AuditContext, AuditEvent},
     clock::get_unix_epoch_ms,
@@ -240,6 +240,7 @@ pub(super) async fn save_candidates(
     job: Uuid,
     rule: &Value,
     evidence: &Evidence,
+    limit: usize,
 ) -> Result<(), tokio_postgres::Error> {
     let domains = evidence
         .candidates
@@ -282,7 +283,7 @@ pub(super) async fn save_candidates(
          )
          INSERT INTO automatic_domain_candidate (root, domain, discovery_job_id)
          SELECT $1, domain, $2 FROM candidates ON CONFLICT (root, domain) DO NOTHING",
-        &[&evidence.seed, &job, &domains, &((MAX_NAMES + 1) as i64), rule],
+        &[&evidence.seed, &job, &domains, &(limit as i64), rule],
     )
     .await?;
     tx.execute(
@@ -801,13 +802,20 @@ mod tests {
         super::super::client::parse_rows(
             br#"[{"id":8,"name_value":"api.example.com\npublic.example.com\nprivate.example.com\nx.private.example.com\n*.example.com\nother-example.com"}]"#,
             &mut evidence,
+            crate::limits::Limits::default(),
         ).unwrap();
-        evidence.rebuild(false);
+        evidence.rebuild(false, crate::limits::Limits::default().discovery_names);
         let mut writer = pool.get().await.unwrap();
         let tx = writer.transaction().await.unwrap();
-        save_candidates(&tx, job.get("id"), &job.get("automatic_rule"), &evidence)
-            .await
-            .unwrap();
+        save_candidates(
+            &tx,
+            job.get("id"),
+            &job.get("automatic_rule"),
+            &evidence,
+            crate::limits::Limits::default().discovery_names,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         admin
             .execute(
@@ -1025,9 +1033,15 @@ mod tests {
         )
         .await
         .unwrap();
-        save_candidates(&tx, job_id, &rule, &evidence)
-            .await
-            .unwrap();
+        save_candidates(
+            &tx,
+            job_id,
+            &rule,
+            &evidence,
+            crate::limits::Limits::default().discovery_names,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         tick(&pool, false, true).await.unwrap();
         let enumerated = admin
@@ -1047,9 +1061,15 @@ mod tests {
         assert_eq!(inventory_status["rules"][0]["known_domains"], 1);
 
         let tx = writer.transaction().await.unwrap();
-        save_candidates(&tx, job_id, &rule, &Evidence::empty(""))
-            .await
-            .unwrap();
+        save_candidates(
+            &tx,
+            job_id,
+            &rule,
+            &Evidence::empty(""),
+            crate::limits::Limits::default().discovery_names,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         assert!(
             !admin
@@ -1078,9 +1098,15 @@ mod tests {
             })
             .collect();
         let tx = writer.transaction().await.unwrap();
-        save_candidates(&tx, job_id, &rule, &evidence)
-            .await
-            .unwrap();
+        save_candidates(
+            &tx,
+            job_id,
+            &rule,
+            &evidence,
+            crate::limits::Limits::default().discovery_names,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         tick(&pool, false, true).await.unwrap();
         let active = admin

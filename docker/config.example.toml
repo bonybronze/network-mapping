@@ -16,6 +16,8 @@ max_body_size = 67108864
 enabled = true
 certificate_chain_file = "/etc/network-mapping/tls/cert.pem"
 private_key_file = "/etc/network-mapping/tls/key.pem"
+docker_http = "disabled"
+proxy_peer = ""
 
 [security]
 # 必填：openssl rand -hex 32；长期固定，变更使已有扫描器令牌失效。

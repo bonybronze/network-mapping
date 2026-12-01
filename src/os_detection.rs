@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const RULESET_REVISION: i64 = 2;
 pub(crate) const RULESET_VERSION: &str = "2026-11-16.2";
 const MAX_EVIDENCE: usize = 32;
+const MAX_EXCERPTS_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct OsEvidence {
@@ -121,6 +122,7 @@ impl OsInference {
 
 // Deliberately examine protocol-owned fields, not arbitrary page bodies, names,
 // certificates, JSON strings, or the service detection confidence score.
+#[cfg(test)]
 pub(crate) fn infer(
     service: Option<&str>,
     banner: Option<&str>,
@@ -128,6 +130,26 @@ pub(crate) fn infer(
     port: u16,
     observed_at: i64,
     observation_ref: Option<&str>,
+) -> OsInference {
+    infer_with_excerpt_limit(
+        service,
+        banner,
+        data,
+        port,
+        observed_at,
+        observation_ref,
+        crate::limits::DEFAULT_EXCERPT_BYTES,
+    )
+}
+
+pub(crate) fn infer_with_excerpt_limit(
+    service: Option<&str>,
+    banner: Option<&str>,
+    data: Option<&Value>,
+    port: u16,
+    observed_at: i64,
+    observation_ref: Option<&str>,
+    excerpt_bytes: usize,
 ) -> OsInference {
     let mut evidence = Vec::new();
     if let Some(banner) = banner {
@@ -144,6 +166,7 @@ pub(crate) fn infer(
                 banner,
                 port,
                 observation_ref,
+                excerpt_bytes,
             );
         }
     }
@@ -161,6 +184,7 @@ pub(crate) fn infer(
                             &format!("/data/evidence/{index}/result"),
                             port,
                             observation_ref,
+                            excerpt_bytes,
                         );
                     }
                 }
@@ -174,11 +198,13 @@ pub(crate) fn infer(
                     "/data/result",
                     port,
                     observation_ref,
+                    excerpt_bytes,
                 );
             }
         }
     }
     let mut result = decide(evidence, "service_environment");
+    bound_excerpts(&mut result.evidence);
     result.observed_at = Some(observed_at);
     result
 }
@@ -190,6 +216,7 @@ fn extract(
     prefix: &str,
     port: u16,
     reference: Option<&str>,
+    excerpt_bytes: usize,
 ) {
     let paths: &[&str] = match module {
         "ssh" => &["/server_id/raw", "/server_id/software"],
@@ -215,6 +242,7 @@ fn extract(
                     text,
                     port,
                     reference,
+                    excerpt_bytes,
                 );
             }
         }
@@ -233,10 +261,10 @@ fn extract(
                 name.replace('~', "~0").replace('/', "~1")
             );
             if let Some(value) = values.as_str() {
-                add_text(out, "http", &path, value, port, reference);
+                add_text(out, "http", &path, value, port, reference, excerpt_bytes);
             } else if let Some(values) = values.as_array() {
                 for value in values.iter().take(8).filter_map(Value::as_str) {
-                    add_text(out, "http", &path, value, port, reference);
+                    add_text(out, "http", &path, value, port, reference, excerpt_bytes);
                 }
             }
         }
@@ -258,6 +286,7 @@ fn add_text(
     text: &str,
     port: u16,
     reference: Option<&str>,
+    excerpt_bytes: usize,
 ) {
     if out.len() >= MAX_EVIDENCE {
         return;
@@ -341,7 +370,7 @@ fn add_text(
             rule_id: rule.into(),
             module: module.into(),
             field_path: path.into(),
-            excerpt: text.chars().take(180).collect(),
+            excerpt: crate::limits::excerpt(&text, excerpt_bytes).to_owned(),
             family: family.into(),
             distribution: distribution.map(str::to_owned),
             version: explicit_version(&text, needle, path),
@@ -353,6 +382,15 @@ fn add_text(
         if out.len() == MAX_EVIDENCE {
             break;
         }
+    }
+}
+
+fn bound_excerpts(evidence: &mut [OsEvidence]) {
+    let mut remaining = MAX_EXCERPTS_BYTES;
+    for item in evidence {
+        let size = crate::limits::excerpt(&item.excerpt, remaining).len();
+        item.excerpt.truncate(size);
+        remaining -= size;
     }
 }
 
@@ -473,6 +511,7 @@ pub(crate) fn summarize(sources: &[Value], now_ms: i64) -> OsInference {
             retained.push(item);
         }
     }
+    bound_excerpts(&mut retained);
     result.evidence = retained;
     result.observed_at = latest;
     result.stale = stale;
