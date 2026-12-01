@@ -334,6 +334,7 @@ impl Access {
             return matches!(
                 path,
                 "/api/search/v2"
+                    | "/api/search/statistics"
                     | "/api/analysis/statistics/query"
                     | "/api/analysis/statistics/details"
             ) && self.allows(ReadResults);
@@ -582,6 +583,8 @@ mod tests {
         assert!(!scanner.allows_route(&Method::GET, "/api/dns/resolvers"));
         let reader = scoped(READ_ONLY, vec![ReadResults, CreateScan]);
         assert!(reader.allows_route(&Method::POST, "/api/search/v2"));
+        assert!(reader.allows_route(&Method::POST, "/api/search/statistics"));
+        assert!(!scoped(READ_ONLY, vec![]).allows_route(&Method::POST, "/api/search/statistics"));
         assert!(reader.allows_route(&Method::GET, "/api/search/values"));
         assert!(!scoped(READ_ONLY, vec![]).allows_route(&Method::GET, "/api/search/values"));
         assert!(reader.allows_route(&Method::GET, "/api/assets/favicon"));

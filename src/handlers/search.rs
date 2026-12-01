@@ -7,7 +7,9 @@ use std::str::FromStr;
 use tracing::error;
 
 use crate::admin::UserBaseI;
-use crate::elasticsearch::{ElasticsearchService, SearchSort, SearchValueField};
+use crate::elasticsearch::{
+    ElasticsearchService, SearchSort, SearchStatisticsGroup, SearchValueField,
+};
 use crate::handlers::search_dsl::{ElasticsearchCompilation, parse_and_compile_elasticsearch};
 use crate::handlers::tags::AssetTag;
 
@@ -42,6 +44,13 @@ pub struct AdvancedSearchRequest {
     pub offset: Option<i64>,
     pub sort_field: Option<String>,
     pub sort_order: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SearchStatisticsRequest {
+    query: String,
+    group_by: SearchStatisticsGroup,
 }
 
 #[derive(Deserialize)]
@@ -237,8 +246,41 @@ pub async fn search_v2(
         Ok(value) => value,
         Err(message) => return bad_request(message),
     };
-    let elasticsearch_compilation = match parse_and_compile_elasticsearch(query) {
-        Ok(value) => value,
+    let filter = match compile_search_filter(query) {
+        Ok(filter) => filter,
+        Err(response) => return response,
+    };
+
+    let may_generate = crate::access::Access::from_request(&req)
+        .is_some_and(|access| access.allows_automatic_scan());
+    respond_search_elasticsearch(
+        pool.get_ref(),
+        elasticsearch.get_ref(),
+        &user,
+        "advanced",
+        query.to_owned(),
+        filter,
+        (limit, offset),
+        sort,
+        (may_generate && payload.generate_if_needed && offset == 0).then(|| GenerationContext {
+            pool: pool.get_ref(),
+            settings: settings.get_ref(),
+            audit: crate::audit::AuditContext::from_request(&req),
+        }),
+        Some(federation.get_ref()),
+        Some(query.to_owned()),
+    )
+    .await
+}
+
+#[allow(clippy::result_large_err)]
+fn compile_search_filter(query: &str) -> Result<serde_json::Value, HttpResponse> {
+    match parse_and_compile_elasticsearch(query) {
+        Ok(ElasticsearchCompilation::Supported(filter)
+        | ElasticsearchCompilation::RequiresElasticsearch(filter)) => Ok(filter),
+        Ok(ElasticsearchCompilation::Unsupported) => Err(HttpResponse::UnprocessableEntity().json(
+            serde_json::json!({"code": "SEARCH_ES_UNSUPPORTED", "message": "该查询暂不支持 Elasticsearch 读路径"}),
+        )),
         Err(error_value) => {
             let utf16_offset = |byte_offset: usize| {
                 query
@@ -246,31 +288,63 @@ pub async fn search_v2(
                     .map(|value| value.encode_utf16().count())
                     .unwrap_or_else(|| query.encode_utf16().count())
             };
-            return HttpResponse::UnprocessableEntity().json(serde_json::json!({
+            Err(HttpResponse::UnprocessableEntity().json(serde_json::json!({
                 "code": "SEARCH_SYNTAX_ERROR",
                 "message": error_value.message,
                 "span": {
                     "start": utf16_offset(error_value.start),
                     "end": utf16_offset(error_value.end),
                 },
-            }));
+            })))
         }
-    };
+    }
+}
 
-    let may_generate = crate::access::Access::from_request(&req)
-        .is_some_and(|access| access.allows_automatic_scan());
-    match elasticsearch_compilation {
-            ElasticsearchCompilation::Supported(filter)
-            | ElasticsearchCompilation::RequiresElasticsearch(filter) => respond_search_elasticsearch(
-                pool.get_ref(), elasticsearch.get_ref(), &user, "advanced", query.to_owned(), filter, (limit, offset), sort,
-                (may_generate && payload.generate_if_needed && offset == 0).then(|| GenerationContext { pool: pool.get_ref(), settings: settings.get_ref(), audit: crate::audit::AuditContext::from_request(&req) }),
-                Some(federation.get_ref()),
-                Some(query.to_owned()),
-            ).await,
-            ElasticsearchCompilation::Unsupported => HttpResponse::UnprocessableEntity().json(
-                serde_json::json!({"code": "SEARCH_ES_UNSUPPORTED", "message": "该查询暂不支持 Elasticsearch 读路径"}),
-            ),
+#[post("/api/search/statistics")]
+pub(crate) async fn search_statistics(
+    elasticsearch: web::Data<ElasticsearchService>,
+    payload: web::Json<SearchStatisticsRequest>,
+    user: UserBaseI,
+) -> HttpResponse {
+    let started = std::time::Instant::now();
+    let query = payload.query.trim();
+    let filter = match compile_search_filter(query) {
+        Ok(filter) => filter,
+        Err(response) => return response,
+    };
+    let es_started = std::time::Instant::now();
+    match elasticsearch
+        .search_statistics(user.role, user.id, filter, payload.group_by)
+        .await
+    {
+        Ok((statistics, es_took_ms)) => HttpResponse::Ok()
+            .insert_header(("Cache-Control", "private, no-store"))
+            .json(serde_json::json!({
+                "query": query,
+                "group_by": payload.group_by,
+                "data": statistics,
+                "took_ms": started.elapsed().as_millis() as i64,
+                "es_took_ms": es_took_ms,
+                "es_wall_ms": es_started.elapsed().as_millis() as i64,
+            })),
+        Err(error_value) if error_value.starts_with("DOMAIN_RESULT_TOO_BROAD:") => {
+            domain_result_too_broad(&error_value)
         }
+        Err(error_value) => {
+            error!(
+                event = "SearchStatisticsElasticsearchError",
+                operation = "execute_search_statistics",
+                error_kind = "search_storage",
+                error_code = "elasticsearch_search_statistics_failed",
+                error_message = %error_value,
+                retryable = true,
+                outcome = "request_failed",
+                user_id = user.id,
+                user_role = user.role,
+            );
+            HttpResponse::ServiceUnavailable().finish()
+        }
+    }
 }
 
 struct GenerationContext<'a> {
