@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::{Evidence, service_fingerprint};
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct DetectionMethod {
     pub id: String,
@@ -24,6 +26,88 @@ pub(crate) struct JarmObservation {
     pub completed_probes: u64,
     pub sni: Option<String>,
     pub field_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_sample: Option<JarmReference>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct JarmReference {
+    pub id: String,
+    pub name: String,
+    pub source_url: String,
+}
+
+struct HistoricalJarmSample {
+    fingerprint: &'static str,
+    id: &'static str,
+    name: &'static str,
+    corroborates: Option<(&'static str, &'static str)>,
+}
+
+const SALESFORCE_SAMPLE_SOURCE: &str =
+    "https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers";
+const HISTORICAL_JARM_SAMPLES: [HistoricalJarmSample; 4] = [
+    HistoricalJarmSample {
+        fingerprint: "07d14d16d21d21d07c42d41d00041d24a458a375eef0c576d23a7bab9a9fb1",
+        id: "cobalt_strike",
+        name: "Cobalt Strike",
+        corroborates: Some((
+            service_fingerprint::COBALT_STRIKE,
+            "cobalt_strike_historical_jarm_profile",
+        )),
+    },
+    HistoricalJarmSample {
+        fingerprint: "1dd40d40d00040d1dc1dd40d1dd40d3df2d6a0c2caaa0dc59908f0d3602943",
+        id: "asyncrat",
+        name: "AsyncRAT",
+        corroborates: Some((
+            service_fingerprint::ASYNCRAT_FAMILY,
+            "asyncrat_historical_jarm_profile",
+        )),
+    },
+    HistoricalJarmSample {
+        fingerprint: "22b22b09b22b22b22b22b22b22b22b352842cd5d6b0278445702035e06875c",
+        id: "trickbot",
+        name: "TrickBot",
+        corroborates: None,
+    },
+    HistoricalJarmSample {
+        fingerprint: "07d14d16d21d21d00042d43d000000aa99ce74e2c6d013c745aa52b5cc042d",
+        id: "metasploit",
+        name: "Metasploit",
+        corroborates: None,
+    },
+];
+
+fn historical_jarm_sample(fingerprint: &str) -> Option<&'static HistoricalJarmSample> {
+    HISTORICAL_JARM_SAMPLES
+        .iter()
+        .find(|sample| sample.fingerprint == fingerprint)
+}
+
+impl JarmObservation {
+    pub(super) fn corroborate(
+        &self,
+        family: &str,
+        certificate_sni: Option<&str>,
+    ) -> Option<Evidence> {
+        let sni = self.sni.as_deref().filter(|name| !name.is_empty())?;
+        if !sni.eq_ignore_ascii_case(certificate_sni?) {
+            return None;
+        }
+        let fingerprint = self.fingerprint.as_deref()?;
+        let (expected_family, rule_id) = historical_jarm_sample(fingerprint)?.corroborates?;
+        (family == expected_family).then(|| Evidence {
+            detection_method: Some("jarm".into()),
+            rule_id: rule_id.into(),
+            probe: "jarm".into(),
+            field_path: format!("{}/fingerprint", self.field_path),
+            details: vec![("fingerprint".into(), fingerprint.into())],
+            sni: Some(sni.into()),
+            http_host: None,
+            source_url: Some(SALESFORCE_SAMPLE_SOURCE.into()),
+        })
+    }
 }
 
 pub(super) fn catalog(evidence: &[Value]) -> Vec<DetectionMethod> {
@@ -165,9 +249,19 @@ pub(super) fn jarm(evidence: &[Value]) -> Option<JarmObservation> {
                 }
                 None
             };
+            let reference_sample =
+                fingerprint
+                    .as_deref()
+                    .and_then(historical_jarm_sample)
+                    .map(|sample| JarmReference {
+                        id: sample.id.into(),
+                        name: sample.name.into(),
+                        source_url: SALESFORCE_SAMPLE_SOURCE.into(),
+                    });
             Some(JarmObservation {
                 status: status.into(),
                 fingerprint,
+                reference_sample,
                 expected_probes: 10,
                 attempted_probes: attempted,
                 completed_probes: completed,

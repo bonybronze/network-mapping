@@ -174,7 +174,15 @@ pub(super) fn candidate(
             None
         },
     };
-    (rules.http_products(body, &context), false)
+    let landing_url = if probe == "web_assets" {
+        page["url"].as_str().and_then(parse_url)
+    } else {
+        None
+    };
+    (
+        rules.http_products(body, landing_url.as_ref().map(Url::path), &context),
+        false,
+    )
 }
 
 #[cfg(test)]

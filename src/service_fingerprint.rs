@@ -6,7 +6,9 @@ pub(crate) const COBALT_STRIKE: &str = "cobalt_strike";
 pub(crate) const ASYNCRAT_FAMILY: &str = "asyncrat_family";
 const DEFAULT_TEAM_SERVER_SHA256: &str =
     "87f2085c32b6a2cc709b365f55873e207a9caa10bffecf2fd16d3cf9d94d390c";
-const RULESET_VERSION: u32 = 1;
+const OBSERVED_ASYNCRAT_SHA256: &str =
+    "136fbfd2d255a7fc69c16fe115138d7a53ed0a7db8302017ee0e692b42d82ffe";
+const RULESET_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +80,13 @@ pub(crate) fn assess<'a>(
                     "cobalt_strike_default_certificate",
                     "https://www.recordedfuture.com/research/cobalt-strike-servers",
                     evidence,
+                ))
+            } else if hash.is_some_and(|h| h.eq_ignore_ascii_case(OBSERVED_ASYNCRAT_SHA256)) {
+                Some((
+                    ASYNCRAT_FAMILY,
+                    "asyncrat_observed_2105_certificate",
+                    "https://hunt.io/blog/practical-guide-unconvering-malicious-infrastructure",
+                    vec![("sha256", OBSERVED_ASYNCRAT_SHA256.to_owned())],
                 ))
             } else {
                 rat_template(leaf).map(|evidence| {

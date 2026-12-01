@@ -39,6 +39,7 @@ enum Field {
     FingerprintSha256,
     ValidityEnd,
     Title,
+    LandingPath,
     Element,
     ElementText,
     ElementAttribute,
@@ -102,7 +103,10 @@ impl Truth {
 
 pub(super) enum Input<'a> {
     Tls(&'a Value),
-    Http(&'a Html),
+    Http {
+        page: &'a Html,
+        landing_path: Option<&'a str>,
+    },
 }
 
 struct Fact {
@@ -221,7 +225,11 @@ impl Field {
     fn is_http(self) -> bool {
         matches!(
             self,
-            Self::Title | Self::Element | Self::ElementText | Self::ElementAttribute
+            Self::Title
+                | Self::LandingPath
+                | Self::Element
+                | Self::ElementText
+                | Self::ElementAttribute
         )
     }
 
@@ -242,6 +250,7 @@ impl Field {
             Self::FingerprintSha256 => "fingerprint_sha256",
             Self::ValidityEnd => "validity_end",
             Self::Title => "title",
+            Self::LandingPath => "landing_path",
             Self::Element => "element",
             Self::ElementText => "element_text",
             Self::ElementAttribute => "element_attribute",
@@ -358,7 +367,7 @@ impl Test {
     }
 
     fn evaluate(&self, input: &Input<'_>, details: &mut Vec<(String, String)>) -> Truth {
-        if let Input::Http(page) = input
+        if let Input::Http { page, .. } = input
             && let Some(selector) = &self.selector
         {
             if self.field == Field::Element {
@@ -409,7 +418,10 @@ impl Test {
         }
         let fact = match input {
             Input::Tls(leaf) => tls_fact(self.field, leaf),
-            Input::Http(page) => {
+            Input::Http { landing_path, .. } if self.field == Field::LandingPath => {
+                landing_path.map(Fact::text)
+            }
+            Input::Http { page, .. } => {
                 let mut titles = page.select(&TITLE);
                 titles
                     .next()

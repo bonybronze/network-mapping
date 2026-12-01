@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "ruleset_revision": 9,
+  "ruleset_revision": 11,
   "rules": [
     {
       "id": "sliver_multiplayer_certificate",
@@ -75,6 +75,60 @@
         ]
       },
       "references": ["https://censys.com/blog/asyncrat-family-threat-overview/"]
+    },
+    {
+      "id": "fennec_rat_observed_leaf",
+      "product": { "id": "fennec_rat", "name": "Fennec RAT" },
+      "source": "tls_leaf",
+      "basis": "certificate_template",
+      "match": {
+        "field": "fingerprint_sha256",
+        "op": "in",
+        "values": [
+          "708717ba69df5a4ac91a7358c2d0316a7f047af8b5332febc9fe9c892458e025",
+          "49f0e51f391ad0e8c2571d70a9d95d835ca70a71f4d0ae6d4e0ea7d9ae68ab80"
+        ]
+      },
+      "references": ["https://hunt.io/blog/practical-guide-unconvering-malicious-infrastructure"]
+    },
+    {
+      "id": "chaos_rat_management_html",
+      "product": { "id": "chaos_rat", "name": "CHAOS RAT", "component": "Web UI" },
+      "source": "http_management_page",
+      "basis": "http_management_fingerprint",
+      "prefilter": "CHAOS",
+      "match": {
+        "all": [
+          { "field": "title", "op": "eq", "value": "CHAOS" },
+          { "field": "element", "selector": "main.login-form input#inputUsername[type=text][name=username]", "op": "exists", "evidence_key": "username_field" },
+          { "field": "element", "selector": "main.login-form input#inputPassword[type=password][name=password]", "op": "exists", "evidence_key": "password_field" },
+          { "field": "element_attribute", "selector": "body script[src]", "attribute": "src", "op": "eq", "value": "static/js/app/login.js", "evidence_key": "login_script" },
+          { "field": "element_attribute", "selector": "header a[href]", "attribute": "href", "op": "eq", "value": "https://github.com/tiagorlampert/CHAOS", "evidence_key": "project_link" }
+        ]
+      },
+      "references": [
+        "https://github.com/tiagorlampert/CHAOS/blob/55d14b203bc1444498ee0c2b96a1ab3304d99d77/web/includes/login.html",
+        "https://github.com/tiagorlampert/CHAOS/blob/55d14b203bc1444498ee0c2b96a1ab3304d99d77/web/layouts/base.html",
+        "https://github.com/tiagorlampert/CHAOS/blob/55d14b203bc1444498ee0c2b96a1ab3304d99d77/web/layouts/header.html",
+        "https://hunt.io/blog/hunting-c2-panels-beginners-guide"
+      ]
+    },
+    {
+      "id": "supershell_management_landing",
+      "product": { "id": "supershell", "name": "Supershell", "component": "Web UI" },
+      "source": "http_management_page",
+      "basis": "http_management_fingerprint",
+      "prefilter": "Supershell",
+      "match": {
+        "all": [
+          { "field": "title", "op": "regex", "value": "\\ASupershell - " },
+          { "field": "landing_path", "op": "in", "values": ["/supershell/login", "/supershell/login/"] }
+        ]
+      },
+      "references": [
+        "https://hunt.io/blog/hunting-c2-panels-beginners-guide",
+        "https://theses.liacs.nl/pdf/2023-2024-HulseboschHHugo.pdf#page=22"
+      ]
     },
     {
       "id": "mythic_management_html",

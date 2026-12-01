@@ -157,13 +157,16 @@ nginx 和 Apache HTTP Server 分别通过 `tech = nginx` 和 `tech = apache` 查
 | 产品 ID | 展示名称 | 依据与结果 |
 | --- | --- | --- |
 | `cobalt_strike` | Cobalt Strike / Team Server | 叶证书 SHA-256 符合公开记录的默认证书；`suspected` |
-| `asyncrat_family` | AsyncRAT / DcRAT | 主体、颁发者、自签名、9999 年到期与 SHA512-RSA 组合；`suspected`，不细分共享模板的具体家族 |
+| `asyncrat_family` | AsyncRAT / DcRAT | 9999 年默认模板的完整证书字段组合，或一张 2105 年到期公开证书的精确 SHA-256；`suspected`，不细分共享模板的具体家族 |
 | `sliver` | Sliver / Multiplayer | 默认多人管理端的主体、颁发者、非自签名与 ECDSA 签名组合；`suspected`，不表示已发现植入体通信监听器 |
 | `qakbot` | QakBot | 历史证书主体与颁发者的完整结构组合；`suspected`，`basis=historical_certificate_heuristic`，家族归属需复核 |
 | `bitrat` | BitRAT | 主体和颁发者均为 `CN=BitRAT`，且明确自签名；`suspected` |
 | `quasarrat` | QuasarRAT | 主体和颁发者均为 `CN=Quasar Server CA`，且明确自签名；`suspected` |
 | `orcusrat` | OrcusRAT | 主体和颁发者均为 `CN=OrcusServerCertificate`，且明确自签名；`suspected` |
 | `venomrat_branch` | VenomRAT 分支 | 主体和颁发者均为 `CN=VenomRAT`，且明确自签名；`suspected`，归属粒度为共享模板的分支 |
+| `fennec_rat` | Fennec RAT | 叶证书 SHA-256 与两份公开观测之一完全相同；`suspected` |
+| `chaos_rat` | CHAOS RAT / Web UI | 登录页标题、登录字段结构、脚本引用和项目链接组合；`suspected` |
+| `supershell` | Supershell / Web UI | 已验证的同源落地页路径和该页标题组合；`suspected` |
 | `mythic` | Mythic / Web UI | 管理页标题、挂载节点、manifest 与构建脚本路径组合。`suspected`，`basis=http_management_fingerprint` |
 | `empire` | Empire / Starkiller | 管理页标题、挂载节点、模块脚本与 Starkiller 专属 `noscript` 提示组合。`suspected`，`basis=http_management_fingerprint` |
 
@@ -187,7 +190,19 @@ QakBot 规则参考 2023 年公开研究的历史证书结构，要求同一叶�
 
 HTTPS 重定向时使用首次响应的证书。扫描器在握手出错前已保存叶证书且所需字段完整时，仍可产生候选，采集覆盖标为 `partial`。启用新规则后可用 `product IN (bitrat, quasarrat, orcusrat, venomrat_branch)` 查询。存量数据按[端点投影重建说明](#存储升级与回滚)回放，沿用原始观测时间。
 
+v11 将一张 2105 年到期的公开 AsyncRAT 叶证书按完整 SHA-256 纳入 `asyncrat_family`。该样本与现有 9999 年模板分别判定，证书年份或名称相同不足以匹配这一规则。[AsyncRAT 证书观测](https://hunt.io/blog/practical-guide-unconvering-malicious-infrastructure)
+
 研究与实现依据：[BitRAT 流量样本](https://corelight.com/blog/detecting-bitrat-c2-over-https)、[Quasar 默认证书生成](https://github.com/quasar/Quasar/blob/master/Quasar.Server/Forms/FrmCertificate.cs#L440)、[OrcusRAT 证书研究](https://www.trendmicro.com/content/dam/trendmicro/global/en/research/21/i/ssl-tls-technical-brief/ssl-tls-technical-brief.pdf#page=8)、[VenomRAT 分支证书研究](https://censys.com/blog/asyncrat-family-threat-overview/)。
+
+### Fennec RAT 与 CHAOS RAT
+
+Fennec RAT 规则匹配两份公开观测的完整叶证书 SHA-256。重新签发的证书需要独立验证后才能纳入规则。CHAOS RAT 规则要求同一 HTML 响应同时具备标题、用户名及密码字段结构、登录脚本引用和上游项目链接。可用原始 200 HTML 响应或已保存且可核对的同源落地页作为证据。命中归属到 `Web UI` 组件。
+
+研究与实现依据：[Fennec RAT 证书观测](https://hunt.io/blog/practical-guide-unconvering-malicious-infrastructure)、[CHAOS 登录模板](https://github.com/tiagorlampert/CHAOS/blob/55d14b203bc1444498ee0c2b96a1ab3304d99d77/web/includes/login.html)、[CHAOS 管理页研究](https://hunt.io/blog/hunting-c2-panels-beginners-guide)。Cobalt Strike 和 AsyncRAT／DcRAT 候选的附加证据见 [JARM 主动采集](#检测方式与-jarm-主动采集)。
+
+### Supershell 管理端
+
+规则复用 Scanner 已保存的根路径重定向和同源 HTTP 200 落地页。最终路径须与公开记录的登录路径一致，该页标题也须符合 Supershell 登录页的标题格式。候选证据记录落地页正文路径和判定用的 URL 路径。用 `product = supershell` 查询。 [响应实测研究](https://theses.liacs.nl/pdf/2023-2024-HulseboschHHugo.pdf#page=22) · [标题与路径观测](https://hunt.io/blog/hunting-c2-panels-beginners-guide)
 
 ### Mythic 与 Empire 管理端
 
@@ -213,6 +228,8 @@ HTTPS 重定向时使用首次响应的证书。扫描器在握手出错前已�
 service = https AND product = cobalt_strike
 product IN (cobalt_strike, asyncrat_family, sliver, qakbot)
 product IN (bitrat, quasarrat, orcusrat, venomrat_branch)
+product IN (fennec_rat, chaos_rat)
+product = supershell
 product IN (mythic, empire)
 product = xmrig
 product = "xmrig@6.24.0"
@@ -251,7 +268,7 @@ EXISTS(product)
 
 证据路径相对于该次服务观察，实际数组下标随观察排列变化。原始数据已清理时，详情仍可展示保存的规则依据。
 
-内置产品规则版本为 **9**。产品规则 v6 将 Sliver、Mythic 和 Empire 条件移入可独立加载的 JSON 规则包。v7 将输出收窄为 C2 候选，v8 增加 XMRig 服务声明，v9 增加四类 RAT 证书候选。外部规则包沿用原有格式。结果按服务观察时间更新，旧观察或旧规则产生的结果标记为 `stale`。[规则格式、校验与回放](SERVICE_PRODUCT_RULES.md)
+内置产品规则版本为 **11**。产品规则 v6 将 Sliver、Mythic 和 Empire 条件移入可独立加载的 JSON 规则包。v7 将输出收窄为 C2 候选，v8 增加 XMRig 服务声明，v9 增加四类 RAT 证书候选，v10 增加 Fennec RAT 和 CHAOS RAT，v11 增加 AsyncRAT 证书样本和 Supershell。判定器修订 **6** 支持 JARM 历史样本及同源落地页路径条件。外部规则包沿用原有格式。结果按服务观察时间更新，旧观察或旧规则产生的结果标记为 `stale`。[规则格式、校验与回放](SERVICE_PRODUCT_RULES.md)
 
 先升级服务端，再升级控制台。新版服务端立即在搜索与详情中过滤已退役的普通产品 ID。详情在原始数据确属该次服务观察时可即时重算。要从 Elasticsearch 的存量文档中清除旧条目，并统一更新产品状态和规则版本，按 [存储升级与回滚](#存储升级与回滚) 重建端点投影。重建使用原始观察，保留证据时间，无需重新探测。优先使用新索引模式，保留原索引以便回滚。
 
@@ -264,12 +281,16 @@ EXISTS(product)
 
 | 检测方式 | 是否主动探测 | 基本原理 | 当前用途 |
 | --- | --- | --- | --- |
-| JARM | 是，显式启用后额外最多 10 次 TCP 连接与 ClientHello 探测 | 对 10 组不同 ClientHello 的服务端密码套件、TLS 版本、ALPN 与扩展响应生成 62 个十六进制字符的指纹 | 保存 TLS 配置指纹；当前没有以 JARM 单独归属 C2 家族的规则 |
-| TLS Certificate | 证书采集是；分析复用已有观察，无额外连接 | 分析叶证书主题、颁发者、有效期、公钥等元数据 | Cobalt Strike、AsyncRAT / DcRAT、Sliver、QakBot 候选，适用前述规则边界 |
-| HTTP Fingerprint | HTTP 采集是；产品规则复用已有响应 | 分析 HTTP 状态、响应头和内容特征 | Mythic / Empire 管理页候选。明确启用 XMRig 摘要采集后也可使用独立只读响应。 |
+| JARM | 是，显式启用后额外最多 10 次 TCP 连接与 ClientHello 探测 | 对 10 组不同 ClientHello 的服务端密码套件、TLS 版本、ALPN 与扩展响应生成 62 个十六进制字符的指纹 | 保存 TLS 配置指纹，可佐证 Cobalt Strike 和 AsyncRAT／DcRAT 的证书候选 |
+| TLS Certificate | 证书采集是；分析复用已有观察，无额外连接 | 分析叶证书主题、颁发者、有效期、公钥等元数据 | 前述 TLS 叶证书候选 |
+| HTTP Fingerprint | HTTP 采集是；产品规则复用已有响应 | 分析 HTTP 状态、响应头和内容特征 | Mythic、Empire、CHAOS RAT 和 Supershell 管理页候选。明确启用 XMRig 摘要采集后也可使用独立只读响应。 |
 | Protocol Fingerprint | 通常是；已有工业被动接收方式除外，识别复用已有握手 | 根据应用层握手和协议响应识别服务 | 既有协议识别，SSH 握手中的软件声明保存在原始证据中 |
 
 JARM 以 TLS 握手响应为依据。证书轮换后，握手响应特征保持一致时，JARM 可以保持稳定。共享反向代理也可能为不同应用返回相同的握手特征。服务端独立记录 JARM 观察，现有家族候选由证书或 HTTP 管理页规则产生。[JARM 原理与样本重合情况](https://github.com/salesforce/jarm#how-jarm-works)
+
+证书已产生 Cobalt Strike 或 AsyncRAT／DcRAT 候选时，服务端可用同一条服务观测中的 JARM 作佐证。两份证据都须记录同一个非空 SNI，并匹配该候选对应的完整历史指纹。DNS 名称大小写差异可接受。佐证写入该候选的 `evidence[]`，附带指纹路径和研究出处。Cobalt Strike 或 AsyncRAT／DcRAT 的候选状态仍由证书条件决定。[Salesforce 公开历史样本](https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers)
+
+完整 JARM 指纹与公开样本精确相同时，`product_identification.jarm.reference_sample` 提供样本 `id`、`name` 和 `source_url`。首批包含 Cobalt Strike、AsyncRAT、TrickBot 和 Metasploit 的历史样本。该字段表示 TLS 观测与参考样本相同，家族归属仍取决于独立的产品证据。旧记录可从有原始 JARM 的服务观测重算。[公开样本表](https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers)
 
 在扫描器本地 `config.toml` 中明确允许 JARM：
 

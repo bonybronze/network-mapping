@@ -16,7 +16,7 @@ pub(crate) use rules::Stamp as RuleStamp;
 pub(crate) use rules_cli::execute as execute_rules_command;
 
 const MAX_EVIDENCE: usize = 8;
-const EVALUATOR_REVISION: u32 = 4;
+const EVALUATOR_REVISION: u32 = 6;
 pub(crate) const RETIRED_PRODUCT_IDS: [&str; 3] = ["nginx", "apache_http_server", "openssh"];
 
 pub(crate) fn initialize_rules(path: Option<&std::path::Path>) -> std::io::Result<()> {
@@ -266,6 +266,18 @@ fn evaluate(
                 }],
             },
         );
+    }
+    if let Some(jarm) = &result.product_identification.jarm {
+        for product in &mut result.products {
+            if product.evidence.len() < MAX_EVIDENCE
+                && let Some(support) = product
+                    .evidence
+                    .iter()
+                    .find_map(|evidence| jarm.corroborate(&product.id, evidence.sni.as_deref()))
+            {
+                product.evidence.push(support);
+            }
+        }
     }
 
     let observation_id = result
@@ -551,6 +563,76 @@ mod tests {
         json!({"schema_version":2,"evidence":[{"module":"tls","status":"success","result":{
             "handshake_log":{"server_certificates":{"certificate":{"parsed":leaf}}}
         }}]})
+    }
+
+    #[test]
+    fn historical_jarm_corroborates_an_existing_certificate_candidate_at_the_same_sni() {
+        for (id, leaf, fingerprint, rule_id) in [
+            (
+                "cobalt_strike",
+                json!({"fingerprint_sha256":"87f2085c32b6a2cc709b365f55873e207a9caa10bffecf2fd16d3cf9d94d390c"}),
+                "07d14d16d21d21d07c42d41d00041d24a458a375eef0c576d23a7bab9a9fb1",
+                "cobalt_strike_historical_jarm_profile",
+            ),
+            (
+                "asyncrat_family",
+                json!({"subject_dn":"CN=AsyncRAT Server", "issuer_dn":"CN=AsyncRAT Server",
+                    "signature":{"self_signed":true,"signature_algorithm":{"name":"SHA512-RSA"}},
+                    "validity":{"end":"9999-12-31T23:59:59Z"}}),
+                "1dd40d40d00040d1dc1dd40d1dd40d3df2d6a0c2caaa0dc59908f0d3602943",
+                "asyncrat_historical_jarm_profile",
+            ),
+        ] {
+            let mut data = tls_observation(leaf);
+            data["evidence"][0]["result"]["handshake_log"]["client_hello"] =
+                json!({"server_name":"Inventory.example"});
+            let certificate = data["evidence"][0].clone();
+            let jarm = json!({"module":"jarm","status":"success","result":{
+                "profile":"salesforce-jarm","active_probe":true,"expected_probes":10,
+                "attempted_probes":10,"completed_probes":10,"probe_statuses":vec!["server_hello";10],
+                "fingerprint":fingerprint,"sni":"inventory.example"
+            }});
+            data["evidence"] = json!([certificate, certificate, jarm]);
+            let identified = infer(Some(&data), 1000, None);
+            assert_eq!(identified.products.len(), 1);
+            let product = &identified.products[0];
+            assert_eq!(product.id, id);
+            assert_eq!(product.assessment, "suspected");
+            let supporting: Vec<_> = product
+                .evidence
+                .iter()
+                .filter(|item| item.detection_method.as_deref() == Some("jarm"))
+                .collect();
+            assert_eq!(supporting.len(), 1);
+            assert_eq!(supporting[0].rule_id, rule_id);
+            assert_eq!(supporting[0].field_path, "/evidence/2/result/fingerprint");
+            assert_eq!(supporting[0].sni.as_deref(), Some("inventory.example"));
+
+            for sni in [Value::Null, json!("other.example")] {
+                data["evidence"][2]["result"]["sni"] = sni;
+                let result = infer(Some(&data), 1000, None);
+                assert_eq!(result.products[0].id, id);
+                assert!(
+                    result.products[0]
+                        .evidence
+                        .iter()
+                        .all(|item| item.probe != "jarm")
+                );
+            }
+
+            let jarm_only = json!({"schema_version":2,"evidence":[jarm]});
+            let result = infer(Some(&jarm_only), 1000, None);
+            assert_eq!(
+                result
+                    .product_identification
+                    .jarm
+                    .unwrap()
+                    .fingerprint
+                    .as_deref(),
+                Some(fingerprint)
+            );
+            assert!(result.products.is_empty());
+        }
     }
 
     #[test]

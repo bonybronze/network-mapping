@@ -21,6 +21,14 @@ struct Fixture {
     expected_status: Option<String>,
     expected_coverage: Option<String>,
     expected_paths: Option<BTreeSet<String>>,
+    expected_jarm: Option<ExpectedJarm>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedJarm {
+    status: String,
+    sample_id: Option<String>,
 }
 
 pub(crate) fn execute(command: &ProductRulesCommand) -> io::Result<()> {
@@ -110,6 +118,7 @@ fn replay(path: &Path, pack: &rules::RuleSet) -> io::Result<(Vec<Value>, usize)>
                 }));
             }
         }
+        let jarm = inferred.product_identification.jarm.as_ref();
         let passed = actual
             .iter()
             .copied()
@@ -127,6 +136,16 @@ fn replay(path: &Path, pack: &rules::RuleSet) -> io::Result<(Vec<Value>, usize)>
                     .iter()
                     .copied()
                     .eq(expected.iter().map(String::as_str))
+            })
+            && fixture.expected_jarm.as_ref().is_none_or(|expected| {
+                jarm.is_some_and(|observed| {
+                    observed.status == expected.status
+                        && observed
+                            .reference_sample
+                            .as_ref()
+                            .map(|sample| sample.id.as_str())
+                            == expected.sample_id.as_deref()
+                })
             });
         failed += usize::from(!passed);
         report.push(json!({
@@ -135,7 +154,7 @@ fn replay(path: &Path, pack: &rules::RuleSet) -> io::Result<(Vec<Value>, usize)>
             "expected_status": fixture.expected_status, "expected_coverage": fixture.expected_coverage,
             "expected_paths": fixture.expected_paths,
             "status": inferred.product_identification.status, "coverage": inferred.product_identification.coverage,
-            "matches": hits
+            "matches": hits, "jarm": jarm
         }));
     }
     Ok((report, failed))
@@ -150,7 +169,7 @@ mod tests {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/examples/product-rules-fixtures.json");
         let (report, failed) = replay(&path, rules::default_rules()).unwrap();
-        assert_eq!(report.len(), 56);
+        assert_eq!(report.len(), 79);
         let miner = report
             .iter()
             .find(|row| row["name"] == "xmrig-active-summary")

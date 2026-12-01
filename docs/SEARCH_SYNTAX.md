@@ -799,6 +799,8 @@ Web 技术目录现支持 `tech = minio`、`tech = s3`、`tech = gitlab` 和 `te
 service = https AND product = cobalt_strike
 product IN (sliver, qakbot)
 product IN (bitrat, quasarrat, orcusrat, venomrat_branch)
+product IN (fennec_rat, chaos_rat)
+product = supershell
 product IN (mythic, empire)
 product = "xmrig@6.24.0"
 ```

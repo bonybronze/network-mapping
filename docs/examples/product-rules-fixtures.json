@@ -1771,5 +1771,1034 @@
         }
       ]
     }
+  },
+  {
+    "name": "fennec-rat-observed-leaf",
+    "expected_rule_ids": [
+      "fennec_rat_observed_leaf"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "expected_paths": [
+      "/evidence/0/result/handshake_log/server_certificates/certificate/parsed"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "708717ba69df5a4ac91a7358c2d0316a7f047af8b5332febc9fe9c892458e025",
+                    "subject_dn": "CN=Fennec RAT Server, O=Fennec Security",
+                    "issuer_dn": "CN=Fennec RAT Server, O=Fennec Security"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "fennec-rat-observed-leaf-https",
+    "expected_rule_ids": [
+      "fennec_rat_observed_leaf"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "expected_paths": [
+      "/evidence/0/result/response/request/tls_log/handshake_log/server_certificates/certificate/parsed"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "request": {
+                "tls_log": {
+                  "handshake_log": {
+                    "server_certificates": {
+                      "certificate": {
+                        "parsed": {
+                          "fingerprint_sha256": "49F0E51F391AD0E8C2571D70A9D95D835CA70A71F4D0AE6D4E0EA7D9AE68AB80",
+                          "subject_dn": "CN=Fennec RAT Server, O=Fennec Security",
+                          "issuer_dn": "CN=Fennec RAT Server, O=Fennec Security"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "fennec-rat-certificate-name-with-unknown-hash",
+    "expected_rule_ids": [],
+    "expected_status": "not_matched",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                    "subject_dn": "CN=Fennec RAT Server, O=Fennec Security",
+                    "issuer_dn": "CN=Fennec RAT Server, O=Fennec Security"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "fennec-rat-hash-only-in-certificate-chain",
+    "expected_rule_ids": [],
+    "expected_status": "not_matched",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                    "subject_dn": "CN=inventory.example",
+                    "issuer_dn": "CN=inventory.example"
+                  }
+                },
+                "chain": [
+                  {
+                    "parsed": {
+                      "fingerprint_sha256": "708717ba69df5a4ac91a7358c2d0316a7f047af8b5332febc9fe9c892458e025",
+                      "subject_dn": "CN=Fennec RAT Server, O=Fennec Security",
+                      "issuer_dn": "CN=Fennec RAT Server, O=Fennec Security"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "chaos-rat-login-html",
+    "expected_rule_ids": [
+      "chaos_rat_management_html"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "expected_paths": [
+      "/evidence/0/result/response/body"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html; charset=utf-8"
+                ]
+              },
+              "body": "<title>CHAOS</title><body><header><a href=\"https://github.com/tiagorlampert/CHAOS\">About</a></header><main class=\"login-form\"><input id=\"inputUsername\" name=\"username\" type=\"text\"><input id=\"inputPassword\" name=\"password\" type=\"password\"></main><script src=\"static/js/app/login.js\"></script></body>"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "chaos-rat-login-same-origin-landing",
+    "expected_rule_ids": [
+      "chaos_rat_management_html"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "partial",
+    "expected_paths": [
+      "/evidence/1/result/landing/body"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "redirect_response_chain": [
+              {
+                "status_code": 302,
+                "headers": {
+                  "location": [
+                    "https://panel.example/login"
+                  ]
+                },
+                "request": {
+                  "url": {
+                    "scheme": "https",
+                    "host": "panel.example",
+                    "path": "/"
+                  },
+                  "host": "panel.example"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "module": "web_assets",
+          "status": "success",
+          "result": {
+            "landing": {
+              "status_code": 200,
+              "redirects": [
+                "https://panel.example/login"
+              ],
+              "url": "https://panel.example/login",
+              "body": "<title>CHAOS</title><body><header><a href=\"https://github.com/tiagorlampert/CHAOS\">About</a></header><main class=\"login-form\"><input id=\"inputUsername\" name=\"username\" type=\"text\"><input id=\"inputPassword\" name=\"password\" type=\"password\"></main><script src=\"static/js/app/login.js\"></script></body>",
+              "body_truncated": false
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "chaos-rat-title-and-repository-link-only",
+    "expected_rule_ids": [],
+    "expected_status": "not_matched",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html; charset=utf-8"
+                ]
+              },
+              "body": "<title>CHAOS</title><header><a href=\"https://github.com/tiagorlampert/CHAOS\">About</a></header>"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "chaos-rat-login-truncated-body",
+    "expected_rule_ids": [],
+    "expected_status": "insufficient_evidence",
+    "expected_coverage": "partial",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html; charset=utf-8"
+                ]
+              },
+              "body": "<title>CHAOS</title><body><header><a href=\"https://github.com/tiagorlampert/CHAOS\">About</a></header><main class=\"login-form\"><input id=\"inputUsername\" name=\"username\" type=\"text\"><input id=\"inputPassword\" name=\"password\" type=\"password\"></main><script src=\"static/js/app/login.js\"></script></body>",
+              "body_truncated": true
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "chaos-rat-login-cross-origin-landing",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "redirect_response_chain": [
+              {
+                "status_code": 302,
+                "headers": {
+                  "location": [
+                    "https://unrelated.example/login"
+                  ]
+                },
+                "request": {
+                  "url": {
+                    "scheme": "https",
+                    "host": "panel.example",
+                    "path": "/"
+                  },
+                  "host": "panel.example"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "module": "web_assets",
+          "status": "success",
+          "result": {
+            "landing": {
+              "status_code": 200,
+              "redirects": [
+                "https://unrelated.example/login"
+              ],
+              "url": "https://unrelated.example/login",
+              "body": "<title>CHAOS</title><body><header><a href=\"https://github.com/tiagorlampert/CHAOS\">About</a></header><main class=\"login-form\"><input id=\"inputUsername\" name=\"username\" type=\"text\"><input id=\"inputPassword\" name=\"password\" type=\"password\"></main><script src=\"static/js/app/login.js\"></script></body>",
+              "body_truncated": false
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "asyncrat-observed-2105-leaf",
+    "expected_rule_ids": [
+      "asyncrat_observed_2105_certificate"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "expected_paths": [
+      "/evidence/0/result/handshake_log/server_certificates/certificate/parsed"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "client_hello": {
+                "server_name": "inventory.example"
+              },
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "136fbfd2d255a7fc69c16fe115138d7a53ed0a7db8302017ee0e692b42d82ffe",
+                    "subject_dn": "CN=AsyncRAT Server",
+                    "issuer_dn": "CN=AsyncRAT Server",
+                    "signature": {
+                      "self_signed": true,
+                      "signature_algorithm": {
+                        "name": "SHA512-RSA"
+                      }
+                    },
+                    "validity": {
+                      "end": "2105-12-31T23:59:59Z"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "asyncrat-2105-same-fields-different-certificate",
+    "expected_rule_ids": [],
+    "expected_status": "not_matched",
+    "expected_coverage": "complete",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "client_hello": {
+                "server_name": "inventory.example"
+              },
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "CN=AsyncRAT Server",
+                    "issuer_dn": "CN=AsyncRAT Server",
+                    "signature": {
+                      "self_signed": true,
+                      "signature_algorithm": {
+                        "name": "SHA512-RSA"
+                      }
+                    },
+                    "validity": {
+                      "end": "2105-12-31T23:59:59Z"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "jarm-asyncrat-2105-corroborated-synthetic",
+    "expected_rule_ids": [
+      "asyncrat_observed_2105_certificate",
+      "asyncrat_historical_jarm_profile"
+    ],
+    "expected_status": "suspected",
+    "expected_paths": [
+      "/evidence/0/result/handshake_log/server_certificates/certificate/parsed",
+      "/evidence/1/result/fingerprint"
+    ],
+    "expected_jarm": {
+      "status": "success",
+      "sample_id": "asyncrat"
+    },
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "client_hello": {
+                "server_name": "inventory.example"
+              },
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "136fbfd2d255a7fc69c16fe115138d7a53ed0a7db8302017ee0e692b42d82ffe",
+                    "subject_dn": "CN=AsyncRAT Server",
+                    "issuer_dn": "CN=AsyncRAT Server",
+                    "signature": {
+                      "self_signed": true,
+                      "signature_algorithm": {
+                        "name": "SHA512-RSA"
+                      }
+                    },
+                    "validity": {
+                      "end": "2105-12-31T23:59:59Z"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "module": "jarm",
+          "status": "success",
+          "result": {
+            "active_probe": true,
+            "profile": "salesforce-jarm",
+            "expected_probes": 10,
+            "attempted_probes": 10,
+            "completed_probes": 10,
+            "probe_statuses": [
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello"
+            ],
+            "fingerprint": "1dd40d40d00040d1dc1dd40d1dd40d3df2d6a0c2caaa0dc59908f0d3602943",
+            "sni": "inventory.example"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "jarm-cobalt-strike-corroborated-synthetic",
+    "expected_rule_ids": [
+      "cobalt_strike_default_certificate",
+      "cobalt_strike_historical_jarm_profile"
+    ],
+    "expected_status": "suspected",
+    "expected_paths": [
+      "/evidence/0/result/handshake_log/server_certificates/certificate/parsed",
+      "/evidence/1/result/fingerprint"
+    ],
+    "expected_jarm": {
+      "status": "success",
+      "sample_id": "cobalt_strike"
+    },
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "client_hello": {
+                "server_name": "inventory.example"
+              },
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "87f2085c32b6a2cc709b365f55873e207a9caa10bffecf2fd16d3cf9d94d390c"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "module": "jarm",
+          "status": "success",
+          "result": {
+            "active_probe": true,
+            "profile": "salesforce-jarm",
+            "expected_probes": 10,
+            "attempted_probes": 10,
+            "completed_probes": 10,
+            "probe_statuses": [
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello"
+            ],
+            "fingerprint": "07d14d16d21d21d07c42d41d00041d24a458a375eef0c576d23a7bab9a9fb1",
+            "sni": "inventory.example"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "jarm-asyncrat-certificate-other-sni",
+    "expected_rule_ids": [
+      "asyncrat_observed_2105_certificate"
+    ],
+    "expected_status": "suspected",
+    "expected_paths": [
+      "/evidence/0/result/handshake_log/server_certificates/certificate/parsed"
+    ],
+    "expected_jarm": {
+      "status": "success",
+      "sample_id": "asyncrat"
+    },
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "client_hello": {
+                "server_name": "inventory.example"
+              },
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "136fbfd2d255a7fc69c16fe115138d7a53ed0a7db8302017ee0e692b42d82ffe",
+                    "subject_dn": "CN=AsyncRAT Server",
+                    "issuer_dn": "CN=AsyncRAT Server",
+                    "signature": {
+                      "self_signed": true,
+                      "signature_algorithm": {
+                        "name": "SHA512-RSA"
+                      }
+                    },
+                    "validity": {
+                      "end": "2105-12-31T23:59:59Z"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "module": "jarm",
+          "status": "success",
+          "result": {
+            "active_probe": true,
+            "profile": "salesforce-jarm",
+            "expected_probes": 10,
+            "attempted_probes": 10,
+            "completed_probes": 10,
+            "probe_statuses": [
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello"
+            ],
+            "fingerprint": "1dd40d40d00040d1dc1dd40d1dd40d3df2d6a0c2caaa0dc59908f0d3602943",
+            "sni": "other.example"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "jarm-trickbot-reference-only",
+    "expected_rule_ids": [],
+    "expected_status": "insufficient_evidence",
+    "expected_jarm": {
+      "status": "success",
+      "sample_id": "trickbot"
+    },
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "jarm",
+          "status": "success",
+          "result": {
+            "active_probe": true,
+            "profile": "salesforce-jarm",
+            "expected_probes": 10,
+            "attempted_probes": 10,
+            "completed_probes": 10,
+            "probe_statuses": [
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello"
+            ],
+            "fingerprint": "22b22b09b22b22b22b22b22b22b22b352842cd5d6b0278445702035e06875c",
+            "sni": "inventory.example"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "jarm-metasploit-reference-only",
+    "expected_rule_ids": [],
+    "expected_status": "insufficient_evidence",
+    "expected_jarm": {
+      "status": "success",
+      "sample_id": "metasploit"
+    },
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "jarm",
+          "status": "success",
+          "result": {
+            "active_probe": true,
+            "profile": "salesforce-jarm",
+            "expected_probes": 10,
+            "attempted_probes": 10,
+            "completed_probes": 10,
+            "probe_statuses": [
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello"
+            ],
+            "fingerprint": "07d14d16d21d21d00042d43d000000aa99ce74e2c6d013c745aa52b5cc042d",
+            "sni": "inventory.example"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "jarm-cobalt-incomplete-with-certificate",
+    "expected_rule_ids": [
+      "cobalt_strike_default_certificate"
+    ],
+    "expected_status": "suspected",
+    "expected_paths": [
+      "/evidence/0/result/handshake_log/server_certificates/certificate/parsed"
+    ],
+    "expected_jarm": {
+      "status": "partial"
+    },
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "client_hello": {
+                "server_name": "inventory.example"
+              },
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "87f2085c32b6a2cc709b365f55873e207a9caa10bffecf2fd16d3cf9d94d390c"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "module": "jarm",
+          "status": "partial",
+          "result": {
+            "active_probe": true,
+            "profile": "salesforce-jarm",
+            "expected_probes": 10,
+            "attempted_probes": 9,
+            "completed_probes": 9,
+            "probe_statuses": [
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello"
+            ],
+            "fingerprint": null,
+            "sni": "inventory.example"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "supershell-verified-login-landing",
+    "expected_rule_ids": [
+      "supershell_management_landing"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "expected_paths": [
+      "/evidence/1/result/landing/body"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 302,
+              "headers": {
+                "location": [
+                  "/supershell/login"
+                ]
+              },
+              "request": {
+                "url": {
+                  "scheme": "http",
+                  "host": "panel.example",
+                  "path": "/"
+                },
+                "host": "panel.example"
+              }
+            }
+          }
+        },
+        {
+          "module": "web_assets",
+          "status": "success",
+          "result": {
+            "landing": {
+              "status_code": 200,
+              "redirects": [
+                "http://panel.example/supershell/login"
+              ],
+              "url": "http://panel.example/supershell/login",
+              "body": "<title>Supershell - Login</title><main>Login</main>",
+              "body_truncated": false
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "supershell-verified-login-landing-trailing-slash",
+    "expected_rule_ids": [
+      "supershell_management_landing"
+    ],
+    "expected_status": "suspected",
+    "expected_paths": [
+      "/evidence/1/result/landing/body"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 302,
+              "headers": {
+                "location": [
+                  "/supershell/login/"
+                ]
+              },
+              "request": {
+                "url": {
+                  "scheme": "http",
+                  "host": "panel.example",
+                  "path": "/"
+                },
+                "host": "panel.example"
+              }
+            }
+          }
+        },
+        {
+          "module": "web_assets",
+          "status": "success",
+          "result": {
+            "landing": {
+              "status_code": 200,
+              "redirects": [
+                "http://panel.example/supershell/login/"
+              ],
+              "url": "http://panel.example/supershell/login/",
+              "body": "<title>Supershell - Login</title><main>Login</main>",
+              "body_truncated": false
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "supershell-title-without-verified-landing",
+    "expected_rule_ids": [],
+    "expected_status": "not_matched",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Supershell - Login</title><main>Login</main>"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "supershell-login-path-with-other-title",
+    "expected_rule_ids": [],
+    "expected_status": "not_matched",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 302,
+              "headers": {
+                "location": [
+                  "http://panel.example/supershell/login"
+                ]
+              },
+              "request": {
+                "url": {
+                  "scheme": "http",
+                  "host": "panel.example",
+                  "path": "/"
+                },
+                "host": "panel.example"
+              }
+            }
+          }
+        },
+        {
+          "module": "web_assets",
+          "status": "success",
+          "result": {
+            "landing": {
+              "status_code": 200,
+              "redirects": [
+                "http://panel.example/supershell/login"
+              ],
+              "url": "http://panel.example/supershell/login",
+              "body": "<title>Inventory Login</title>",
+              "body_truncated": false
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "supershell-login-cross-origin",
+    "expected_rule_ids": [],
+    "expected_status": "not_matched",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 302,
+              "headers": {
+                "location": [
+                  "http://other.example/supershell/login"
+                ]
+              },
+              "request": {
+                "url": {
+                  "scheme": "http",
+                  "host": "panel.example",
+                  "path": "/"
+                },
+                "host": "panel.example"
+              }
+            }
+          }
+        },
+        {
+          "module": "web_assets",
+          "status": "success",
+          "result": {
+            "landing": {
+              "status_code": 200,
+              "redirects": [
+                "http://other.example/supershell/login"
+              ],
+              "url": "http://other.example/supershell/login",
+              "body": "<title>Supershell - Login</title><main>Login</main>",
+              "body_truncated": false
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "supershell-login-truncated",
+    "expected_rule_ids": [],
+    "expected_status": "insufficient_evidence",
+    "expected_coverage": "partial",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 302,
+              "headers": {
+                "location": [
+                  "http://panel.example/supershell/login"
+                ]
+              },
+              "request": {
+                "url": {
+                  "scheme": "http",
+                  "host": "panel.example",
+                  "path": "/"
+                },
+                "host": "panel.example"
+              }
+            }
+          }
+        },
+        {
+          "module": "web_assets",
+          "status": "success",
+          "result": {
+            "landing": {
+              "status_code": 200,
+              "redirects": [
+                "http://panel.example/supershell/login"
+              ],
+              "url": "http://panel.example/supershell/login",
+              "body": "<title>Supershell - Login</title><main>Login</main>",
+              "body_truncated": true
+            }
+          }
+        }
+      ]
+    }
   }
 ]

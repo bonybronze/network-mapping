@@ -225,7 +225,12 @@ impl RuleSet {
             .collect()
     }
 
-    pub fn http_products(&self, body: &str, context: &Context<'_>) -> Vec<Product> {
+    pub fn http_products(
+        &self,
+        body: &str,
+        landing_path: Option<&str>,
+        context: &Context<'_>,
+    ) -> Vec<Product> {
         let rules = self.http.iter().filter(|rule| {
             rule.prefilter
                 .as_deref()
@@ -241,8 +246,12 @@ impl RuleSet {
         if page.select(&BASE_HREF).next().is_some() {
             return Vec::new();
         }
+        let input = Input::Http {
+            page: &page,
+            landing_path,
+        };
         rules
-            .filter_map(|rule| rule.evaluate(&Input::Http(&page), context, "http_fingerprint"))
+            .filter_map(|rule| rule.evaluate(&input, context, "http_fingerprint"))
             .collect()
     }
 }

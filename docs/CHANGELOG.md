@@ -4,6 +4,10 @@
 
 ## 未发布
 
+- **服务产品规则 v11** 新增 AsyncRAT 2105 年到期证书样本和 Supershell 管理端候选。Supershell 需要同源落地页的标题和登录路径同时匹配。JARM 参考库新增 TrickBot 和 Metasploit 历史样本，命中在观测中显示来源。增加 14 条回放样本，涵盖证书变体、跨源跳转、JARM 佐证及独立样本命中。[识别和回放说明](SERVICE_PROTOCOLS.md#supershell-管理端)
+
+- **服务产品规则 v10** 按已记录的 TLS 叶证书摘要识别 Fennec RAT 候选，按同一响应中的登录页结构识别 CHAOS RAT 管理端。新增 9 条规则回放样本。Cobalt Strike 和 AsyncRAT／DcRAT 已有证书候选可附同一观测、同一 SNI 的完整 JARM 历史样本作为佐证。[新增候选和 JARM 使用条件](SERVICE_PROTOCOLS.md#fennec-rat-与-chaos-rat)
+
 - **服务产品规则 v9** 新增 BitRAT、QuasarRAT、OrcusRAT 和 VenomRAT 分支的疑似候选。规则复用已保存的 TLS／HTTPS 叶证书，要求完整主体、颁发者和自签名状态同时匹配。增加 13 条回放样本，覆盖证书缺失字段、跨响应、证书链和重定向归属。存量搜索结果可通过端点投影重建更新。[判定范围和产品 ID](SERVICE_PROTOCOLS.md#rat-默认证书)
 
 - **搜索统计** 新增 `POST /api/search/statistics`，按搜索语句汇总全部匹配的可见端点，支持服务、端口、传输协议、国家／地区和技术栈分组。接口只读现有索引，返回精确的端点总数、Top 10 分组和查询耗时。[接口与统计口径](SEARCH_SYNTAX.md#85-搜索统计)
