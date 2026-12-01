@@ -290,6 +290,7 @@ impl SelfChecking for Config {
             Ok(false) => return Ok(false),
             Err(e) => return Err(e),
         }
+        self.frontend.deployment.validate()?;
         self.security.try_check()?;
         self.requests.try_check()?;
         self.monitor.try_check()?;
@@ -1093,12 +1094,15 @@ pub struct TemplatesConfig {
 pub struct FrontendConfig {
     /// Vite 生产构建目录；文件缺失时对应页面或资源返回 404。
     pub directory: PathBuf,
+    #[serde(flatten)]
+    pub(crate) deployment: crate::frontend_deployment::Overrides,
 }
 
 impl Default for FrontendConfig {
     fn default() -> Self {
         Self {
             directory: PathBuf::from("../network-mapping-vue/dist"),
+            deployment: Default::default(),
         }
     }
 }
@@ -1761,6 +1765,11 @@ impl Config {
         })?;
         config.tls.validate_listener(&config.server.host)?;
         config
+            .frontend
+            .deployment
+            .validate()
+            .map_err(std::io::Error::other)?;
+        config
             .human_verification
             .validate()
             .map_err(std::io::Error::other)?;
@@ -1802,6 +1811,11 @@ impl Config {
             )
         })?;
         config.tls.validate_listener(&config.server.host)?;
+        config
+            .frontend
+            .deployment
+            .validate()
+            .map_err(std::io::Error::other)?;
         config
             .human_verification
             .validate()
@@ -2370,9 +2384,29 @@ mod tests {
     }
 
     #[test]
+    fn frontend_environment_keeps_absent_overrides_distinct_from_explicit_empty_values() {
+        let (config, _) = super::Config::from_env_pairs(environment_pairs(&[])).unwrap();
+        assert!(config.frontend.deployment.mode.is_none());
+        assert!(config.frontend.deployment.api_origin.is_none());
+        let (config, _) = super::Config::from_env_pairs(environment_pairs(&[
+            ("NM__FRONTEND__MODE", "external"),
+            ("NM__FRONTEND__API_ORIGIN", ""),
+            ("NM__FRONTEND__ALLOWED_ORIGINS", "[]"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            config.frontend.deployment.mode,
+            Some(crate::frontend_deployment::Mode::External)
+        );
+        assert_eq!(config.frontend.deployment.api_origin.as_deref(), Some(""));
+        assert_eq!(config.frontend.deployment.allowed_origins, Some(Vec::new()));
+    }
+
+    #[test]
     fn frontend_directory_is_resolved_relative_to_config_file() {
         let mut frontend = FrontendConfig {
             directory: PathBuf::from("../frontend/dist"),
+            ..Default::default()
         };
 
         frontend.resolve_relative_to(Path::new("/etc/network-mapping/config.toml"));
@@ -2868,6 +2902,11 @@ pub enum ConfigSource {
 
 #[derive(Debug, Subcommand)]
 pub enum ServerCommand {
+    /// 管理前端部署拓扑
+    Frontend {
+        #[command(subcommand)]
+        command: crate::frontend_deployment::Command,
+    },
     /// 管理域名发现与技术证据上限（仅需 PostgreSQL）
     Limits {
         #[command(subcommand)]

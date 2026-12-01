@@ -24,6 +24,7 @@ pub mod domain_discovery;
 pub mod elasticsearch;
 pub mod federation;
 pub mod frontend;
+mod frontend_deployment;
 pub mod handlers;
 pub mod login;
 pub mod login_allowlist;

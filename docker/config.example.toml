@@ -37,6 +37,11 @@ templates_name = "error.html"
 
 [frontend]
 directory = "/opt/network-mapping/frontend/dist"
+# 省略时使用数据库配置，初始默认 bundled。需拆分时可明确覆盖。
+# mode = "external"
+# api_origin = "https://api.example.com" # 留空使用前端服务器转发
+# web_origin = "https://ui.example.com"
+# allowed_origins = []
 
 # 默认使用内置服务产品规则。若要使用外部规则包，将文件只读挂载到容器内。
 # [product_rules]

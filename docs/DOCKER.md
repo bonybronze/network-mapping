@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [文档中心](README.md) · [常规部署](DEPLOYMENT.md)
 
-服务端镜像包含 Rust 后端、固定提交的 Vue 前端 dist、SQL 和模板；PostgreSQL、Elasticsearch 独立运行。
+默认服务端镜像包含 Rust 后端、固定提交的 Vue 前端 dist、SQL 和模板。PostgreSQL、Elasticsearch 独立运行。独立前端可复用默认镜像，也可构建 `server-only` 目标。见[前端分离部署](FRONTEND_DEPLOYMENT.md#docker-镜像)。
 全部环境变量、类型、容器默认值、生效规则和 Compose 设置见 [Docker 完整配置参考](DOCKER_CONFIGURATION.md)。
 镜像地址为 `ghcr.io/wshijiang/network-mapping-server`，支持 Linux AMD64/ARM64。
 Rust 使用 1.99.0、Node 26.11.1、pnpm 11.9.0；构建与运行环境采用 Debian 12，基础镜像固定多架构 digest。

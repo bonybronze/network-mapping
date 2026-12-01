@@ -5,7 +5,7 @@
 [项目首页](../README.md) · [文档中心](README.md)
 
 本文是服务端部署入口，面向 Linux，覆盖部署选型、安装顺序、原生服务托管和升级。容器的具体命令见 [Docker 部署指南](DOCKER.md)；扫描节点见[扫描端部署指南](https://github.com/wshijiang/Network-Mapping-Scanner/blob/main/docs/DEPLOYMENT.md)。已有 PG 扫描结果的升级必须先阅读[Elasticsearch 存储与迁移](ELASTICSEARCH.md)，不能按空库流程直接切换。
-Docker 环境变量的全部字段、默认值及 Compose 设置见 [完整配置参考](DOCKER_CONFIGURATION.md)。
+Docker 环境变量的全部字段、默认值及 Compose 设置见[完整配置参考](DOCKER_CONFIGURATION.md)。前端默认由服务端托管，也可独立托管后采用前端服务器转发或浏览器直连。见[前端部署](FRONTEND_DEPLOYMENT.md)。
 
 可信 IOC 自动标记和 AI 审核通过数据库与 Web 管理，无需修改扫描器。部署时可配置
 `NM_INTEL_LOCAL_ROOT`、只读来源文件挂载，并在 Web 保存数据库加密凭据或配置服务端凭据
@@ -59,6 +59,7 @@ PG/ES 通常仅对服务端网络开放，扫描节点不需要直接连接存�
 | 原生文件部署 | 默认 `--config-source file`，通过 `--config` 指定 TOML | 重启进程 |
 | 标准 Docker/Compose | 镜像默认 `--config-source env`，内置容器默认值 + `NM__…` 环境变量 | `up -d --force-recreate` |
 | Web 运行策略 | 已发布的数据库值；TOML/env 仅在记录缺失时初始化 | 按[运行时配置](RUNTIME_CONFIGURATION.md)发布与同步 |
+| 前端部署 | Web/CLI 保存数据库修订，启动配置中明确填写的字段优先 | 重启服务端，按需更新静态启动文件 |
 
 文件模式不会合并 `NM__…` 环境变量；容器 env 模式不会读取宿主机 `config.toml`。不要同时修改两处并期待自动覆盖。
 

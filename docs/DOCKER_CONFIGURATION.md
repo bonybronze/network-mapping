@@ -203,7 +203,6 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 | `NM__LOG__STATUS_DURATION` | 整数，秒 | `5` | 系统资源采样间隔，必须大于 0 |
 | `NM__TEMPLATES__TEMPLATES_DIRECTORY` | 路径/Glob 字符串 | `/opt/network-mapping/templates/**/*.html` | HTML 模板匹配路径 |
 | `NM__TEMPLATES__TEMPLATES_NAME` | 字符串 | `error.html` | 错误页模板名称 |
-| `NM__FRONTEND__DIRECTORY` | 路径字符串 | `/opt/network-mapping/frontend/dist` | 已构建的前端目录，缺失页面或资源返回 404 |
 | `NM__PRODUCT_RULES__FILE` | 可选路径字符串 | 未设置 | 只读挂载的服务产品 JSON 规则，随进程启动加载。[规则包说明](SERVICE_PRODUCT_RULES.md) |
 | `NM__MAXMIND__DIRECTORY` | 路径字符串 | `/var/lib/network-mapping/maxmind` | 可选 MMDB 数据目录；缺失时相关 IP 情报字段为空 |
 | `NM__SCANNER_DIAGNOSTICS__DIRECTORY` | 路径字符串 | `/var/lib/network-mapping/scanner-diagnostics` | 可写诊断存储；持有独占目录锁，部署限制见[诊断指南](SCANNER_DIAGNOSTICS.md) |
@@ -212,6 +211,18 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 | `NM__PWD_HASH__M` | 整数，MiB | `64` | Argon2id 内存参数，代码换算为 KiB；需满足 Argon2 参数约束 |
 | `NM__PWD_HASH__T` | 整数 | `2` | Argon2id 迭代次数，需满足 Argon2 参数约束 |
 | `NM__PWD_HASH__P` | 整数 | `2` | Argon2id 并行度，需满足 Argon2 参数约束 |
+
+### 前端部署
+
+| 环境变量 | 类型 | 容器默认值 | 作用与约束 |
+| --- | --- | --- | --- |
+| `NM__FRONTEND__DIRECTORY` | 路径字符串 | `/opt/network-mapping/frontend/dist` | 一体部署使用的前端目录 |
+| `NM__FRONTEND__MODE` | 枚举字符串 | 数据库初始值 `bundled` | `bundled` 或 `external` |
+| `NM__FRONTEND__API_ORIGIN` | HTTPS origin 或空字符串 | 数据库初始值为空 | 空值使用同源，外置模式填入 HTTPS origin 时启用浏览器直连 |
+| `NM__FRONTEND__WEB_ORIGIN` | HTTPS origin 或空字符串 | 数据库初始值为空 | 直连时为必填的前端 origin |
+| `NM__FRONTEND__ALLOWED_ORIGINS` | JSON 字符串数组 | 数据库初始值 `[]` | 额外同站点 HTTPS 前端 origin |
+
+这四个部署字段可分别省略以继承 Web/CLI 保存的数据库值。更改后重新创建容器。见[配置和恢复流程](FRONTEND_DEPLOYMENT.md#管理及恢复)。
 
 ### 旧版 pgBackRest 桥接参数
 

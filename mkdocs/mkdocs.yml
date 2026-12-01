@@ -44,6 +44,7 @@ nav:
   - 配套发布与升级: RELEASING.md
   - 入门部署:
       - 部署选型与原生安装: DEPLOYMENT.md
+      - 前端部署: FRONTEND_DEPLOYMENT.md
       - Docker 部署: DOCKER.md
       - Docker 配置参考: DOCKER_CONFIGURATION.md
       - 启动配置检查: CONFIG_CHECK.md

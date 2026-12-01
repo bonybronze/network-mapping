@@ -4,6 +4,7 @@ use actix_web::web;
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
     crate::readiness::configure(cfg);
+    crate::frontend_deployment::configure(cfg);
     crate::open_api::configure(cfg);
     crate::notification::configure(cfg);
     crate::target_monitor::configure(cfg);

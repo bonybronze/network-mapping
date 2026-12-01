@@ -79,6 +79,13 @@ pub async fn not_found(
         }));
     }
 
+    if req
+        .app_data::<web::Data<crate::frontend_deployment::Deployment>>()
+        .is_some_and(|deployment| !deployment.active.bundled())
+    {
+        return HttpResponse::NotFound().finish();
+    }
+
     let error_info = FrontEndErrorInfo {
         status_code: 404,
         error_title: "NotFound",
