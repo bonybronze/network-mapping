@@ -57,6 +57,42 @@ fn sni(response: &Value) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
+fn matches_origin(url: &Url, origin: &Url) -> bool {
+    url.username().is_empty() && url.password().is_none() && url.origin() == origin.origin()
+}
+
+fn page_favicon(evidence: &[Value], page: &Url, landing_index: Option<usize>) -> Option<String> {
+    let valid_assets = |candidate: &Value| {
+        candidate["module"] == "web_assets"
+            && candidate["status"] == "success"
+            && candidate["truncated"] != true
+    };
+    let result = match landing_index {
+        Some(index) => evidence.get(index)?.get("result")?,
+        None => {
+            let mut matching = evidence.iter().take(64).filter(|item| {
+                valid_assets(item)
+                    && item["result"]["landing"].is_null()
+                    && item["result"]["favicon"]["url"]
+                        .as_str()
+                        .and_then(parse_url)
+                        .is_some_and(|url| matches_origin(&url, page))
+            });
+            let item = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            &item["result"]
+        }
+    };
+    let favicon = result.get("favicon")?;
+    let url = parse_url(favicon["url"].as_str()?)?;
+    if !matches_origin(&url, page) {
+        return None;
+    }
+    crate::web_assets::favicon_md5(favicon)
+}
+
 fn same_origin_landing<'a>(
     evidence: &'a [Value],
     response: &Value,
@@ -127,7 +163,7 @@ pub(super) fn candidate(
 ) -> (Vec<Product>, bool) {
     let item = &evidence[index];
     let code = response["status_code"].as_u64();
-    let (page, probe, field_path) = if item["truncated"] == true {
+    let (page, probe, field_path, landing_index) = if item["truncated"] == true {
         return (Vec::new(), true);
     } else if code.is_some_and(|code| (300..400).contains(&code)) {
         let Some((index, landing)) = same_origin_landing(evidence, response, module) else {
@@ -137,6 +173,7 @@ pub(super) fn candidate(
             landing,
             "web_assets",
             format!("/evidence/{index}/result/landing/body"),
+            Some(index),
         )
     } else {
         if code != Some(200) || item["status"] != "success" {
@@ -154,6 +191,7 @@ pub(super) fn candidate(
             response,
             module,
             format!("/evidence/{index}/result{path}/body"),
+            None,
         )
     };
     let Some(body) = page["body"].as_str().filter(|body| {
@@ -168,13 +206,43 @@ pub(super) fn candidate(
             .pointer("/request/host")
             .or_else(|| response.pointer("/request/url/host"))
             .and_then(Value::as_str),
-        sni: if probe == "https" {
+        sni: if module == "https" {
             sni(response)
         } else {
             None
         },
     };
-    (rules.http_products(body, &context), false)
+    let landing_url = if probe == "web_assets" {
+        page["url"].as_str().and_then(parse_url)
+    } else {
+        None
+    };
+    let page_url = landing_url.clone().or_else(|| {
+        root_request_url(response).filter(|url| {
+            url.scheme() == module
+                && sni(response).is_none_or(|name| {
+                    url.host_str()
+                        .is_some_and(|host| host.eq_ignore_ascii_case(name))
+                })
+                && response["request"]["host"].as_str().is_none_or(|host| {
+                    parse_url(&format!("{module}://{host}/")).is_some_and(|host_url| {
+                        host_url.path() == "/" && matches_origin(&host_url, url)
+                    })
+                })
+        })
+    });
+    let favicon_md5 = page_url
+        .as_ref()
+        .and_then(|url| page_favicon(evidence, url, landing_index));
+    (
+        rules.http_products(
+            body,
+            landing_url.as_ref().map(Url::path),
+            favicon_md5.as_deref(),
+            &context,
+        ),
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -200,6 +268,42 @@ mod tests {
         json!({"schema_version":2,"evidence":[{"module":"http","status":"success","result":{
             "response":{"status_code":200,"headers":{"content_type":["text/html; charset=utf-8"]},"body":body}
         }}]})
+    }
+
+    #[test]
+    fn hookbot_requires_an_icon_from_the_same_page_observation() {
+        let rules = super::super::rules::default_rules();
+        let context = Context {
+            probe: "https",
+            field_path: "/evidence/0/result/response/body",
+            http_host: Some("panel.example"),
+            sni: Some("panel.example"),
+        };
+        let icon = "5d17fbecdbd631b16214c7d7d0d71ff9";
+        let body = "<title>HOOKBOT PANEL</title>";
+        let hit = rules.http_products(body, None, Some(icon), &context);
+        assert_eq!(hit[0].evidence[0].rule_id, "hookbot_management_html_icon");
+        assert!(rules.http_products(body, None, None, &context).is_empty());
+        assert!(
+            rules
+                .http_products("<title>Site</title>", None, Some(icon), &context)
+                .is_empty()
+        );
+
+        let page = Url::parse("https://panel.example/login").unwrap();
+        let assets = json!({"module":"web_assets","status":"success","result":{
+            "favicon":{"url":"https://panel.example/favicon.ico", "data_base64":"YWJj"}
+        }});
+        assert_eq!(
+            page_favicon(std::slice::from_ref(&assets), &page, None).as_deref(),
+            Some("900150983cd24fb0d6963f7d28e17f72")
+        );
+        let another = Url::parse("https://other.example/").unwrap();
+        assert!(page_favicon(std::slice::from_ref(&assets), &another, None).is_none());
+        let mut redirected = assets.clone();
+        redirected["result"]["landing"] = json!({"url":"https://panel.example/other-panel"});
+        assert!(page_favicon(&[redirected, assets.clone()], &page, Some(1)).is_some());
+        assert!(page_favicon(&[assets.clone(), assets], &page, None).is_none());
     }
 
     #[test]

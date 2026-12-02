@@ -2075,6 +2075,93 @@ fn xmrig_projection_distinguishes_attempts_and_host_scoped_confirmations() {
 
 #[tokio::test]
 #[ignore = "requires real ES via STORAGE_TEST_CONFIG_PATH or OS_TEST_ELASTICSEARCH_URL"]
+async fn live_elasticsearch_jarm_search_tracks_the_selected_service_observation() {
+    let service = ElasticsearchService::new(live_test_elasticsearch_config()).unwrap();
+    let index = format!("nm-test-jarm-{}", Uuid::new_v4().simple());
+    service
+        .send_json_request(
+            ElasticsearchOperation::IndexAdmin,
+            Method::PUT,
+            &format!("/{index}"),
+            |request| request.json(&scan_endpoint_index_definition(0)),
+        )
+        .await
+        .unwrap();
+    let context = dns_test_context();
+    let fingerprint = "28d28d28d00028d00043d28d28d43d47390d982d099a542ccbc90628951062";
+    let observation = json!({"kind":"service", "ip_address":"192.0.2.1", "port":443,
+        "protocol":"tcp", "service":"tls", "observation_key":"service",
+        "data":{"schema_version":2, "evidence":[{"module":"tls","status":"success",
+            "result":{"handshake_log":{"server_certificates":{"certificate":{"parsed":{
+                "subject_dn":"CN=multiplayer", "issuer_dn":"CN=operators",
+                "signature":{"self_signed":false,"signature_algorithm":{"name":"ECDSA-SHA256"}}
+            }}}}}
+        }]}
+    });
+    let mut with_fingerprint = observation.clone();
+    with_fingerprint["data"]["evidence"].as_array_mut().unwrap().push(json!({
+        "module":"jarm","status":"success","result":{
+            "profile":"salesforce-jarm","active_probe":true,"expected_probes":10,
+            "attempted_probes":10,"completed_probes":10,"probe_statuses":vec!["server_hello";10],
+            "fingerprint":fingerprint,"sni":"inventory.example"
+        }
+    }));
+    let port = json!({"kind":"port","ip_address":"192.0.2.1","port":443,"protocol":"tcp",
+        "observation_key":"port"});
+    let query = format!("jarm = {fingerprint} AND product = sliver");
+    let crate::handlers::search_dsl::ElasticsearchCompilation::Supported(filter) =
+        crate::handlers::search_dsl::parse_and_compile_elasticsearch(&query).unwrap()
+    else {
+        panic!("expected a scoped endpoint filter");
+    };
+    let check = async {
+        for (raw, at, should_match) in [
+            (&with_fingerprint, 1000, true),
+            (&port, 2000, true),
+            (&observation, 3000, false),
+            (&with_fingerprint, 2500, false),
+            (&with_fingerprint, 4000, true),
+        ] {
+            let document = endpoint_projection_document(&context, raw, at);
+            let mut bulk = String::new();
+            append_projection_update(&mut bulk, &index, "endpoint", &document)?;
+            let write = service
+                .send_bulk_with_retry("/_bulk?refresh=true", &bulk, false)
+                .await?;
+            if write["errors"] != false {
+                return Err(format!("JARM projection write failed: {write}"));
+            }
+            let response = service
+                .send_json_request(
+                    ElasticsearchOperation::ScanQuery,
+                    Method::POST,
+                    &format!("/{index}/_search"),
+                    |request| request.json(&json!({"query":filter})),
+                )
+                .await?;
+            if response["hits"]["total"]["value"] != u64::from(should_match) {
+                return Err(format!(
+                    "JARM search mismatch for observation at {at}: {response}"
+                ));
+            }
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    let cleanup = service
+        .send_json_request(
+            ElasticsearchOperation::IndexAdmin,
+            Method::DELETE,
+            &format!("/{index}"),
+            |request| request,
+        )
+        .await;
+    check.unwrap();
+    cleanup.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires real ES via STORAGE_TEST_CONFIG_PATH or OS_TEST_ELASTICSEARCH_URL"]
 async fn live_elasticsearch_xmrig_retains_history_and_merges_confirmations_out_of_order() {
     let service = ElasticsearchService::new(live_test_elasticsearch_config()).unwrap();
     let index = format!("nm-test-xmrig-{}", Uuid::new_v4().simple());

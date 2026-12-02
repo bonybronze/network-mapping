@@ -152,6 +152,24 @@ fn passive_from_body(data: &Value) -> WebAssets {
     assets
 }
 
+fn decode_favicon(favicon: &Value) -> Option<(FaviconStored, Vec<u8>)> {
+    let stored: FaviconStored = serde_json::from_value(favicon.clone()).ok()?;
+    if stored.data_base64.is_empty()
+        || stored.data_base64.len() > MAX_FAVICON_DECODE_BYTES * 4 / 3 + 4
+    {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&stored.data_base64)
+        .ok()?;
+    (!bytes.is_empty() && bytes.len() <= MAX_FAVICON_DECODE_BYTES).then_some((stored, bytes))
+}
+
+pub(crate) fn favicon_md5(favicon: &Value) -> Option<String> {
+    let (_, bytes) = decode_favicon(favicon)?;
+    Some(md5_hex(&bytes))
+}
+
 pub(crate) fn extract(data: Option<&Value>) -> WebAssets {
     let Some(data) = data else {
         return WebAssets::default();
@@ -161,17 +179,11 @@ pub(crate) fn extract(data: Option<&Value>) -> WebAssets {
     };
     let mut assets = WebAssets::default();
     if let Some(favicon) = result.get("favicon").filter(|value| value.is_object()) {
-        let stored: FaviconStored = serde_json::from_value(favicon.clone()).unwrap_or_default();
         assets.favicon_url = favicon
             .get("url")
             .and_then(Value::as_str)
             .map(|url| bounded_text(url, MAX_URL_CHARS));
-        if !stored.data_base64.is_empty()
-            && stored.data_base64.len() <= MAX_FAVICON_DECODE_BYTES * 4 / 3 + 4
-            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&stored.data_base64)
-            && !bytes.is_empty()
-            && bytes.len() <= MAX_FAVICON_DECODE_BYTES
-        {
+        if let Some((stored, bytes)) = decode_favicon(favicon) {
             assets.icon_md5 = Some(md5_hex(&bytes));
             assets.favicon = Some(FaviconStored {
                 size: bytes.len(),

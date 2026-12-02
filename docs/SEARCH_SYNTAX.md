@@ -798,8 +798,25 @@ Web 技术目录现支持 `tech = minio`、`tech = s3`、`tech = gitlab` 和 `te
 ```text
 service = https AND product = cobalt_strike
 product IN (sliver, qakbot)
+product IN (bitrat, quasarrat, orcusrat, venomrat_branch)
+product IN (fennec_rat, chaos_rat)
+product = supershell
+product IN (poshc2, caldera, hookbot, adaptixc2)
+product IN (deimosc2, brute_ratel, covenant, nimplant, merlin)
 product IN (mythic, empire)
 product = "xmrig@6.24.0"
 ```
 
 当前产品范围、候选含义、API 字段与存量数据进入搜索的方法见[服务产品识别](SERVICE_PROTOCOLS.md#服务产品识别)。
+
+### JARM 指纹
+
+`jarm` 匹配端点投影中成功取得的完整 62 位十六进制指纹，接受大小写输入。支持 `=`、`!=`、`IN`、`NOT IN` 和 `EXISTS(jarm)`。否定条件只匹配持有有效指纹的端点。下面的完整值为 Sliver mTLS 的公开参考样本。
+
+```text
+jarm = "28d28d28d00028d00043d28d28d43d47390d982d099a542ccbc90628951062"
+EXISTS(jarm)
+has_endpoint(product = sliver AND jarm = "28d28d28d00028d00043d28d28d43d47390d982d099a542ccbc90628951062")
+```
+
+单独命中表示 TLS 指纹相同。端点投影从该次产品观察取得指纹，更新的服务观测没有有效指纹时当前搜索不返回旧值。存量有效指纹可通过[重建端点投影](SERVICE_PROTOCOLS.md#存储升级与回滚)进入搜索。

@@ -74,7 +74,7 @@ pub struct JarmRuntimeConfig {
 impl Default for JarmRuntimeConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             concurrency: 4,
             probe_timeout_seconds: 3,
             max_stage_seconds: 60,
@@ -474,6 +474,32 @@ where
          WHERE scanner_id = $1 ON CONFLICT (scanner_id, revision) DO NOTHING;",
         &[&scanner_id],
     ).await?;
+    // Only a pristine initial revision is distinguishable from a saved opt-out.
+    // Update the effective configuration and its history in the same statement.
+    client
+        .execute(
+            "WITH upgraded AS (
+                 UPDATE scanner_runtime_configuration AS current_config
+                 SET document = jsonb_set(current_config.document, '{service_detection,jarm,enabled}', 'true'),
+                     revision = current_config.revision + 1, updated_at = NOW()
+                 FROM scanner_runtime_configuration_revision AS initial
+                 WHERE current_config.scanner_id = $1
+                   AND current_config.revision = 1 AND current_config.updated_by_user_id IS NULL
+                   AND current_config.document #> '{service_detection,jarm,enabled}' = 'false'::jsonb
+                   AND initial.scanner_id = current_config.scanner_id
+                   AND initial.revision = 1 AND initial.changed_by_user_id IS NULL
+                   AND initial.change_reason = 'initial defaults'
+                   AND initial.document = current_config.document
+                 RETURNING current_config.scanner_id, current_config.revision,
+                           current_config.schema_version, current_config.document
+             )
+             INSERT INTO scanner_runtime_configuration_revision
+                 (scanner_id, revision, schema_version, document, change_reason)
+             SELECT scanner_id, revision, schema_version, document, 'enable JARM for initial defaults'
+             FROM upgraded;",
+            &[&scanner_id],
+        )
+        .await?;
     Ok(())
 }
 
@@ -811,6 +837,86 @@ mod tests {
 #[cfg(test)]
 mod jarm_tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+    async fn stored_jarm_migration_changes_only_untouched_initial_defaults() {
+        let config = std::env::var("STORAGE_TEST_DATABASE_URL")
+            .unwrap()
+            .parse::<tokio_postgres::Config>()
+            .unwrap();
+        let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
+            config,
+            tokio_postgres::NoTls,
+        ))
+        .max_size(1)
+        .build()
+        .unwrap();
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "CREATE TEMP TABLE scanner_info (scanner_id text PRIMARY KEY, deleted_at timestamptz);
+                 CREATE TEMP TABLE scanner_runtime_configuration (
+                     scanner_id text PRIMARY KEY, document jsonb NOT NULL, revision bigint DEFAULT 1,
+                     schema_version int DEFAULT 1, updated_by_user_id int, updated_at timestamptz DEFAULT NOW()
+                 );
+                 CREATE TEMP TABLE scanner_runtime_configuration_revision (
+                     scanner_id text, document jsonb NOT NULL, revision bigint, schema_version int,
+                     changed_by_user_id int, change_reason text, PRIMARY KEY(scanner_id, revision)
+                 );
+                 INSERT INTO scanner_info(scanner_id) VALUES ('initial'), ('opted-out'), ('new');",
+            )
+            .await
+            .unwrap();
+        let mut config = serde_json::to_value(ScannerRuntimeConfig::default()).unwrap();
+        config["service_detection"]["jarm"]["enabled"] = Value::Bool(false);
+        client.execute(
+            "INSERT INTO scanner_runtime_configuration(scanner_id, document, revision, updated_by_user_id)
+             VALUES ('initial', $1, 1, NULL), ('opted-out', $1, 2, 9);", &[&config]
+        ).await.unwrap();
+        client
+            .execute(
+                "INSERT INTO scanner_runtime_configuration_revision
+             (scanner_id, document, revision, schema_version, changed_by_user_id, change_reason)
+             VALUES ('initial', $1, 1, 1, NULL, 'initial defaults'),
+                    ('opted-out', $1, 1, 1, NULL, 'initial defaults'),
+                    ('opted-out', $1, 2, 1, 9, 'disabled by operator');",
+                &[&config],
+            )
+            .await
+            .unwrap();
+
+        let initial = load_configuration(&client, "initial")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(initial.document.service_detection.jarm.enabled);
+        assert_eq!(initial.revision, 2);
+        let observed = load_configuration(&client, "initial")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.revision, initial.revision);
+        let reason: String = client
+            .query_one(
+                "SELECT change_reason FROM scanner_runtime_configuration_revision
+             WHERE scanner_id = 'initial' AND revision = 2",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(reason, "enable JARM for initial defaults");
+        let opted_out = load_configuration(&client, "opted-out")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!opted_out.document.service_detection.jarm.enabled);
+        assert_eq!(opted_out.revision, 2);
+        let fresh = load_configuration(&client, "new").await.unwrap().unwrap();
+        assert!(fresh.document.service_detection.jarm.enabled);
+        assert_eq!(fresh.revision, 1);
+    }
+
     #[test]
     fn web_request_round_trips_jarm_bounds_and_expected_revision() {
         let mut document = serde_json::to_value(ScannerRuntimeConfig::default()).unwrap();
@@ -829,14 +935,14 @@ mod jarm_tests {
         );
     }
     #[test]
-    fn legacy_documents_cannot_implicitly_enable_jarm_and_bounds_are_validated() {
+    fn legacy_documents_use_jarm_defaults_and_bounds_are_validated() {
         let mut document = serde_json::to_value(ScannerRuntimeConfig::default()).unwrap();
         document["service_detection"]
             .as_object_mut()
             .unwrap()
             .remove("jarm");
         let mut config: ScannerRuntimeConfig = serde_json::from_value(document).unwrap();
-        assert!(!config.service_detection.jarm.enabled);
+        assert!(config.service_detection.jarm.enabled);
         config.validate().unwrap();
         config.service_detection.jarm.concurrency = 0;
         assert!(config.validate().is_err());

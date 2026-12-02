@@ -4,6 +4,18 @@
 
 ## 未发布
 
+- **NimPlant 管理页** 修复标题大小写导致的漏报，继续要求同源双 favicon 和 Next.js 页面结构。
+
+- **自定义 JARM 规则** 外部产品规则包可加载独立的 `jarm_rules`，按完整指纹显示线索，还可为同一观测和 SNI 下的已有 C2 候选追加佐证。JARM 采集和匹配状态独立于证书与管理页判定。[规则配置和回放](SERVICE_PRODUCT_RULES.md#自定义-jarm-规则)
+
+- **C2 与 JARM** 内置规则 v11 补充 12 条证书、管理页及组合规则，JARM 参考样本从 4 个扩到 14 个。新增 `jarm` 精确检索和 `EXISTS(jarm)`，同端点可与 `product` 组合。新配置默认启用，未改动的初始远端配置在读取时升级并记录修订。[规则与覆盖范围](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则) · [JARM 配置与回填](SERVICE_PROTOCOLS.md#检测方式与-jarm-主动采集)
+
+- **服务产品规则 v11** 新增 AsyncRAT 2105 年到期证书样本和 Supershell 管理端候选。Supershell 需要同源落地页的标题和登录路径同时匹配。JARM 参考库新增 TrickBot 和 Metasploit 历史样本，命中在观测中显示来源。增加 14 条回放样本，涵盖证书变体、跨源跳转、JARM 佐证及独立样本命中。[识别和回放说明](SERVICE_PROTOCOLS.md#supershell-管理端)
+
+- **服务产品规则 v10** 按已记录的 TLS 叶证书摘要识别 Fennec RAT 候选，按同一响应中的登录页结构识别 CHAOS RAT 管理端。新增 9 条规则回放样本。Cobalt Strike 和 AsyncRAT／DcRAT 已有证书候选可附同一观测、同一 SNI 的完整 JARM 历史样本作为佐证。[新增候选和 JARM 使用条件](SERVICE_PROTOCOLS.md#fennec-rat-与-chaos-rat)
+
+- **服务产品规则 v9** 新增 BitRAT、QuasarRAT、OrcusRAT 和 VenomRAT 分支的疑似候选。规则复用已保存的 TLS／HTTPS 叶证书，要求完整主体、颁发者和自签名状态同时匹配。增加 13 条回放样本，覆盖证书缺失字段、跨响应、证书链和重定向归属。存量搜索结果可通过端点投影重建更新。[判定范围和产品 ID](SERVICE_PROTOCOLS.md#rat-默认证书)
+
 - **前端分离部署** 一体部署仍为默认，新增前端服务器转发和同站点 HTTPS 浏览器直连。管理员可在 Web 或 `frontend` CLI 管理配置修订，TOML 和环境变量支持启动覆盖。Docker 可单独构建后端镜像。[部署与恢复步骤](FRONTEND_DEPLOYMENT.md)
 
 - **Docker 备份管理** Docker 服务端停用应用内 pgBackRest 管理，包括备份汇总、任务查询、手动备份和 WAL 检查。容器启动跳过备份任务恢复更新。原先使用自定义容器备份桥接的部署需先把备份任务迁到应用容器外。[迁移与备份](DOCKER.md#docker-备份)

@@ -36,9 +36,13 @@ enum Field {
     IssuerDn,
     SelfSigned,
     SignatureAlgorithm,
+    FingerprintSha1,
     FingerprintSha256,
     ValidityEnd,
     Title,
+    LandingPath,
+    DirectResponse,
+    FaviconMd5,
     Element,
     ElementText,
     ElementAttribute,
@@ -102,7 +106,11 @@ impl Truth {
 
 pub(super) enum Input<'a> {
     Tls(&'a Value),
-    Http(&'a Html),
+    Http {
+        page: &'a Html,
+        landing_path: Option<&'a str>,
+        favicon_md5: Option<&'a str>,
+    },
 }
 
 struct Fact {
@@ -221,13 +229,19 @@ impl Field {
     fn is_http(self) -> bool {
         matches!(
             self,
-            Self::Title | Self::Element | Self::ElementText | Self::ElementAttribute
+            Self::Title
+                | Self::LandingPath
+                | Self::DirectResponse
+                | Self::FaviconMd5
+                | Self::Element
+                | Self::ElementText
+                | Self::ElementAttribute
         )
     }
 
     fn accepts(self, scalar: &Scalar) -> bool {
         match self {
-            Self::SelfSigned => matches!(scalar, Scalar::Bool(_)),
+            Self::SelfSigned | Self::DirectResponse => matches!(scalar, Scalar::Bool(_)),
             Self::Element => false,
             _ => matches!(scalar, Scalar::Text(text) if short_text(text, 1024)),
         }
@@ -239,9 +253,13 @@ impl Field {
             Self::IssuerDn => "issuer_dn",
             Self::SelfSigned => "self_signed",
             Self::SignatureAlgorithm => "signature_algorithm",
+            Self::FingerprintSha1 => "fingerprint_sha1",
             Self::FingerprintSha256 => "fingerprint_sha256",
             Self::ValidityEnd => "validity_end",
             Self::Title => "title",
+            Self::LandingPath => "landing_path",
+            Self::DirectResponse => "direct_response",
+            Self::FaviconMd5 => "favicon_md5",
             Self::Element => "element",
             Self::ElementText => "element_text",
             Self::ElementAttribute => "element_attribute",
@@ -358,7 +376,7 @@ impl Test {
     }
 
     fn evaluate(&self, input: &Input<'_>, details: &mut Vec<(String, String)>) -> Truth {
-        if let Input::Http(page) = input
+        if let Input::Http { page, .. } = input
             && let Some(selector) = &self.selector
         {
             if self.field == Field::Element {
@@ -409,7 +427,20 @@ impl Test {
         }
         let fact = match input {
             Input::Tls(leaf) => tls_fact(self.field, leaf),
-            Input::Http(page) => {
+            Input::Http { landing_path, .. } if self.field == Field::LandingPath => {
+                landing_path.map(Fact::text)
+            }
+            Input::Http { landing_path, .. } if self.field == Field::DirectResponse => {
+                let direct = landing_path.is_none();
+                Some(Fact {
+                    value: Scalar::Bool(direct),
+                    excerpt: direct.to_string(),
+                })
+            }
+            Input::Http { favicon_md5, .. } if self.field == Field::FaviconMd5 => {
+                favicon_md5.map(Fact::text)
+            }
+            Input::Http { page, .. } => {
                 let mut titles = page.select(&TITLE);
                 titles
                     .next()
@@ -457,9 +488,14 @@ fn tls_fact(field: Field, leaf: &Value) -> Option<Fact> {
                 excerpt: bounded(raw),
             });
         }
-        Field::FingerprintSha256 => {
-            let raw = leaf["fingerprint_sha256"].as_str().filter(|text| {
-                text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+        Field::FingerprintSha1 | Field::FingerprintSha256 => {
+            let length = if field == Field::FingerprintSha1 {
+                40
+            } else {
+                64
+            };
+            let raw = leaf[field.key()].as_str().filter(|text| {
+                text.len() == length && text.bytes().all(|byte| byte.is_ascii_hexdigit())
             })?;
             return Some(Fact::text(&raw.to_ascii_lowercase()));
         }
