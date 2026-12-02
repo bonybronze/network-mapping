@@ -382,6 +382,10 @@ impl ElasticsearchService {
         for (i, target) in targets.iter().enumerate() {
             let source = &target["_source"];
             let reference = &source["service_observation_ref"];
+            if reference["observed_at"] != source["service_observed_at_ms"] {
+                legacy.push(i);
+                continue;
+            }
             if let Some(id) = reference["id"].as_str() {
                 if let Some(index) = reference["index"].as_str() {
                     if !index
@@ -599,12 +603,20 @@ mod tests {
             let mut body=String::new();
             for i in 0..count {
                 let raw=json!({"kind":"service","user_id":1,"ip_address":"192.0.2.1","port":443,"protocol":"tcp","observed_at":1000+i,"data":{"schema_version":2,"evidence":[{"module":"tls","status":"success","result":{"handshake_log":{"server_certificates":{"certificate":{"parsed":{"fingerprint_sha256":"87f2085c32b6a2cc709b365f55873e207a9caa10bffecf2fd16d3cf9d94d390c"}}}}}}]}});
-                let reference=if i==0 {json!({"id":format!("obs-{i}"),"observed_at":1000+i})}else{json!({"id":format!("obs-{i}"),"index":raw_index,"observed_at":1000+i})};
+                let reference=match i {
+                    0 => json!({"id":format!("obs-{i}"),"observed_at":1000+i}),
+                    // Legacy enrichment could leave a reference to another service time.
+                    1 => json!({"id":"obs-0","index":raw_index,"observed_at":1000}),
+                    2 => json!({"id":"obs-0","observed_at":1000}),
+                    3 => json!({"id":"obs-0","index":raw_index}),
+                    4 => Value::Null,
+                    _ => json!({"id":format!("obs-{i}"),"index":raw_index,"observed_at":1000+i}),
+                };
                 let target=json!({"user_id":1,"ip":"192.0.2.1","port":443,"protocol":"tcp","service":"https","service_observed_at_ms":1000+i,"service_observation_ref":reference,"products":[],"product_identification":{"ruleset_revision":6,"evaluator_revision":7}});
                 for (index,id,value) in [(&raw_index,format!("obs-{i}"),&raw),(current,format!("target-{i}"),&target)] {
                     body.push_str(&json!({"index":{"_index":index,"_id":id}}).to_string());body.push('\n');body.push_str(&value.to_string());body.push('\n');
                 }
-                if i==0 {body.push_str(&json!({"index":{"_index":history,"_id":"history-one"}}).to_string());body.push('\n');body.push_str(&target.to_string());body.push('\n');}
+                if i==1 {body.push_str(&json!({"index":{"_index":history,"_id":"history-one"}}).to_string());body.push('\n');body.push_str(&target.to_string());body.push('\n');}
                 if i%256==255 {let response=service.send_bulk_with_retry("/_bulk",&body,false).await?;if response["errors"]!=false{return Err(format!("seed bulk failed: {response}"));}body.clear();}
             }
             service.send_json_request(ElasticsearchOperation::IndexAdmin,Method::POST,&format!("/{current},{history},{raw_index}/_refresh"),|r|r).await?;
@@ -627,7 +639,7 @@ mod tests {
             let history_doc=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,&format!("/{history}/_doc/history-one"),|r|r).await?;
             assert_eq!(history_doc["_source"]["products"][0]["id"],"cobalt_strike");
             assert_eq!(history_doc["_source"]["product_rules_stamp"],snapshot.stamp.key());
-            let missing=json!({"_source":{"service_observation_ref":{"id":"deleted","index":format!("{prefix}-raw-deleted")}}});
+            let missing=json!({"_source":{"service_observed_at_ms":1000,"service_observation_ref":{"id":"deleted","index":format!("{prefix}-raw-deleted"),"observed_at":1000}}});
             assert!(service.product_evidence_batch(&[missing]).await?[0].is_none());
             Ok::<_,String>(())
         }.await;
