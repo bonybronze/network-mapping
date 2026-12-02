@@ -31,7 +31,8 @@ templates_directory = "templates/**/*.html"
 templates_name = "error.html"
 
 [product_rules]
-# 空字符串使用内置规则；相对路径以本配置文件所在目录为基准。
+# 仅首次导入：空字符串使用默认包；初始化后加载数据库已发布版本。
+# 相对路径以本配置文件所在目录为基准。
 file = ""
 
 [frontend]

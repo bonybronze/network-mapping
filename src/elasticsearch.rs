@@ -13,6 +13,7 @@ use tokio::sync::{Notify, Semaphore};
 
 mod domain_discovery;
 mod os_detection;
+mod product_rules;
 mod projection;
 mod search_statistics;
 mod search_values;
@@ -3532,6 +3533,10 @@ pub async fn run_worker(service: ElasticsearchService, pool: Pool) {
 
         if let Err(message) = service.process_web_detection_outbox(&pool).await {
             warn!(event = "WebDetectionWorkerError", error_message = %message, retryable = true);
+        }
+
+        if let Err(message) = service.process_product_rule_backfill(&pool).await {
+            warn!(event="ProductRuleBackfillFailed", %message, retryable=true);
         }
 
         let event = match claim_ip_event(&pool).await {

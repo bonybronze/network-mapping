@@ -82,8 +82,17 @@ fn invalid(message: String) -> io::Error {
 
 fn replay(path: &Path, pack: &rules::RuleSet) -> io::Result<(Vec<Value>, usize)> {
     let bytes = rules::read_limited(path, 16 * 1024 * 1024)?;
-    let fixtures: Vec<Fixture> = serde_json::from_slice(&bytes)
-        .map_err(|error| invalid(format!("{}: {error}", path.display())))?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
+    replay_value(value, pack)
+}
+
+pub(super) fn replay_value(value: Value, pack: &rules::RuleSet) -> io::Result<(Vec<Value>, usize)> {
+    let path = Path::new("fixtures");
+    let fixtures: Vec<Fixture> =
+        serde_json::from_value(value).map_err(|e| invalid(e.to_string()))?;
+    if fixtures.len() > 256 {
+        return Err(invalid("最多允许 256 条回放样本".into()));
+    }
     if fixtures.is_empty() {
         return Err(invalid(format!("{}: 样本数组不能为空", path.display())));
     }

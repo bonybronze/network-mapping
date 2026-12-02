@@ -58,7 +58,7 @@ impl ElasticsearchService {
     /// the same user's endpoint and service time. Ignore content equality:
     /// rejecting more old matches is preferable to installing the wrong ref.
     #[allow(clippy::too_many_arguments)]
-    async fn web_legacy_evidence_is_unique(
+    pub(super) async fn web_legacy_evidence_is_unique(
         &self,
         user_id: i32,
         ip: &str,

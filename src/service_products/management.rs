@@ -1,0 +1,584 @@
+//! One persistent library: bootstrap, optimistic drafts, immutable publications and reload.
+use super::{rules, rules_cli};
+use crate::{
+    admin::UserBaseI,
+    audit::{self, AuditContext, AuditEvent},
+};
+use actix_web::{HttpRequest, HttpResponse, ResponseError, http::StatusCode, web};
+use deadpool_postgres::Pool;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{fmt, path::Path, sync::Arc, time::Duration};
+
+type Result<T> = std::result::Result<T, Error>;
+#[derive(Debug)]
+struct Error(StatusCode, String);
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for Error {}
+impl ResponseError for Error {
+    fn status_code(&self) -> StatusCode {
+        self.0
+    }
+    fn error_response(&self) -> HttpResponse {
+        HttpResponse::build(self.0).json(json!({"success":false,"message":self.1}))
+    }
+}
+impl From<tokio_postgres::Error> for Error {
+    fn from(e: tokio_postgres::Error) -> Self {
+        internal(e)
+    }
+}
+impl From<deadpool_postgres::PoolError> for Error {
+    fn from(e: deadpool_postgres::PoolError) -> Self {
+        internal(e)
+    }
+}
+fn internal(e: impl fmt::Display) -> Error {
+    tracing::error!(event="ProductRuleStorageError", error=%e);
+    Error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "规则库操作失败，请稍后重试".into(),
+    )
+}
+fn invalid(e: impl fmt::Display) -> Error {
+    Error(StatusCode::BAD_REQUEST, e.to_string())
+}
+fn conflict() -> Error {
+    Error(
+        StatusCode::CONFLICT,
+        "规则库已更新，请下载当前修改后重新加载".into(),
+    )
+}
+fn admin(user: &UserBaseI) -> Result<()> {
+    if user.role == 1 {
+        Ok(())
+    } else {
+        Err(Error(
+            StatusCode::FORBIDDEN,
+            "仅管理员可以管理识别规则".into(),
+        ))
+    }
+}
+fn document(bytes: &[u8]) -> Result<(String, rules::RuleSet)> {
+    let value = rules::normalize(bytes).map_err(invalid)?;
+    let text = serde_json::to_string_pretty(&value).map_err(invalid)?;
+    let rules = rules::RuleSet::compile(text.as_bytes()).map_err(invalid)?;
+    Ok((text, rules))
+}
+fn reason(value: &str) -> Result<()> {
+    if value.len() > 1000 || value.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(invalid("变更说明超长或含无效字符"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn initialize(pool: &Pool, path: Option<&Path>) -> std::io::Result<()> {
+    initialize_inner(pool, path)
+        .await
+        .map_err(std::io::Error::other)
+}
+async fn initialize_inner(pool: &Pool, path: Option<&Path>) -> Result<()> {
+    let mut connection = pool.get().await?;
+    let tx = connection.transaction().await?;
+    tx.batch_execute("SET LOCAL lock_timeout='30s'").await?;
+    tx.query_one("SELECT pg_advisory_xact_lock(734290112)", &[])
+        .await?;
+    tx.batch_execute(include_str!(
+        "../../source/database/migrate_product_rules.sql"
+    ))
+    .await?;
+    if tx
+        .query_opt(
+            "SELECT active_revision FROM product_rule_library WHERE singleton",
+            &[],
+        )
+        .await?
+        .is_none()
+    {
+        let bytes = match path {
+            Some(p) => rules::read_limited(p, rules::MAX_FILE_BYTES).map_err(invalid)?,
+            None => rules::BUILTIN.to_vec(),
+        };
+        let (text, compiled) = document(&bytes)?;
+        let revision = i32::try_from(compiled.stamp.revision).map_err(invalid)?;
+        tx.execute("INSERT INTO product_rule_version(revision,document,sha256,author,reason) VALUES($1,$2,$3,'startup','首次导入')", &[&revision,&text,&compiled.stamp.sha256]).await?;
+        tx.execute(
+            "INSERT INTO product_rule_library(singleton,active_revision,draft) VALUES(TRUE,$1,$2)",
+            &[&revision, &text],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO product_rule_backfill(revision) VALUES($1)",
+            &[&revision],
+        )
+        .await?;
+    } else if path.is_some() {
+        tracing::info!(
+            event = "ProductRuleSeedSkipped",
+            "规则库已初始化，启动文件不覆盖 Web 修改"
+        );
+    }
+    tx.commit().await?;
+    drop(connection);
+    refresh(pool).await?;
+    Ok(())
+}
+async fn refresh(pool: &Pool) -> Result<()> {
+    let row = pool.get().await?.query_one("SELECT v.revision,v.document,v.sha256 FROM product_rule_library l JOIN product_rule_version v ON v.revision=l.active_revision WHERE l.singleton", &[]).await?;
+    let revision: i32 = row.get("revision");
+    let sha: String = row.get("sha256");
+    let active = rules::active();
+    if active.stamp.revision != revision as u32 || active.stamp.sha256 != sha {
+        let text: String = row.get("document");
+        let compiled = rules::RuleSet::compile(text.as_bytes()).map_err(invalid)?;
+        if compiled.stamp.revision != revision as u32 || compiled.stamp.sha256 != sha {
+            return Err(internal("published rule stamp mismatch"));
+        }
+        rules::install(Arc::new(compiled));
+        tracing::info!(event="ProductRulesLoaded", source="database", revision, sha256=%sha, "识别规则已加载");
+    }
+    Ok(())
+}
+pub(crate) async fn run(pool: Pool) {
+    loop {
+        if let Err(error) = refresh(&pool).await {
+            tracing::warn!(event="ProductRuleRefreshFailed", %error);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
+    cfg.service(
+        web::scope("/api/product-rules")
+            .app_data(web::JsonConfig::default().limit(2 * 1024 * 1024))
+            .route("", web::get().to(show))
+            .route("/draft", web::put().to(save))
+            .route("/validate", web::post().to(validate))
+            .route("/publish", web::post().to(publish))
+            .route("/restore/{revision}", web::post().to(restore))
+            .route("/download", web::get().to(download)),
+    );
+}
+async fn status(pool: &Pool) -> Result<Value> {
+    let connection = pool.get().await?;
+    let row = connection.query_one("SELECT l.*,v.document,v.sha256 FROM product_rule_library l JOIN product_rule_version v ON v.revision=l.active_revision WHERE l.singleton", &[]).await?;
+    let revision: i32 = row.get("active_revision");
+    let published: String = row.get("document");
+    let draft: String = row.get("draft");
+    let versions = connection.query("SELECT revision,sha256,author,reason,created_at::TEXT AS created FROM product_rule_version ORDER BY revision DESC LIMIT 100", &[]).await?.iter().map(|r| json!({"revision":r.get::<_,i32>("revision"),"sha256":r.get::<_,String>("sha256"),"author":r.get::<_,String>("author"),"reason":r.get::<_,String>("reason"),"created_at":r.get::<_,String>("created")})).collect::<Vec<_>>();
+    let backfill = connection.query_opt("SELECT processed,skipped,completed,last_error,updated_at::TEXT AS updated FROM product_rule_backfill WHERE revision=$1", &[&revision]).await?.map(|r|json!({"processed":r.get::<_,i64>("processed"),"skipped":r.get::<_,i64>("skipped"),"completed":r.get::<_,bool>("completed"),"last_error":r.get::<_,Option<String>>("last_error"),"updated_at":r.get::<_,String>("updated")}));
+    Ok(
+        json!({"revision":revision,"sha256":row.get::<_,String>("sha256"),"generation":row.get::<_,i64>("generation"),"document":serde_json::from_str::<Value>(&published).map_err(internal)?,"draft":serde_json::from_str::<Value>(&draft).map_err(internal)?,"draft_author":row.get::<_,String>("draft_author"),"draft_reason":row.get::<_,String>("draft_reason"),"versions":versions,"loaded":super::ruleset_stamp(),"backfill":backfill}),
+    )
+}
+async fn show(pool: web::Data<Pool>, user: UserBaseI) -> Result<HttpResponse> {
+    admin(&user)?;
+    Ok(HttpResponse::Ok().json(json!({"success":true,"data":status(&pool).await?})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftInput {
+    generation: i64,
+    document: String,
+    #[serde(default)]
+    reason: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishInput {
+    generation: i64,
+    #[serde(default)]
+    reason: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValidateInput {
+    document: String,
+    fixtures: Option<Value>,
+}
+async fn record(
+    tx: &deadpool_postgres::Transaction<'_>,
+    req: &HttpRequest,
+    user: &UserBaseI,
+    action: &str,
+    metadata: Value,
+) -> Result<()> {
+    let mut event = AuditEvent::user("configuration", action, "success", user)
+        .resource("setting", "product_rules");
+    event.metadata = metadata;
+    audit::write(tx, &AuditContext::from_request(req), &event)
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
+async fn save(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    input: web::Json<DraftInput>,
+) -> Result<HttpResponse> {
+    admin(&user)?;
+    reason(&input.reason)?;
+    let (text, _) = document(input.document.as_bytes())?;
+    let mut connection = pool.get().await?;
+    let tx = connection.transaction().await?;
+    let count = tx.execute("UPDATE product_rule_library SET draft=$2,generation=generation+1,draft_author=$3,draft_reason=$4,updated_at=clock_timestamp() WHERE singleton AND generation=$1", &[&input.generation,&text,&user.username,&input.reason]).await?;
+    if count != 1 {
+        return Err(conflict());
+    }
+    record(
+        &tx,
+        &req,
+        &user,
+        "product_rules.draft",
+        json!({"generation":input.generation+1}),
+    )
+    .await?;
+    tx.commit().await?;
+    drop(connection);
+    Ok(HttpResponse::Ok().json(json!({"success":true,"data":status(&pool).await?})))
+}
+async fn validate(user: UserBaseI, input: web::Json<ValidateInput>) -> Result<HttpResponse> {
+    admin(&user)?;
+    let (_, compiled) = document(input.document.as_bytes())?;
+    let replay = input
+        .fixtures
+        .as_ref()
+        .map(|f| rules_cli::replay_value(f.clone(), &compiled).map_err(invalid))
+        .transpose()?;
+    Ok(HttpResponse::Ok().json(json!({"success":true,"data":{"stamp":compiled.stamp,"rules":compiled.count(),"jarm_rules":compiled.jarm_rule_count(),"replay":replay}})))
+}
+async fn publish(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    input: web::Json<PublishInput>,
+) -> Result<HttpResponse> {
+    admin(&user)?;
+    reason(&input.reason)?;
+    let mut connection = pool.get().await?;
+    let tx = connection.transaction().await?;
+    let row = tx.query_one("SELECT active_revision,draft,generation FROM product_rule_library WHERE singleton FOR UPDATE", &[]).await?;
+    if row.get::<_, i64>("generation") != input.generation {
+        return Err(conflict());
+    }
+    let next = row
+        .get::<_, i32>("active_revision")
+        .checked_add(1)
+        .ok_or_else(|| invalid("规则版本已达上限"))?;
+    let text: String = row.get("draft");
+    let mut value = rules::normalize(text.as_bytes()).map_err(invalid)?;
+    value["ruleset_revision"] = json!(next);
+    let (text, compiled) = document(serde_json::to_string(&value).map_err(invalid)?.as_bytes())?;
+    tx.execute("INSERT INTO product_rule_version(revision,document,sha256,author,reason) VALUES($1,$2,$3,$4,$5)", &[&next,&text,&compiled.stamp.sha256,&user.username,&input.reason]).await?;
+    tx.execute("UPDATE product_rule_library SET active_revision=$1,draft=$2,generation=generation+1,draft_author=$3,draft_reason='',updated_at=clock_timestamp() WHERE singleton", &[&next,&text,&user.username]).await?;
+    tx.execute(
+        "INSERT INTO product_rule_backfill(revision) VALUES($1)",
+        &[&next],
+    )
+    .await?;
+    record(
+        &tx,
+        &req,
+        &user,
+        "product_rules.publish",
+        json!({"revision":next,"sha256":compiled.stamp.sha256,"reason":input.reason}),
+    )
+    .await?;
+    tx.commit().await?;
+    drop(connection);
+    rules::install(Arc::new(compiled));
+    Ok(HttpResponse::Ok().json(json!({"success":true,"data":status(&pool).await?})))
+}
+async fn restore(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    revision: web::Path<i32>,
+    input: web::Json<PublishInput>,
+) -> Result<HttpResponse> {
+    admin(&user)?;
+    reason(&input.reason)?;
+    let mut connection = pool.get().await?;
+    let tx = connection.transaction().await?;
+    let row = tx
+        .query_opt(
+            "SELECT document FROM product_rule_version WHERE revision=$1",
+            &[&*revision],
+        )
+        .await?
+        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "历史版本不存在".into()))?;
+    let text: String = row.get(0);
+    let (_, _) = document(text.as_bytes())?;
+    let count=tx.execute("UPDATE product_rule_library SET draft=$2,generation=generation+1,draft_author=$3,draft_reason=$4,updated_at=clock_timestamp() WHERE singleton AND generation=$1", &[&input.generation,&text,&user.username,&format!("恢复版本 {}：{}",*revision,input.reason)]).await?;
+    if count != 1 {
+        return Err(conflict());
+    }
+    record(
+        &tx,
+        &req,
+        &user,
+        "product_rules.restore_draft",
+        json!({"revision":*revision}),
+    )
+    .await?;
+    tx.commit().await?;
+    drop(connection);
+    Ok(HttpResponse::Ok().json(json!({"success":true,"data":status(&pool).await?})))
+}
+#[derive(Deserialize)]
+struct DownloadQuery {
+    revision: Option<i32>,
+    #[serde(default)]
+    draft: bool,
+}
+async fn download(
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    query: web::Query<DownloadQuery>,
+) -> Result<HttpResponse> {
+    admin(&user)?;
+    let connection = pool.get().await?;
+    let row=if query.draft {
+        connection.query_opt("SELECT draft AS document FROM product_rule_library WHERE singleton", &[]).await?
+    } else {
+        connection.query_opt("SELECT document FROM product_rule_version WHERE revision=COALESCE($1,(SELECT active_revision FROM product_rule_library WHERE singleton))", &[&query.revision]).await?
+    }.ok_or_else(||Error(StatusCode::NOT_FOUND,"规则版本不存在".into()))?;
+    Ok(HttpResponse::Ok()
+        .insert_header(("Content-Type", "application/json; charset=utf-8"))
+        .insert_header((
+            "Content-Disposition",
+            "attachment; filename=product-rules.json",
+        ))
+        .body(row.get::<_, String>("document")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::test::TestRequest;
+
+    fn user(role: i32) -> UserBaseI {
+        UserBaseI {
+            id: 1,
+            username: "rule-admin".into(),
+            role,
+            email: None,
+            limit_login: false,
+            enable_2fa: false,
+        }
+    }
+    #[test]
+    fn library_roundtrip_preserves_complete_default_package() {
+        let (text, first) = document(rules::BUILTIN).unwrap();
+        let (again, second) = document(text.as_bytes()).unwrap();
+        assert_eq!(text, again);
+        assert_eq!(first.stamp, second.stamp);
+        assert_eq!(first.jarm_rule_count(), 14);
+        assert!(admin(&user(1)).is_ok());
+        for role in [0, 2, 3, 4] {
+            assert_eq!(admin(&user(role)).unwrap_err().0, StatusCode::FORBIDDEN);
+        }
+    }
+    #[test]
+    fn v2_can_edit_and_disable_historical_jarm_without_recompilation() {
+        let original = rules::default_document();
+        let mut edited = original.clone();
+        let fingerprint = edited["jarm_rules"][0]["fingerprints"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        edited["jarm_rules"][0]["name"] = json!("Edited research label");
+        let (_, snapshot) = document(edited.to_string().as_bytes()).unwrap();
+        let rule = snapshot.jarm_rule(&fingerprint).unwrap();
+        assert_eq!(rule.reference().name, "Edited research label");
+        edited["jarm_rules"][0]["enabled"] = json!(false);
+        let (_, next) = document(edited.to_string().as_bytes()).unwrap();
+        assert!(next.jarm_rule(&fingerprint).is_none());
+        assert!(snapshot.jarm_rule(&fingerprint).is_some());
+        edited["jarm_rules"][1]["fingerprints"][0] = json!(fingerprint);
+        assert!(
+            document(edited.to_string().as_bytes()).is_err(),
+            "disabled fingerprints also participate in uniqueness validation"
+        );
+    }
+    #[test]
+    fn controlled_evaluators_remain_configurable_and_closed_to_unknown_engines() {
+        let mut value = rules::default_document();
+        value["native_rules"][0]["enabled"] = json!(false);
+        let (_, pack) = document(value.to_string().as_bytes()).unwrap();
+        assert!(
+            pack.native_rule("cobalt_strike_default_certificate")
+                .is_none()
+        );
+        value["native_rules"][0]["id"] = json!("arbitrary_script");
+        assert!(document(value.to_string().as_bytes()).is_err());
+    }
+    #[actix_web::test]
+    #[ignore = "requires disposable PRODUCT_RULE_TEST_DATABASE_URL"]
+    async fn publication_lifecycle_conflicts_restart_restore_and_audit() {
+        let mut config: tokio_postgres::Config = std::env::var("PRODUCT_RULE_TEST_DATABASE_URL")
+            .expect("disposable database")
+            .parse()
+            .unwrap();
+        let schema = format!("product_rules_{}", uuid::Uuid::new_v4().simple());
+        config.options(format!("-c search_path={schema}"));
+        let pool = Pool::builder(deadpool_postgres::Manager::new(
+            config,
+            tokio_postgres::NoTls,
+        ))
+        .max_size(1)
+        .build()
+        .unwrap();
+        let connection = pool.get().await.unwrap();
+        connection
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        connection
+            .batch_execute(include_str!("../../source/database/init.sql"))
+            .await
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO users(id,username,password,role) VALUES(1,'rule-admin','fixture',1)",
+                &[],
+            )
+            .await
+            .unwrap();
+        drop(connection);
+        initialize_inner(&pool, None).await.unwrap();
+        initialize_inner(&pool, Some(Path::new("/missing/seed.json")))
+            .await
+            .unwrap();
+        let initial = status(&pool).await.unwrap();
+        let revision = initial["revision"].as_i64().unwrap();
+        let generation = initial["generation"].as_i64().unwrap();
+        let mut draft = initial["draft"].clone();
+        draft["jarm_rules"][0]["name"] = json!("Changed label");
+        let req = || TestRequest::default().to_http_request();
+        let input = || {
+            web::Json(DraftInput {
+                generation,
+                document: draft.to_string(),
+                reason: "research update".into(),
+            })
+        };
+        save(req(), web::Data::new(pool.clone()), user(1), input())
+            .await
+            .unwrap();
+        assert_eq!(
+            save(req(), web::Data::new(pool.clone()), user(1), input())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(status(&pool).await.unwrap()["revision"], revision);
+        assert_eq!(
+            publish(
+                req(),
+                web::Data::new(pool.clone()),
+                user(2),
+                web::Json(PublishInput {
+                    generation: generation + 1,
+                    reason: String::new()
+                })
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        publish(
+            req(),
+            web::Data::new(pool.clone()),
+            user(1),
+            web::Json(PublishInput {
+                generation: generation + 1,
+                reason: "publish".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let published = status(&pool).await.unwrap();
+        assert_eq!(published["revision"], revision + 1);
+        assert_eq!(published["loaded"]["revision"], revision + 1);
+        assert_eq!(
+            published["document"]["jarm_rules"][0]["name"],
+            "Changed label"
+        );
+        assert_eq!(published["backfill"]["completed"], false);
+        let generation = published["generation"].as_i64().unwrap();
+        restore(
+            req(),
+            web::Data::new(pool.clone()),
+            user(1),
+            web::Path::from(revision as i32),
+            web::Json(PublishInput {
+                generation,
+                reason: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status(&pool).await.unwrap()["revision"], revision + 1);
+        publish(
+            req(),
+            web::Data::new(pool.clone()),
+            user(1),
+            web::Json(PublishInput {
+                generation: generation + 1,
+                reason: "rollback".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let restored = status(&pool).await.unwrap();
+        assert_eq!(restored["revision"], revision + 2);
+        assert_eq!(
+            restored["document"]["jarm_rules"],
+            initial["document"]["jarm_rules"]
+        );
+        assert_eq!(
+            pool.get()
+                .await
+                .unwrap()
+                .query_one(
+                    "SELECT count(*) FROM audit_event WHERE action LIKE 'product_rules.%'",
+                    &[]
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            4
+        );
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    #[test]
+    fn legacy_jarm_capacity_survives_default_sample_migration() {
+        let jarm:Vec<_>=(1..=128).map(|n|json!({"id":format!("lab_{n}"),"name":format!("Lab {n}"),"fingerprints":[format!("{n:062x}")]})).collect();
+        let (_, compiled) = document(
+            json!({"schema_version":1,"ruleset_revision":11,"rules":[],"jarm_rules":jarm})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(compiled.jarm_rule_count(), 142);
+    }
+}

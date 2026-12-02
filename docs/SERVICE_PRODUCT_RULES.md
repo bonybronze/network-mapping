@@ -2,11 +2,50 @@
 
 [服务产品识别](SERVICE_PROTOCOLS.md#服务产品识别) · [搜索语法](SEARCH_SYNTAX.md)
 
-服务端从规则 v6 起从 JSON 读取 Mythic、Empire / Starkiller 和 Sliver 的匹配条件。使用现有证据类型添加 C2 候选规则时，可以直接替换规则包并重启服务。Cobalt Strike、AsyncRAT / DcRAT 和 QakBot 继续由内置代码判定。内置 v7 收窄为 C2 候选，v8 增加内置 XMRig 声明判定，v9 增加 BitRAT、QuasarRAT、OrcusRAT 和 VenomRAT 分支的证书候选，v10 增加 Fennec RAT 证书和 CHAOS RAT 管理页，v11 增加 Supershell 同源落地页规则与 AsyncRAT 证书样本。外部规则的证据来源及规则文件格式保持兼容。JARM 保存 TLS 观测及 14 个公开历史参考样本，并由内置判定器按[同一观测和 SNI 条件](SERVICE_PROTOCOLS.md#检测方式与-jarm-主动采集)附加到既有候选证据。
+服务端统一管理 TLS 证书、HTTP 管理页、JARM 参考样本和需要关联证据的专用判定。规则保存在 PostgreSQL，启动时加载已发布版本；Web 编辑先保存草稿，发布后无需重启。扫描器继续只负责采集证据。
+
+## 统一规则库与 Web 管理
+
+管理员进入 **设置 → 识别规则**，可筛选、增加、修改、停用或移除规则，下载单条规则或完整规则包。JARM 有独立表单，证书和 HTTP 规则支持匹配条件 JSON；专用判定器支持修改说明名称、HTTPS 引用来源和启停状态，其字段关联条件由程序执行。
+
+操作顺序：**编辑或导入 → 校验／样本回放 → 保存草稿 → 发布规则**。保存草稿不会影响识别。发布前显示新增、修改和移除数量；发布递增 `ruleset_revision`，生成完整包 SHA-256。一次识别固定使用同一内存快照，在途识别继续使用原版本。其他服务实例最多约两秒后检查并加载新版本；页面的「当前实例已加载」只表示处理该请求的实例，不能代替全实例健康检查。
+
+草稿使用 `generation` 检查并发修改。发生冲突时先下载本地草稿，再重新加载，避免覆盖其他管理员的修改。版本历史保留发布人、时间、说明和完整内容；「载入草稿」仅替换草稿，检查后再次发布，恢复内容会获得更高的新版本号。
+
+完整包导入会替换草稿；单条下载使用 `{ "group": "rules|jarm_rules|native_rules", "rule": {...} }` 片段，重新导入时追加至对应分类，重复 ID 会被拒绝。要更新已有规则，使用编辑或完整包导入。规则包上限 512 KiB。Web 回放上传上限 1 MiB，最多 256 个样本，格式沿用本文后面的离线回放格式。离线 CLI 回放文件上限仍为 16 MiB，同样最多 256 个样本。
+
+### 首次导入与启动加载
+
+首次启动从 `[product_rules].file` 指定的文件导入；未指定则使用随程序提供的默认包。相对路径以配置文件目录为基准；环境变量 `NM__PRODUCT_RULES__FILE` 的相对路径以工作目录为基准。首次导入文件缺失或校验失败会阻止启动。
+
+规则库初始化后，数据库成为唯一持久化来源。重启加载数据库已发布版本，配置文件不会再次覆盖 Web 修改，程序升级也不会自动覆盖用户规则。升级默认规则时，在测试环境导出新版默认包，合并到现用完整包后导入、回放并发布。需要数据库备份覆盖规则库和版本历史。
+
+结构初始化新增 `product_rule_version`、`product_rule_library` 和 `product_rule_backfill` 三张表，服务启动自动执行幂等 SQL，无需单独手工迁移。SQL 源文件为 `source/database/migrate_product_rules.sql`，也纳入全新数据库初始化脚本。
+
+### 发布与存量结果
+
+发布立即更新当前实例的内存快照，并创建可恢复的后台投影更新任务。任务只重算同一服务观测上的产品识别和 JARM，不修改原始观测、OS、Web 富化及既有挖矿确认。版本保护阻止旧规则任务覆盖新规则投影；观测引用检查阻止结果串到其他服务观测。
+
+页面展示已处理数量、跳过数量、完成状态和最近错误，失败自动重试。任务按小页执行并保存断点；新发布版本优先处理。原始证据缺失或已无对应任务的记录跳过，旧结果保留，其规则摘要仍可能过期。ES 未启用或不可用时，任务保持等待／重试状态。重算不改变原服务观测时间。
+
+资产详情在原始证据可用时可以重算；搜索在后台投影完成并经过 ES 刷新前可能仍显示旧规则结果。完整离线索引重建继续使用原有独占存储运行锁，进程内不启动规则刷新，续跑仍检查规则版本及摘要。
+
+### 管理 API
+
+所有接口均要求管理员，写操作沿用会话与 CSRF 校验，草稿保存、发布和恢复记录统一审计。
+
+| 方法与路径 | 行为 |
+| --- | --- |
+| `GET /api/product-rules` | 已发布包、草稿、generation、最近 100 个版本、当前实例摘要及更新进度 |
+| `PUT /api/product-rules/draft` | `{generation, document: "完整 JSON 文本", reason}`；校验并保存草稿 |
+| `POST /api/product-rules/validate` | `{document: "完整 JSON 文本", fixtures?: [...]}`；校验或回放，不写入 |
+| `POST /api/product-rules/publish` | `{generation, reason}`；编译并发布草稿，版本由服务器递增 |
+| `POST /api/product-rules/restore/{revision}` | `{generation, reason}`；历史内容载入草稿，仍需发布 |
+| `GET /api/product-rules/download` | 下载生效完整包；可指定 `revision` 或 `draft=true` |
 
 ## 本次扩充的内置规则
 
-规则包修订仍为 **11**。内置 JSON 从 10 条增至 21 条，另增加一条需要同 SNI 证书与 JARM 的 Sliver 组合判定。已存投影通过规则包 SHA-256 识别内容变化，存量搜索结果按原观察重建。
+规则包修订仍为 **11**。默认包包含 21 条证书／HTTP 条件规则、14 条 JARM 参考规则和 5 条受控专用判定配置；其中 Sliver mTLS 要求同 SNI 证书与 JARM。已存投影通过规则包 SHA-256 识别内容变化，存量搜索结果按原观察重建。
 
 | 产品 ID | 规则 ID | 适用证据 |
 | --- | --- | --- |
@@ -35,18 +74,18 @@ network_mapping_server product-rules validate --file product-rules.json --agains
 network_mapping_server product-rules test --file product-rules.json --fixtures docs/examples/product-rules-fixtures.json
 ```
 
-三个子命令可离线运行。省略 `--file` 时校验或回放内置包。在后续修改时，`--against` 使用上一份实际启用的规则包。校验输出修订号、条数和原始文件字节的 SHA-256。修改文件内容时应增加修订号，包括回退到先前条件的情况。
+三个子命令可离线运行。省略 `--file` 时校验或回放内置包。在后续修改时，`--against` 使用上一份实际启用的规则包。离线校验输出修订号、条数和原始文件字节的 SHA-256。Web 导入会规范化 JSON，数据库保存规范化后的完整包及摘要，核对运行摘要时应下载对应的已发布包。修改文件内容时应增加修订号，包括回退到先前条件的情况。
 
 ```toml
 [product_rules]
 file = "product-rules.json"
 ```
 
-文件模式下，相对路径以配置文件所在目录为基准。环境模式使用 `NM__PRODUCT_RULES__FILE`，相对路径以进程工作目录为基准。容器中可将规则文件只读挂载。省略配置或使用空字符串时加载内置包。外部包替换内置可配置规则全集，保留现有规则时需将它们一并放入文件。显式配置的文件缺失或校验失败会阻止服务启动。
+首次导入时，相对路径以配置文件所在目录为基准。环境模式使用 `NM__PRODUCT_RULES__FILE`，相对路径以进程工作目录为基准。容器可只读挂载导入文件。省略配置或使用空字符串时以默认包初始化。首次导入使用完整包内容，保留现有条件时需一并放入文件。仅首次导入时，文件缺失或校验失败会阻止启动；之后始终加载数据库已发布版本。
 
-使用外部规则包的部署可从新版服务端导出 v11，将需要的规则合并到现用包，递增现用修订号，再执行校验和回放。v11 的 `landing_path` 条件由新版服务端解析。[RAT 证书范围](SERVICE_PROTOCOLS.md#rat-默认证书) · [Supershell 管理端](SERVICE_PROTOCOLS.md#supershell-管理端)
+已有规则库可从新版服务端导出默认包，将需要的规则合并到现用包，再在 Web 导入、校验和发布。v11 的 `landing_path` 条件由新版服务端解析。[RAT 证书范围](SERVICE_PROTOCOLS.md#rat-默认证书) · [Supershell 管理端](SERVICE_PROTOCOLS.md#supershell-管理端)
 
-服务启动日志的 `ProductRulesLoaded` 事件包含来源、修订号、摘要和规则条数。将其与 `validate` 的结果核对。详情的 `product_identification.ruleset_revision` 与 `ruleset_sha256` 可核对实际执行过的规则包。
+服务启动和运行时加载的 `ProductRulesLoaded` 事件记录数据库来源、修订号和摘要；Web 详情可核对加载状态。详情的 `product_identification.ruleset_revision` 与 `ruleset_sha256` 可核对实际执行过的规则包。
 
 ## 自定义 JARM 规则
 
@@ -71,22 +110,26 @@ file = "product-rules.json"
 
 | 字段 | 含义 |
 | --- | --- |
-| `id` | 稳定的规则 ID，与包内产品规则、自定义 JARM 规则和内置 JARM ID 共享校验 |
+| `id` | 稳定的规则 ID，与包内产品规则、其他 JARM 规则和专用判定器共享校验 |
 | `name` | 端口详情显示的名称，最多 160 字节 |
-| `fingerprints` | 1 至 32 个完整的 62 位十六进制指纹，匹配时统一为小写。拒绝全零、重复及内置指纹 |
+| `fingerprints` | 1 至 32 个完整的 62 位十六进制指纹，匹配时统一为小写。拒绝全零和重复指纹（包括停用规则） |
 | `source_url` | 可选的无凭据 HTTPS 引用链接 |
 | `corroborates` | 可选的 C2 产品 ID 列表，最多 16 个。可引用同一规则包的 C2 产品，以及内置代码识别的 `cobalt_strike`、`asyncrat_family`、`qakbot` 和 `sliver` |
 
-一个规则包最多包含 128 条自定义 JARM 规则。成功采集的指纹精确命中时，端口详情显示「自定义 JARM 线索」。省略 `corroborates` 时，规则独立提供线索。已有候选与 JARM 来自同一次服务观测，且证据中的非空 SNI 一致时，指定的候选才额外记录一条 JARM 佐证。JARM 缺失、部分采集、全部拒绝或成功未命中时，证书和管理页继续按原有证据判定。
+一个规则包最多包含 256 条 JARM 规则，默认的 14 条历史样本也在此列表内。成功采集的指纹精确命中时，端口详情显示「自定义 JARM 线索」。省略 `corroborates` 时，规则独立提供线索。已有候选与 JARM 来自同一次服务观测，且证据中的非空 SNI 一致时，指定的候选才额外记录一条 JARM 佐证。JARM 缺失、部分采集、全部拒绝或成功未命中时，证书和管理页继续按原有证据判定。
 
-配置时可先导出内置包，将上面的 `jarm_rules` 合并到顶层并保留需要的 `rules`，然后用现有 `product-rules validate` 和 `product-rules test` 校验，再重启服务。启动日志及两条命令的摘要将显示自定义 JARM 规则数 `jarm_rules`。内置规则修订保持 v11，自定义内容随外部规则包 SHA-256 记录。已有原始观测可用于重建端点投影，以更新存量线索和佐证。
+Web 可直接新增 JARM，或导入合并后的完整包，校验、保存并发布即可。默认历史样本同样允许编辑、停用和下载。`origin` 为 `builtin` 或 `custom`，决定参考线索的展示标签；`overlap` 可保存研究中的指纹重合数，`evidence_id` 可保留既有佐证证据 ID。修改这些字段不会把 JARM 单独提升为 C2 归属结论。
+
+版本 1 旧包首次导入时自动升级为版本 2，补齐默认历史 JARM 和专用判定器；原 `rules` 和自定义 JARM 保留。版本 2 是完整包，缺失或空的列表不会自动补回默认规则。默认包仍为内容修订 11，统一加载的判定器修订提升为 7，存量结果按摘要和判定器修订识别过期。
 
 ## 字段和条件
 
 | 字段 | 含义 |
 | --- | --- |
-| `schema_version` | 文件结构版本，当前为 `1` |
-| `ruleset_revision` | 内容修订号，最小值为 `6` |
+| `schema_version` | 文件结构版本，当前为 `2`；兼容导入版本 `1` |
+| `ruleset_revision` | 内容修订号，最小值为 `6`；Web 发布由服务端递增 |
+| `rules[].enabled` | 是否启用，省略为 `true`；停用规则仍执行结构校验 |
+| `native_rules` | 专用判定器列表，包含稳定 `id`、说明 `name`、`enabled` 和 `references`；不能添加未知执行器 |
 | `rules[].id` | 稳定的规则 ID，在包内唯一，直接进入候选证据 |
 | `product` | 包含 `id`、`name` 和可选的 `component`，同一产品 ID 的名称和组件须一致 |
 | `source` | `tls_leaf` 或 `http_management_page` |
@@ -134,4 +177,4 @@ file = "product-rules.json"
 
 回放文件是 JSON 数组。每项含 `name`、原始 `data`、`expected_rule_ids` 和可选的 `observed_at`、`expected_status`、`expected_coverage`、`expected_paths`、`expected_jarm`。预期规则 ID 列表按集合比较，未命中用空数组。`expected_jarm` 提供预期的 `status` 和可选的历史 `sample_id`，自定义命中时可把 `sample_id` 设为对应的自定义规则 ID。只给 `status` 时要求该观测无参考样本。命令列出候选组件、规则 ID、原始路径和 JARM 观测，任何样本不符时返回非零退出码。证书与 JARM 的组合回放使用合成观测验证证据关联。[回放样本](examples/product-rules-fixtures.json)
 
-新扫描使用启动时加载的规则。资产详情在原始证据仍可用时可按新规则重算。搜索读取已保存的投影，存量结果需用同一份规则包重建。重建期间固定进程内规则快照，续跑要求规则版本、摘要和内置判定逻辑版本与断点一致。旧版本已开始的重建应使用原程序完成后再升级。验证新增规则时核对 `product = 产品ID`，删除规则时核对旧候选已从重放后的投影消失。[投影升级与回滚](SERVICE_PROTOCOLS.md#存储升级与回滚)
+新扫描使用当前已发布的内存规则。资产详情在原始证据仍可用时可按新规则重算。搜索读取已保存投影，发布后由后台任务自动更新。重建期间固定进程内规则快照，续跑要求规则版本、摘要和内置判定逻辑版本与断点一致。旧版本已开始的重建应使用原程序完成后再升级。验证新增规则时核对 `product = 产品ID`，删除规则时核对旧候选已从重放后的投影消失。[投影升级与回滚](SERVICE_PROTOCOLS.md#存储升级与回滚)

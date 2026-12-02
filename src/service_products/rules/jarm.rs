@@ -4,13 +4,11 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 
 use super::{
-    super::detection_methods::{JarmReference, reserved_jarm_fingerprint, reserved_jarm_rule_id},
-    identifier,
-    json::UniqueJson,
-    short_text, valid_reference_url,
+    super::detection_methods::JarmReference, identifier, json::UniqueJson, short_text,
+    valid_reference_url,
 };
 
-const MAX_RULES: usize = 128;
+const MAX_RULES: usize = 256;
 const MAX_FINGERPRINTS: usize = 32;
 const MAX_CORROBORATIONS: usize = 16;
 
@@ -29,6 +27,12 @@ struct RawJarmRule {
     source_url: Option<String>,
     #[serde(default)]
     corroborates: Vec<String>,
+    #[serde(default = "super::enabled")]
+    enabled: bool,
+    #[serde(default = "custom_origin")]
+    origin: String,
+    evidence_id: Option<String>,
+    overlap: Option<u32>,
 }
 
 pub(in crate::service_products) struct JarmRule {
@@ -36,16 +40,26 @@ pub(in crate::service_products) struct JarmRule {
     name: String,
     pub source_url: Option<String>,
     corroborates: Vec<String>,
+    origin: String,
+    evidence_id: Option<String>,
+    overlap: Option<u32>,
+}
+
+fn custom_origin() -> String {
+    "custom".into()
 }
 
 impl JarmRule {
+    pub(in crate::service_products) fn evidence_id(&self) -> &str {
+        self.evidence_id.as_deref().unwrap_or(&self.id)
+    }
     pub(in crate::service_products) fn reference(&self) -> JarmReference {
         JarmReference {
             id: self.id.clone(),
             name: self.name.clone(),
             source_url: self.source_url.clone(),
-            overlap: None,
-            custom: true,
+            overlap: self.overlap,
+            custom: self.origin != "builtin",
         }
     }
 
@@ -64,15 +78,13 @@ impl JarmRules {
             return Err(format!("jarm_rules: 最多允许 {MAX_RULES} 条规则"));
         }
         let mut compiled = Self::default();
+        let mut fingerprints = HashSet::new();
         for (index, UniqueJson(value)) in raw.into_iter().enumerate() {
             let path = format!("jarm_rules[{index}]");
             let rule: RawJarmRule =
                 serde_json::from_value(value).map_err(|error| format!("{path}: {error}"))?;
-            if !identifier(&rule.id)
-                || reserved_jarm_rule_id(&rule.id)
-                || !rule_ids.insert(rule.id.clone())
-            {
-                return Err(format!("{path}.id: 规则 ID 无效、重复或由内置样本保留"));
+            if !identifier(&rule.id) || !rule_ids.insert(rule.id.clone()) {
+                return Err(format!("{path}.id: 规则 ID 无效或重复"));
             }
             if !short_text(&rule.name, 160) {
                 return Err(format!("{path}.name: 样本名称为空或超长"));
@@ -89,6 +101,21 @@ impl JarmRules {
                     "{path}.fingerprints: 必须有 1 至 {MAX_FINGERPRINTS} 个指纹"
                 ));
             }
+            if !matches!(rule.origin.as_str(), "builtin" | "custom")
+                || rule
+                    .evidence_id
+                    .as_deref()
+                    .is_some_and(|id| !identifier(id))
+            {
+                return Err(format!("{path}: 无效的来源或佐证规则 ID"));
+            }
+            if let Some(id) = &rule.evidence_id
+                && id != &rule.id
+                && !rule_ids.insert(id.clone())
+            {
+                return Err(format!("{path}.evidence_id: 佐证规则 ID 重复"));
+            }
+            let compiled_index = compiled.rules.len();
             for (offset, fingerprint) in rule.fingerprints.into_iter().enumerate() {
                 let path = format!("{path}.fingerprints[{offset}]");
                 if fingerprint.len() != 62
@@ -98,10 +125,12 @@ impl JarmRules {
                     return Err(format!("{path}: 必须是非全零的 62 位十六进制 JARM 指纹"));
                 }
                 let fingerprint = fingerprint.to_ascii_lowercase();
-                if reserved_jarm_fingerprint(&fingerprint)
-                    || compiled.by_fingerprint.insert(fingerprint, index).is_some()
-                {
-                    return Err(format!("{path}: 指纹重复或已由内置样本收录"));
+                if !fingerprints.insert(fingerprint.clone()) {
+                    return Err(format!("{path}: 指纹重复"));
+                }
+                // Disabled rules are validated but never enter the lookup index.
+                if rule.enabled {
+                    compiled.by_fingerprint.insert(fingerprint, compiled_index);
                 }
             }
             if rule.corroborates.len() > MAX_CORROBORATIONS {
@@ -120,11 +149,17 @@ impl JarmRules {
                     ));
                 }
             }
+            if !rule.enabled {
+                continue;
+            }
             compiled.rules.push(JarmRule {
                 id: rule.id,
                 name: rule.name,
                 source_url: rule.source_url,
                 corroborates: rule.corroborates,
+                origin: rule.origin,
+                evidence_id: rule.evidence_id,
+                overlap: rule.overlap,
             });
         }
         Ok(compiled)
@@ -194,13 +229,13 @@ mod tests {
         let original = package();
         let pack = compile(&original).unwrap();
         assert_eq!(pack.count(), 2);
-        assert_eq!(pack.jarm_rule_count(), 2);
+        assert_eq!(pack.jarm_rule_count(), 16);
         assert_eq!(pack.jarm_rule(&"a".repeat(62)).unwrap().id, "lab_tls");
         assert_eq!(pack.jarm_rule(&"b".repeat(62)).unwrap().id, "lab_tls");
         let mut legacy = original.clone();
         legacy.as_object_mut().unwrap().remove("jarm_rules");
         let previous = compile(&legacy).unwrap();
-        assert_eq!(previous.jarm_rule_count(), 0);
+        assert_eq!(previous.jarm_rule_count(), 14);
         assert_eq!(previous.stamp.revision, pack.stamp.revision);
         assert_ne!(previous.stamp.sha256, pack.stamp.sha256);
 

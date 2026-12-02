@@ -7,24 +7,25 @@ use std::collections::BTreeMap;
 mod certificate_templates;
 mod detection_methods;
 mod http_management;
+pub(crate) mod management;
 mod mining;
 mod rules;
 mod rules_cli;
 use detection_methods::{DetectionMethod, JarmObservation};
 use mining::{Attempt, Confirmation, Declaration, ProductObservation};
-pub(crate) use rules::Stamp as RuleStamp;
+pub(crate) use rules::{RuleSet, Stamp as RuleStamp};
 pub(crate) use rules_cli::execute as execute_rules_command;
 
 const MAX_EVIDENCE: usize = 8;
-const EVALUATOR_REVISION: u32 = 6;
+const EVALUATOR_REVISION: u32 = 7;
 pub(crate) const RETIRED_PRODUCT_IDS: [&str; 3] = ["nginx", "apache_http_server", "openssh"];
 
-pub(crate) fn initialize_rules(path: Option<&std::path::Path>) -> std::io::Result<()> {
-    rules::initialize(path)
+pub(crate) fn rules_snapshot() -> std::sync::Arc<rules::RuleSet> {
+    rules::active()
 }
 
-pub(crate) fn ruleset_stamp() -> &'static RuleStamp {
-    &rules::active().stamp
+pub(crate) fn ruleset_stamp() -> RuleStamp {
+    rules::active().stamp.clone()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -164,10 +165,10 @@ pub(crate) fn infer(
     observed_at: i64,
     observation_ref: Option<Value>,
 ) -> Products {
-    infer_with_rules(data, observed_at, observation_ref, rules::active())
+    infer_with_rules(data, observed_at, observation_ref, &rules::active())
 }
 
-fn infer_with_rules(
+pub(crate) fn infer_with_rules(
     data: Option<&Value>,
     observed_at: i64,
     observation_ref: Option<Value>,
@@ -187,7 +188,7 @@ pub(crate) fn infer_with_certificate(
         data,
         observed_at,
         observation_ref,
-        rules::active(),
+        &rules::active(),
         certificate,
     )
 }
@@ -235,6 +236,9 @@ fn evaluate(
 
     let historical_matches = certificate_templates::matches(data);
     for hit in certificate.matches.iter().chain(&historical_matches) {
+        let Some(native) = rules.native_rule(hit.rule_id) else {
+            continue;
+        };
         let (name, component) = match hit.family {
             service_fingerprint::COBALT_STRIKE => ("Cobalt Strike", Some("Team Server")),
             service_fingerprint::ASYNCRAT_FAMILY => ("AsyncRAT / DcRAT", None),
@@ -269,7 +273,7 @@ fn evaluate(
                         .collect(),
                     sni: hit.sni.map(bounded),
                     http_host: hit.http_host.map(bounded),
-                    source_url: Some(hit.source_url.into()),
+                    source_url: native.references.first().cloned(),
                 }],
             },
         );

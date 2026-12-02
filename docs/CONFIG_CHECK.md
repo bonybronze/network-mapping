@@ -40,3 +40,5 @@ Web 配置检查和服务端启动输出会显示部署方式、配置来源、�
 修改公开配置字段后运行 `python3 scripts/update-config-fields.py`（Python 3.11+），更新只含名称的 `src/public_config_fields.txt`；本地构建会校验该清单与根目录配置一致。Docker 构建通过 `NM_PUBLIC_CONFIG_FIELDS_FILE` 使用该清单，实际根目录配置不进入构建上下文，也不会嵌入二进制。两种部署的提示范围一致，Docker 示例不扩展公开范围。
 
 该能力不进行字段改名或类型转换迁移；此类变化仍需兼容代码与升级说明。启动时原有的类型、范围和条件依赖校验继续执行。
+
+识别规则的 `product_rules.file` / `NM__PRODUCT_RULES__FILE` 仅用于规则库首次导入。初始化后启动加载数据库已发布版本，不检查或覆盖原导入文件；规则校验、版本和存量更新进度见 [统一规则库](SERVICE_PRODUCT_RULES.md#统一规则库与-web-管理)。

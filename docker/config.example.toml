@@ -43,7 +43,8 @@ directory = "/opt/network-mapping/frontend/dist"
 # web_origin = "https://ui.example.com"
 # allowed_origins = []
 
-# 默认使用内置服务产品规则。若要使用外部规则包，将文件只读挂载到容器内。
+# 默认以随程序提供的规则包初始化；也可只读挂载外部规则包用于首次导入。
+# 仅首次导入；规则库初始化后由 Web 发布管理，启动文件不再覆盖。
 # [product_rules]
 # file = "/etc/network-mapping/product-rules.json"
 
