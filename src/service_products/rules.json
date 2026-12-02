@@ -661,8 +661,7 @@
       },
       "references": [
         "https://github.com/chvancooten/NimPlant/blob/main/server/web/index.html"
-      ],
-      "prefilter": "Nimplant"
+      ]
     },
     {
       "id": "merlin_legacy_distributed_leaf",

@@ -3316,6 +3316,36 @@
     ]
   },
   {
+    "name": "nimplant_management_html_mixed_case_title",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>NimPlant</title><link rel=icon type=image/svg+xml href=/favicon.svg><link rel=icon type=image/png href=/favicon.png><body><div id=__next></div><script id=__NEXT_DATA__ type=application/json>{}</script>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": [
+      "nimplant_management_html"
+    ]
+  },
+  {
     "name": "nimplant_management_html_near_miss",
     "data": {
       "schema_version": 2,

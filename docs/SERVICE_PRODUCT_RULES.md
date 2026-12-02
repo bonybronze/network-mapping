@@ -19,7 +19,7 @@
 | `deimosc2` | `deimosc2_management_html` | 管理页专有标题、挂载节点及同源图标结构 |
 | `brute_ratel` | `brute_ratel_observed_leaf` | Unit 42 研究公布的历史叶证书 SHA-256 |
 | `covenant` | `covenant_management_html` | 默认管理页标题、挂载节点和 Covenant 专用样式及 Blazor 资源 |
-| `nimplant` | `nimplant_management_html` | 上游发布页面标题、同源双 favicon 和 Next.js 页面结构 |
+| `nimplant` | `nimplant_management_html` | 上游发布页面标题（忽略 ASCII 大小写）、同源双 favicon 和 Next.js 页面结构 |
 | `merlin` | `merlin_legacy_distributed_leaf` | 上游 v0.6.4 源码校验的历史测试叶证书 SHA-1 |
 | `sliver` | `sliver_mtls_listener_profile` | 公开 mTLS JARM 与同 SNI 下的空颁发者、ECDSA、两年或三年有效期等叶证书模板 |
 
