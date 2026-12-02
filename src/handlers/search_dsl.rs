@@ -51,6 +51,7 @@ pub(crate) enum Field {
     OsScore,
     Technology,
     Product,
+    Jarm,
     WebStatus,
     Title,
     HttpBody,
@@ -584,6 +585,14 @@ impl ElasticsearchCompiler {
         ) {
             return Err(unsupported_operator(field));
         }
+        if field == Field::Jarm
+            && !matches!(
+                operator,
+                Operator::Eq | Operator::NotEq | Operator::In | Operator::NotIn
+            )
+        {
+            return Err(unsupported_operator(field));
+        }
         for value in values {
             validate_text_value(field, value)?;
         }
@@ -610,6 +619,7 @@ impl ElasticsearchCompiler {
                 | Field::TlsNames
                 | Field::TlsSerialNumber
                 | Field::TlsFingerprintSha256
+                | Field::Jarm
                 | Field::IconMd5
                 | Field::JsMd5
         );
@@ -735,6 +745,7 @@ pub(crate) fn es_field(field: Field) -> &'static str {
         Field::OsScore => "os.score",
         Field::Technology => "web.technologies.id",
         Field::Product => "products.id",
+        Field::Jarm => "jarm",
         Field::WebStatus => "web.status",
 
         Field::Title => "title",
@@ -813,6 +824,7 @@ impl Field {
             "os.score" | "service.os.score" => Some(Self::OsScore),
             "tech" | "web.tech" => Some(Self::Technology),
             "product" => Some(Self::Product),
+            "jarm" => Some(Self::Jarm),
             "web.status" => Some(Self::WebStatus),
 
             "title" | "http.title" => Some(Self::Title),
@@ -864,6 +876,7 @@ impl Field {
             Self::OsScore => "os.score",
             Self::Technology => "tech",
             Self::Product => "product",
+            Self::Jarm => "jarm",
             Self::WebStatus => "web.status",
 
             Self::Title => "title",
@@ -904,6 +917,7 @@ impl Field {
                 | Self::OsScore
                 | Self::Technology
                 | Self::Product
+                | Self::Jarm
                 | Self::WebStatus
                 | Self::Title
                 | Self::HttpBody
@@ -948,6 +962,7 @@ impl Field {
             | Self::OsScore
             | Self::Technology
             | Self::Product
+            | Self::Jarm
             | Self::WebStatus
             | Self::Ip
             | Self::Asn
@@ -1475,6 +1490,17 @@ fn validate_text_value(field: Field, value: &str) -> Result<(), SearchSyntaxErro
             0,
         ));
     }
+    if field == Field::Jarm
+        && (value.len() != 62
+            || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || value.bytes().all(|byte| byte == b'0'))
+    {
+        return Err(SearchSyntaxError::new(
+            "jarm 必须是完整的 62 位十六进制指纹",
+            0,
+            0,
+        ));
+    }
     if field == Field::TagKind && !matches!(value, "info" | "malicious" | "benign") {
         return Err(SearchSyntaxError::new(
             "tag.kind 只支持 info、malicious、benign",
@@ -1679,6 +1705,32 @@ mod tests {
         };
         assert!(negated.to_string().contains("network_mapping_domain"));
         assert!(!negated.to_string().contains("exists"));
+    }
+
+    #[test]
+    fn jarm_matches_full_fingerprints_in_endpoint_scope() {
+        let sample = "28d28d28d00028d00043d28d28d43d47390d982d099a542ccbc90628951062";
+        let query = filter(&format!(
+            "has_endpoint(jarm = {} AND product = sliver)",
+            sample.to_ascii_uppercase()
+        ));
+        assert!(query.to_string().contains(&format!(r#""jarm":"{sample}""#)));
+        assert!(query.to_string().contains("products.id"));
+        assert!(
+            filter("EXISTS(jarm)")
+                .to_string()
+                .contains(r#""field":"jarm""#)
+        );
+        for invalid in [
+            "jarm = 0123".into(),
+            format!("jarm ~ {sample}"),
+            format!("jarm = {}", "0".repeat(62)),
+        ] {
+            assert!(
+                parse_and_compile_elasticsearch(&invalid).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

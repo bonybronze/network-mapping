@@ -229,6 +229,7 @@ impl RuleSet {
         &self,
         body: &str,
         landing_path: Option<&str>,
+        favicon_md5: Option<&str>,
         context: &Context<'_>,
     ) -> Vec<Product> {
         let rules = self.http.iter().filter(|rule| {
@@ -243,12 +244,19 @@ impl RuleSet {
         static BASE_HREF: LazyLock<Selector> =
             LazyLock::new(|| Selector::parse("base[href]").expect("valid base selector"));
         let page = Html::parse_document(body);
-        if page.select(&BASE_HREF).next().is_some() {
+        let mut bases = page.select(&BASE_HREF);
+        // A single root-relative base cannot move any absolute-path evidence off origin.
+        if bases
+            .next()
+            .is_some_and(|base| base.value().attr("href") != Some("/"))
+            || bases.next().is_some()
+        {
             return Vec::new();
         }
         let input = Input::Http {
             page: &page,
             landing_path,
+            favicon_md5,
         };
         rules
             .filter_map(|rule| rule.evaluate(&input, context, "http_fingerprint"))

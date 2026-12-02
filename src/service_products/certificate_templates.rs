@@ -1,5 +1,5 @@
 //! Bounded, offline deployment candidates from the observed leaf certificate.
-//! Sliver scope: its default multiplayer operator service, not implant listeners.
+//! Sliver covers the default multiplayer service and a documented mTLS profile.
 //! QakBot scope: a historical certificate heuristic, never family confirmation.
 use regex::Regex;
 use serde_json::Value;
@@ -8,7 +8,8 @@ use std::sync::LazyLock;
 use crate::service_fingerprint::{Match, leaf_certificate, probe_tls};
 
 use super::{
-    Product,
+    Evidence, Product, ProductCategory,
+    detection_methods::JarmObservation,
     rules::{Context, RuleSet},
 };
 
@@ -99,6 +100,7 @@ pub(super) fn candidates(
     module: &str,
     index: usize,
     rules: &RuleSet,
+    jarm: Option<&JarmObservation>,
 ) -> Vec<Product> {
     let Some((tls, response, path)) = probe_tls(probe, module) else {
         return Vec::new();
@@ -120,5 +122,79 @@ pub(super) fn candidates(
                 .and_then(Value::as_str)
         }),
     };
-    rules.tls_products(leaf, &context)
+    let mut products = rules.tls_products(leaf, &context);
+    if let Some(product) = jarm.and_then(|jarm| sliver_mtls(leaf, &context, jarm)) {
+        products.push(product);
+    }
+    products
+}
+
+fn sliver_mtls(leaf: &Value, context: &Context<'_>, jarm: &JarmObservation) -> Option<Product> {
+    let reference = jarm
+        .reference_sample
+        .as_ref()
+        .filter(|sample| sample.id == "sliver_mtls")?;
+    let sni = context.sni.filter(|name| jarm.same_sni(name))?;
+    let subject = dn(leaf, "subject_dn")?;
+    let common_name = subject.strip_prefix("CN=")?;
+    let issuer_empty = leaf["issuer_dn"].as_str().is_none_or(str::is_empty)
+        && leaf["issuer"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty);
+    let signature = leaf
+        .pointer("/signature/signature_algorithm/name")
+        .or_else(|| leaf.pointer("/signature_algorithm/name"))?
+        .as_str()?;
+    let start =
+        chrono::DateTime::parse_from_rfc3339(leaf.pointer("/validity/start")?.as_str()?).ok()?;
+    let end =
+        chrono::DateTime::parse_from_rfc3339(leaf.pointer("/validity/end")?.as_str()?).ok()?;
+    let validity_seconds = end.signed_duration_since(start).num_seconds();
+    if !issuer_empty
+        || !common_name.eq_ignore_ascii_case(sni)
+        || leaf.pointer("/signature/self_signed")?.as_bool()?
+        || !matches!(
+            signature.to_ascii_lowercase().as_str(),
+            "ecdsa-sha256"
+                | "ecdsa-sha384"
+                | "ecdsa-sha512"
+                | "ecdsa_sha256"
+                | "ecdsa_sha384"
+                | "ecdsa_sha512"
+                | "ecdsawithsha256"
+                | "ecdsawithsha384"
+                | "ecdsawithsha512"
+        )
+        || !matches!(validity_seconds, 63_072_000 | 94_608_000)
+    {
+        return None;
+    }
+    Some(Product {
+        id: "sliver".into(),
+        name: "Sliver".into(),
+        category: ProductCategory::C2,
+        component: Some("mTLS listener".into()),
+        version: None,
+        assessment: "suspected".into(),
+        basis: "certificate_template".into(),
+        observation: None,
+        evidence: vec![Evidence {
+            detection_method: Some("tls_certificate".into()),
+            rule_id: "sliver_mtls_listener_profile".into(),
+            probe: context.probe.into(),
+            field_path: context.field_path.into(),
+            details: vec![
+                ("subject_dn".into(), subject.into()),
+                ("issuer_dn".into(), "(empty)".into()),
+                ("signature_algorithm".into(), signature.into()),
+                (
+                    "validity_days".into(),
+                    (validity_seconds / 86_400).to_string(),
+                ),
+            ],
+            sni: Some(sni.into()),
+            http_host: context.http_host.map(str::to_owned),
+            source_url: Some(reference.source_url.clone()),
+        }],
+    })
 }

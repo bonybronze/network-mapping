@@ -2,7 +2,28 @@
 
 [服务产品识别](SERVICE_PROTOCOLS.md#服务产品识别) · [搜索语法](SEARCH_SYNTAX.md)
 
-服务端从规则 v6 起从 JSON 读取 Mythic、Empire / Starkiller 和 Sliver 的匹配条件。使用现有证据类型添加 C2 候选规则时，可以直接替换规则包并重启服务。Cobalt Strike、AsyncRAT / DcRAT 和 QakBot 继续由内置代码判定。内置 v7 收窄为 C2 候选，v8 增加内置 XMRig 声明判定，v9 增加 BitRAT、QuasarRAT、OrcusRAT 和 VenomRAT 分支的证书候选，v10 增加 Fennec RAT 证书和 CHAOS RAT 管理页，v11 增加 Supershell 同源落地页规则与 AsyncRAT 证书样本。外部规则的证据来源及规则文件格式保持兼容。JARM 独立保存 TLS 观测及历史参考样本，并由内置判定器按[同一观测和 SNI 条件](SERVICE_PROTOCOLS.md#检测方式与-jarm-主动采集)附加到既有候选证据。
+服务端从规则 v6 起从 JSON 读取 Mythic、Empire / Starkiller 和 Sliver 的匹配条件。使用现有证据类型添加 C2 候选规则时，可以直接替换规则包并重启服务。Cobalt Strike、AsyncRAT / DcRAT 和 QakBot 继续由内置代码判定。内置 v7 收窄为 C2 候选，v8 增加内置 XMRig 声明判定，v9 增加 BitRAT、QuasarRAT、OrcusRAT 和 VenomRAT 分支的证书候选，v10 增加 Fennec RAT 证书和 CHAOS RAT 管理页，v11 增加 Supershell 同源落地页规则与 AsyncRAT 证书样本。外部规则的证据来源及规则文件格式保持兼容。JARM 保存 TLS 观测及 14 个公开历史参考样本，并由内置判定器按[同一观测和 SNI 条件](SERVICE_PROTOCOLS.md#检测方式与-jarm-主动采集)附加到既有候选证据。
+
+## 本次扩充的内置规则
+
+规则包修订仍为 **11**。内置 JSON 从 10 条增至 21 条，另增加一条需要同 SNI 证书与 JARM 的 Sliver 组合判定。已存投影通过规则包 SHA-256 识别内容变化，存量搜索结果按原观察重建。
+
+| 产品 ID | 规则 ID | 适用证据 |
+| --- | --- | --- |
+| `poshc2` | `poshc2_default_leaf` | 默认自签名叶证书，两侧 DN 含上游的完整字段组合 |
+| `caldera` | `caldera_legacy_management_html` | 4.x 默认标题、Logo 和表单结构 |
+| `caldera` | `caldera_magma_management_html` | 5.x Magma 标题、挂载节点、同源图标和模块脚本路径 |
+| `hookbot` | `hookbot_management_html_icon` | 面板标题及该观察中同源 favicon 的公开样本摘要 |
+| `supershell` | `supershell_management_direct_html` | 直接返回的 200 登录页，匹配标题、表单元素、Logo 和登录脚本 |
+| `adaptixc2` | `adaptixc2_docker_default_leaf` | 上游 Docker 模板的默认自签名证书和两侧 DN 组合 |
+| `deimosc2` | `deimosc2_management_html` | 管理页专有标题、挂载节点及同源图标结构 |
+| `brute_ratel` | `brute_ratel_observed_leaf` | Unit 42 研究公布的历史叶证书 SHA-256 |
+| `covenant` | `covenant_management_html` | 默认管理页标题、挂载节点和 Covenant 专用样式及 Blazor 资源 |
+| `nimplant` | `nimplant_management_html` | 上游发布页面标题、同源双 favicon 和 Next.js 页面结构 |
+| `merlin` | `merlin_legacy_distributed_leaf` | 上游 v0.6.4 源码校验的历史测试叶证书 SHA-1 |
+| `sliver` | `sliver_mtls_listener_profile` | 公开 mTLS JARM 与同 SNI 下的空颁发者、ECDSA、两年或三年有效期等叶证书模板 |
+
+Caldera 以同一个产品 ID 展示两个版本的界面。Covenant 模板所用的单个 `<base href="/">` 保持同源，其他 `base[href]` 使页面退出匹配。Brute Ratel 和 Merlin 规则只覆盖特定历史叶证书。产品候选用于核实端口上的部署证据。
 
 ## 导出、校验和启用
 
@@ -72,8 +93,8 @@ file = "product-rules.json"
 
 普通条件用 `field` 和 `op`。等值 `eq` 使用 `value`，集合 `in` 使用 `values`。文本支持 `eq_ignore_ascii_case`、`contains` 和 `regex`。可选 `evidence_key` 用于设置证据摘要中的字段名称。
 
-- `tls_leaf` 支持 `subject_dn`、`issuer_dn`、`self_signed`、`signature_algorithm`、`fingerprint_sha256` 和 `validity_end`。布尔字段使用 JSON 布尔值。证书摘要使用小写十六进制。ECDSA 别名规范为 `ecdsa_sha256`、`ecdsa_sha384` 或 `ecdsa_sha512`。
-- `http_management_page` 支持 `title`、`landing_path`、`element`、`element_text` 和 `element_attribute`。元素相关字段需要 `selector`，属性条件还需要 `attribute`。`element` 只使用 `exists`。元素文本合并空白，多个符合选择器的元素中任意一个命中即可。元素存在性可由完整 DOM 判定。文本或属性取值缺失时按未知处理。`landing_path` 读取同源校验通过的最终落地 URL 的路径部分，直接响应和无落地证据的情况按未知处理。
+- `tls_leaf` 支持 `subject_dn`、`issuer_dn`、`self_signed`、`signature_algorithm`、`fingerprint_sha1`、`fingerprint_sha256` 和 `validity_end`。布尔字段使用 JSON 布尔值。证书摘要使用小写十六进制。ECDSA 别名规范为 `ecdsa_sha256`、`ecdsa_sha384` 或 `ecdsa_sha512`。
+- `http_management_page` 支持 `title`、`landing_path`、`direct_response`、`favicon_md5`、`element`、`element_text` 和 `element_attribute`。元素相关字段需要 `selector`，属性条件还需要 `attribute`。`element` 只使用 `exists`。元素文本合并空白，多个符合选择器的元素中任意一个命中即可。元素存在性可由完整 DOM 判定。文本或属性取值缺失时按未知处理。`landing_path` 读取同源校验通过的最终落地 URL 的路径部分，直接响应和无落地证据的情况按未知处理。 `direct_response` 为布尔值，直接的 200 HTML 响应为真，已核对的跳转落地页为假。`favicon_md5` 仅从同源并能关联到该响应的网页富化字节计算。
 - 条件组始终在单一叶证书或单一管理页内求值。HTTP 响应完整性与同源检查由取证层执行。规则中的链接与标记只用于本地比对和解释。
 
 ## 回放和搜索验证

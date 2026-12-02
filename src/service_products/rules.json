@@ -167,6 +167,523 @@
         "https://github.com/BC-SECURITY/Starkiller/blob/v4.0.3/index.html",
         "https://github.com/BC-SECURITY/Starkiller/blob/v3.6.0/index.html"
       ]
+    },
+    {
+      "id": "poshc2_default_leaf",
+      "product": {
+        "id": "poshc2",
+        "name": "PoshC2"
+      },
+      "source": "tls_leaf",
+      "basis": "certificate_template",
+      "match": {
+        "all": [
+          {
+            "field": "self_signed",
+            "op": "eq",
+            "value": true
+          },
+          {
+            "field": "subject_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)C=US\\s*(?:,|\\z)",
+            "evidence_key": "subject_c"
+          },
+          {
+            "field": "subject_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)ST=Minnesota\\s*(?:,|\\z)",
+            "evidence_key": "subject_st"
+          },
+          {
+            "field": "subject_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)L=Minnetonka\\s*(?:,|\\z)",
+            "evidence_key": "subject_l"
+          },
+          {
+            "field": "subject_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)O=Pajfds\\s*(?:,|\\z)",
+            "evidence_key": "subject_o"
+          },
+          {
+            "field": "subject_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)OU=Jethpro\\s*(?:,|\\z)",
+            "evidence_key": "subject_ou"
+          },
+          {
+            "field": "subject_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)CN=P18055077\\s*(?:,|\\z)",
+            "evidence_key": "subject_cn"
+          },
+          {
+            "field": "issuer_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)C=US\\s*(?:,|\\z)",
+            "evidence_key": "issuer_c"
+          },
+          {
+            "field": "issuer_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)ST=Minnesota\\s*(?:,|\\z)",
+            "evidence_key": "issuer_st"
+          },
+          {
+            "field": "issuer_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)L=Minnetonka\\s*(?:,|\\z)",
+            "evidence_key": "issuer_l"
+          },
+          {
+            "field": "issuer_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)O=Pajfds\\s*(?:,|\\z)",
+            "evidence_key": "issuer_o"
+          },
+          {
+            "field": "issuer_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)OU=Jethpro\\s*(?:,|\\z)",
+            "evidence_key": "issuer_ou"
+          },
+          {
+            "field": "issuer_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)CN=P18055077\\s*(?:,|\\z)",
+            "evidence_key": "issuer_cn"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/nettitude/PoshC2/blob/master/poshc2/server/Config.py"
+      ]
+    },
+    {
+      "id": "adaptixc2_docker_default_leaf",
+      "product": {
+        "id": "adaptixc2",
+        "name": "AdaptixC2"
+      },
+      "source": "tls_leaf",
+      "basis": "certificate_template",
+      "match": {
+        "all": [
+          {
+            "field": "self_signed",
+            "op": "eq",
+            "value": true
+          },
+          {
+            "field": "subject_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)C=US\\s*(?:,|\\z)",
+            "evidence_key": "subject_c"
+          },
+          {
+            "field": "subject_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)ST=State\\s*(?:,|\\z)",
+            "evidence_key": "subject_st"
+          },
+          {
+            "field": "subject_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)L=City\\s*(?:,|\\z)",
+            "evidence_key": "subject_l"
+          },
+          {
+            "field": "subject_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)O=AdaptixC2\\s*(?:,|\\z)",
+            "evidence_key": "subject_o"
+          },
+          {
+            "field": "subject_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)CN=localhost\\s*(?:,|\\z)",
+            "evidence_key": "subject_cn"
+          },
+          {
+            "field": "issuer_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)C=US\\s*(?:,|\\z)",
+            "evidence_key": "issuer_c"
+          },
+          {
+            "field": "issuer_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)ST=State\\s*(?:,|\\z)",
+            "evidence_key": "issuer_st"
+          },
+          {
+            "field": "issuer_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)L=City\\s*(?:,|\\z)",
+            "evidence_key": "issuer_l"
+          },
+          {
+            "field": "issuer_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)O=AdaptixC2\\s*(?:,|\\z)",
+            "evidence_key": "issuer_o"
+          },
+          {
+            "field": "issuer_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)CN=localhost\\s*(?:,|\\z)",
+            "evidence_key": "issuer_cn"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/Adaptix-Framework/AdaptixC2/blob/main/Dockerfile"
+      ]
+    },
+    {
+      "id": "caldera_legacy_management_html",
+      "product": {
+        "id": "caldera",
+        "name": "Caldera",
+        "component": "Web UI"
+      },
+      "source": "http_management_page",
+      "basis": "http_management_fingerprint",
+      "match": {
+        "all": [
+          {
+            "field": "title",
+            "op": "eq",
+            "value": "Login | CALDERA"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "img[src=\"/gui/img/caldera-logo.png\"]",
+            "evidence_key": "logo"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "form[action=\"/enter\"][method=\"POST\" i] input[name=\"username\"]",
+            "evidence_key": "username"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "form[action=\"/enter\"][method=\"POST\" i] input[name=\"password\"][type=\"password\"]",
+            "evidence_key": "password"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/mitre/caldera/blob/4.2.0/templates/login.html"
+      ],
+      "prefilter": "CALDERA"
+    },
+    {
+      "id": "caldera_magma_management_html",
+      "product": {
+        "id": "caldera",
+        "name": "Caldera",
+        "component": "Web UI"
+      },
+      "source": "http_management_page",
+      "basis": "http_management_fingerprint",
+      "match": {
+        "all": [
+          {
+            "field": "title",
+            "op": "eq",
+            "value": "Magma | Caldera"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body > #app",
+            "evidence_key": "mount"
+          },
+          {
+            "field": "element_attribute",
+            "op": "regex",
+            "value": "\\A/(?:assets/index-[A-Za-z0-9_-]{6,64}\\.js|src/main\\.js)\\z",
+            "selector": "script[type=\"module\"][src]",
+            "attribute": "src",
+            "evidence_key": "module"
+          },
+          {
+            "field": "element_attribute",
+            "op": "regex",
+            "value": "\\A/(?:src/public/favicon\\.ico|assets/favicon-[A-Za-z0-9_-]{6,64}\\.ico|favicon\\.ico)\\z",
+            "selector": "head > link[rel=\"icon\"][href]",
+            "attribute": "href",
+            "evidence_key": "icon"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/mitre/magma/blob/master/index.html"
+      ],
+      "prefilter": "Caldera"
+    },
+    {
+      "id": "hookbot_management_html_icon",
+      "product": {
+        "id": "hookbot",
+        "name": "HookBot",
+        "component": "Web UI"
+      },
+      "source": "http_management_page",
+      "basis": "http_management_fingerprint",
+      "match": {
+        "all": [
+          {
+            "field": "title",
+            "op": "eq",
+            "value": "HOOKBOT PANEL"
+          },
+          {
+            "field": "favicon_md5",
+            "op": "eq",
+            "value": "5d17fbecdbd631b16214c7d7d0d71ff9"
+          }
+        ]
+      },
+      "references": [
+        "https://hunt.io/blog/hunting-c2-panels-beginners-guide"
+      ],
+      "prefilter": "HOOKBOT PANEL"
+    },
+    {
+      "id": "supershell_management_direct_html",
+      "product": {
+        "id": "supershell",
+        "name": "Supershell",
+        "component": "Web UI"
+      },
+      "source": "http_management_page",
+      "basis": "http_management_fingerprint",
+      "match": {
+        "all": [
+          {
+            "field": "direct_response",
+            "op": "eq",
+            "value": true
+          },
+          {
+            "field": "title",
+            "op": "regex",
+            "value": "\\ASupershell - (?:登录|Login)\\z"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body img[src=\"/static/img/logo.svg\"]",
+            "evidence_key": "logo"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body input#username",
+            "evidence_key": "username"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body input#password[type=\"password\"]",
+            "evidence_key": "password"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body script[src=\"/static/js/func/login.js\"]",
+            "evidence_key": "login_script"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/tdragon6/Supershell/releases/tag/v2.0.0"
+      ],
+      "prefilter": "Supershell"
+    },
+    {
+      "id": "deimosc2_management_html",
+      "product": {
+        "id": "deimosc2",
+        "name": "DeimosC2",
+        "component": "Web UI"
+      },
+      "source": "http_management_page",
+      "basis": "http_management_fingerprint",
+      "match": {
+        "all": [
+          {
+            "field": "title",
+            "op": "eq",
+            "value": "Deimos C2"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body > div#app.wrapper",
+            "evidence_key": "mount"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "head > link[rel=\"apple-touch-icon\"][href=\"/apple-icon.png\"]",
+            "evidence_key": "apple_icon"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "head > link[rel=\"icon\"][type=\"image/png\"][sizes=\"96x96\"][href=\"/favicon.png\"]",
+            "evidence_key": "icon"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/DeimosC2/DeimosC2/blob/master/frontend/public/index.html"
+      ],
+      "prefilter": "Deimos C2"
+    },
+    {
+      "id": "brute_ratel_observed_leaf",
+      "product": {
+        "id": "brute_ratel",
+        "name": "Brute Ratel C4"
+      },
+      "source": "tls_leaf",
+      "basis": "historical_certificate_heuristic",
+      "match": {
+        "all": [
+          {
+            "field": "fingerprint_sha256",
+            "op": "eq",
+            "value": "d597d6572c5616573170275d0b5d5e3ab0c06d4a9104bbdbe952c4bcb52118c9"
+          }
+        ]
+      },
+      "references": [
+        "https://unit42.paloaltonetworks.com/brute-ratel-c4-tool/"
+      ]
+    },
+    {
+      "id": "covenant_management_html",
+      "product": {
+        "id": "covenant",
+        "name": "Covenant",
+        "component": "Web UI"
+      },
+      "source": "http_management_page",
+      "basis": "http_management_fingerprint",
+      "match": {
+        "all": [
+          {
+            "field": "title",
+            "op": "eq",
+            "value": "Covenant"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body > app",
+            "evidence_key": "mount"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "head > link[rel=\"stylesheet\"][href=\"/css/covenant.css\"]",
+            "evidence_key": "stylesheet"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "head > link[rel=\"stylesheet\"][href=\"/css/covenant-graph.css\"]",
+            "evidence_key": "graph_stylesheet"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body > script[src=\"/_framework/blazor.server.js\"]",
+            "evidence_key": "blazor"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/cobbr/Covenant/blob/master/Covenant/Pages/_Host.cshtml"
+      ],
+      "prefilter": "Covenant"
+    },
+    {
+      "id": "nimplant_management_html",
+      "product": {
+        "id": "nimplant",
+        "name": "NimPlant",
+        "component": "Web UI"
+      },
+      "source": "http_management_page",
+      "basis": "http_management_fingerprint",
+      "match": {
+        "all": [
+          {
+            "field": "title",
+            "op": "eq_ignore_ascii_case",
+            "value": "NimPlant"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "head > link[rel=\"icon\"][type=\"image/svg+xml\"][href=\"/favicon.svg\"]",
+            "evidence_key": "svg_icon"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "head > link[rel=\"icon\"][type=\"image/png\"][href=\"/favicon.png\"]",
+            "evidence_key": "png_icon"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body > div#__next",
+            "evidence_key": "mount"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body > script#__NEXT_DATA__[type=\"application/json\"]",
+            "evidence_key": "page_data"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/chvancooten/NimPlant/blob/main/server/web/index.html"
+      ],
+      "prefilter": "Nimplant"
+    },
+    {
+      "id": "merlin_legacy_distributed_leaf",
+      "product": {
+        "id": "merlin",
+        "name": "Merlin"
+      },
+      "source": "tls_leaf",
+      "basis": "historical_certificate_heuristic",
+      "match": {
+        "all": [
+          {
+            "field": "fingerprint_sha1",
+            "op": "eq",
+            "value": "e2c9fbb41712c15b57b5cbb6e6ec96fb5efed8fd"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/Ne0nd0g/merlin/blob/v0.6.4/pkg/servers/http2/http2.go#L121"
+      ]
     }
   ]
 }

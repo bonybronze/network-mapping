@@ -150,7 +150,7 @@ request_timeout_seconds = 180
 
 nginx 和 Apache HTTP Server 分别通过 `tech = nginx` 和 `tech = apache` 查询。OpenSSH 软件声明保留在原始 SSH 握手证据中。旧 `c2_fingerprint` 保留资产筛选和历史兼容。
 
-服务端产品规则只分析已保存的协议观察，不查询 IOC 库、不依赖威胁情报开关，也不自行连接目标。扫描器保留基础补充证据不会增加原有探测请求；后文可选的 JARM 采集会额外发起最多 10 次连接与 ClientHello 探测，默认关闭。
+服务端产品规则只分析已保存的协议观察，不查询 IOC 库、不依赖威胁情报开关，也不自行连接目标。扫描器保留基础补充证据不会增加原有探测请求；默认启用的 JARM 采集对已有 TLS 握手证据的 TCP 端点额外发起最多 10 次连接与 ClientHello 探测。
 
 ### 当前支持与判断范围
 
@@ -158,7 +158,7 @@ nginx 和 Apache HTTP Server 分别通过 `tech = nginx` 和 `tech = apache` 查
 | --- | --- | --- |
 | `cobalt_strike` | Cobalt Strike / Team Server | 叶证书 SHA-256 符合公开记录的默认证书；`suspected` |
 | `asyncrat_family` | AsyncRAT / DcRAT | 9999 年默认模板的完整证书字段组合，或一张 2105 年到期公开证书的精确 SHA-256；`suspected`，不细分共享模板的具体家族 |
-| `sliver` | Sliver / Multiplayer | 默认多人管理端的主体、颁发者、非自签名与 ECDSA 签名组合；`suspected`，不表示已发现植入体通信监听器 |
+| `sliver` | Sliver | 默认 Multiplayer 证书，或命中特定叶证书模板和同 SNI JARM 的 mTLS 监听器；`suspected` |
 | `qakbot` | QakBot | 历史证书主体与颁发者的完整结构组合；`suspected`，`basis=historical_certificate_heuristic`，家族归属需复核 |
 | `bitrat` | BitRAT | 主体和颁发者均为 `CN=BitRAT`，且明确自签名；`suspected` |
 | `quasarrat` | QuasarRAT | 主体和颁发者均为 `CN=Quasar Server CA`，且明确自签名；`suspected` |
@@ -166,13 +166,15 @@ nginx 和 Apache HTTP Server 分别通过 `tech = nginx` 和 `tech = apache` 查
 | `venomrat_branch` | VenomRAT 分支 | 主体和颁发者均为 `CN=VenomRAT`，且明确自签名；`suspected`，归属粒度为共享模板的分支 |
 | `fennec_rat` | Fennec RAT | 叶证书 SHA-256 与两份公开观测之一完全相同；`suspected` |
 | `chaos_rat` | CHAOS RAT / Web UI | 登录页标题、登录字段结构、脚本引用和项目链接组合；`suspected` |
-| `supershell` | Supershell / Web UI | 已验证的同源落地页路径和该页标题组合；`suspected` |
+| `supershell` | Supershell / Web UI | 同源落地页路径与标题，或直接登录页的标题、表单和专用资源；`suspected` |
 | `mythic` | Mythic / Web UI | 管理页标题、挂载节点、manifest 与构建脚本路径组合。`suspected`，`basis=http_management_fingerprint` |
 | `empire` | Empire / Starkiller | 管理页标题、挂载节点、模块脚本与 Starkiller 专属 `noscript` 提示组合。`suspected`，`basis=http_management_fingerprint` |
 
-`suspected` 表示证书或管理页特征符合已收录规则，服务角色、恶意用途和主机感染情况仍需独立核实。通用 404、自签名、正文中的软件名称以及网页文件 IOC 不独立产生产品身份。Sliver 目前仅覆盖默认 Multiplayer 管理端证书，不覆盖通用 mTLS、HTTP(S)、DNS 或 WireGuard 植入体监听器。QakBot 仅提供历史证书启发式，不保证适用于当前基础设施或全部变种。
+本次新增的 PoshC2、Caldera、HookBot、AdaptixC2、DeimosC2、Brute Ratel C4、Covenant、NimPlant 和 Merlin 证据条件列在[内置规则清单](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则)。
 
-HTTPS 证书取自首次响应，以保留原端口的证据归属。管理页规则支持符合下文条件的同源落地页。TLS 握手失败前取得的证书可以产生候选，采集仍标记不完整。扫描器在既有大小预算内保留选中服务之外的 HTTP/HTTPS/TLS 补充证据，这一步只保留已执行探测的结果，不改变原始协议选择，也不另发请求。可选 JARM 的额外连接另见后文。
+`suspected` 表示证书或管理页特征符合已收录规则，服务角色、恶意用途和主机感染情况仍需独立核实。通用 404、自签名、正文中的软件名称以及网页文件 IOC 不独立产生产品身份。Sliver 组合规则只覆盖公开的特定 mTLS 配置。QakBot 仅提供历史证书启发式，不保证适用于当前基础设施或全部变种。
+
+HTTPS 证书取自首次响应，以保留原端口的证据归属。管理页规则支持符合下文条件的同源落地页。TLS 握手失败前取得的证书可以产生候选，采集仍标记不完整。扫描器在既有大小预算内保留选中服务之外的 HTTP/HTTPS/TLS 补充证据，这一步只保留已执行探测的结果，不改变原始协议选择，也不另发请求。JARM 的额外连接另见后文。
 
 ### Sliver 与 QakBot 的候选边界
 
@@ -268,7 +270,7 @@ EXISTS(product)
 
 证据路径相对于该次服务观察，实际数组下标随观察排列变化。原始数据已清理时，详情仍可展示保存的规则依据。
 
-内置产品规则版本为 **11**。产品规则 v6 将 Sliver、Mythic 和 Empire 条件移入可独立加载的 JSON 规则包。v7 将输出收窄为 C2 候选，v8 增加 XMRig 服务声明，v9 增加四类 RAT 证书候选，v10 增加 Fennec RAT 和 CHAOS RAT，v11 增加 AsyncRAT 证书样本和 Supershell。判定器修订 **6** 支持 JARM 历史样本及同源落地页路径条件。外部规则包沿用原有格式。结果按服务观察时间更新，旧观察或旧规则产生的结果标记为 `stale`。[规则格式、校验与回放](SERVICE_PRODUCT_RULES.md)
+内置产品规则版本为 **11**。产品规则 v6 将 Sliver、Mythic 和 Empire 条件移入可独立加载的 JSON 规则包。v7 将输出收窄为 C2 候选，v8 增加 XMRig 服务声明，v9 增加四类 RAT 证书候选，v10 增加 Fennec RAT 和 CHAOS RAT，v11 增加 AsyncRAT 证书样本和 Supershell。本次在 v11 内扩充了 12 条证书、管理页和组合规则，规则包 SHA-256 随内容变化。判定器修订仍为 **6**。[新增规则与命中条件](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则)外部规则包沿用原有格式。结果按服务观察时间更新，旧观察或旧规则产生的结果标记为 `stale`。[规则格式、校验与回放](SERVICE_PRODUCT_RULES.md)
 
 先升级服务端，再升级控制台。新版服务端立即在搜索与详情中过滤已退役的普通产品 ID。详情在原始数据确属该次服务观察时可即时重算。要从 Elasticsearch 的存量文档中清除旧条目，并统一更新产品状态和规则版本，按 [存储升级与回滚](#存储升级与回滚) 重建端点投影。重建使用原始观察，保留证据时间，无需重新探测。优先使用新索引模式，保留原索引以便回滚。
 
@@ -281,18 +283,18 @@ EXISTS(product)
 
 | 检测方式 | 是否主动探测 | 基本原理 | 当前用途 |
 | --- | --- | --- | --- |
-| JARM | 是，显式启用后额外最多 10 次 TCP 连接与 ClientHello 探测 | 对 10 组不同 ClientHello 的服务端密码套件、TLS 版本、ALPN 与扩展响应生成 62 个十六进制字符的指纹 | 保存 TLS 配置指纹，可佐证 Cobalt Strike 和 AsyncRAT／DcRAT 的证书候选 |
+| JARM | 是，默认额外最多 10 次 TCP 连接与 ClientHello 探测 | 对 10 组不同 ClientHello 的服务端密码套件、TLS 版本、ALPN 与扩展响应生成 62 个十六进制字符的指纹 | 保存 TLS 配置指纹，可佐证 Cobalt Strike、AsyncRAT／DcRAT、Sliver 和 DeimosC2 候选 |
 | TLS Certificate | 证书采集是；分析复用已有观察，无额外连接 | 分析叶证书主题、颁发者、有效期、公钥等元数据 | 前述 TLS 叶证书候选 |
 | HTTP Fingerprint | HTTP 采集是；产品规则复用已有响应 | 分析 HTTP 状态、响应头和内容特征 | Mythic、Empire、CHAOS RAT 和 Supershell 管理页候选。明确启用 XMRig 摘要采集后也可使用独立只读响应。 |
 | Protocol Fingerprint | 通常是；已有工业被动接收方式除外，识别复用已有握手 | 根据应用层握手和协议响应识别服务 | 既有协议识别，SSH 握手中的软件声明保存在原始证据中 |
 
 JARM 以 TLS 握手响应为依据。证书轮换后，握手响应特征保持一致时，JARM 可以保持稳定。共享反向代理也可能为不同应用返回相同的握手特征。服务端独立记录 JARM 观察，现有家族候选由证书或 HTTP 管理页规则产生。[JARM 原理与样本重合情况](https://github.com/salesforce/jarm#how-jarm-works)
 
-证书已产生 Cobalt Strike 或 AsyncRAT／DcRAT 候选时，服务端可用同一条服务观测中的 JARM 作佐证。两份证据都须记录同一个非空 SNI，并匹配该候选对应的完整历史指纹。DNS 名称大小写差异可接受。佐证写入该候选的 `evidence[]`，附带指纹路径和研究出处。Cobalt Strike 或 AsyncRAT／DcRAT 的候选状态仍由证书条件决定。[Salesforce 公开历史样本](https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers)
+对 Cobalt Strike、AsyncRAT／DcRAT、Sliver 和 DeimosC2 的指定样本，服务端将同一条观测、同一非空 SNI 的完整 JARM 指纹附加到已有产品证据。SNI 按 DNS 名称忽略大小写比较。Sliver mTLS 组合规则还同时要求已知的 TLS 叶证书模板，JARM 单独命中只显示参考样本。
 
-完整 JARM 指纹与公开样本精确相同时，`product_identification.jarm.reference_sample` 提供样本 `id`、`name` 和 `source_url`。首批包含 Cobalt Strike、AsyncRAT、TrickBot 和 Metasploit 的历史样本。该字段表示 TLS 观测与参考样本相同，家族归属仍取决于独立的产品证据。旧记录可从有原始 JARM 的服务观测重算。[公开样本表](https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers)
+参考库包含 14 个完整指纹。新增 Sliver mTLS、Sliver 历史 TLS、DeimosC2、Metasploit SSL 监听器 2、QakBot、Dridex 样本 1、MacShellSwift、Merlin、TrickBot 历史 TLS 2，以及 Mythic／MacC2 的共享样本。`product_identification.jarm.reference_sample` 提供 `id`、`name`、`source_url`，以及公开资料提供时的历史网站重合数 `overlap`。重合数对应研究发布时的样本范围。[Salesforce 样本](https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers) · [F5 样本表](https://xc-www.f5.com/content/dam/f5-labs-v2/article/pdfs/2021-TLS-Telemetry-Report.pdf#page=36) · [PwC Sliver 观察](https://www.pwc.com/gx/en/issues/cybersecurity/cyber-threat-intelligence/cyber-year-in-retrospect/pdf/2022-year-in-retrospect-report.pdf#page=56)
 
-在扫描器本地 `config.toml` 中明确允许 JARM：
+新配置和缺省段默认启用。扫描节点本地 `config.toml` 的默认值如下。
 
 ```toml
 [service_detection.jarm]
@@ -302,7 +304,7 @@ probe_timeout_seconds = 3
 max_stage_seconds = 60
 ```
 
-再在控制台「扫描器 → 配置 → JARM 主动采集」启用该扫描器的远程开关。服务识别本身也需启用。JARM 本地和服务端默认均为关闭，远程开启不能覆盖本地禁用；旧服务端未下发该段时保留本地配置。配置在下一任务快照生效。模块模式需要同步更新 service-detection worker，旧 worker 不具备 JARM 采集能力。
+服务识别需启用。节点本地或控制台「扫描器 → 配置 → JARM 主动采集」可显式关闭。服务端读取可确认未修改的初始远端配置时，会将旧默认升级为启用并记入配置历史。已有修改记录的远端配置及本地显式关闭由管理员按需要更新。旧服务端未下发该段时使用本地配置。新配置在下一任务快照生效，模块模式须同步更新 service-detection worker。
 
 参数范围：`concurrency` 1–32、`probe_timeout_seconds` 1–30 秒、`max_stage_seconds` 1–3600 秒。并发以端点计，完整指纹需要 10 个按原始顺序的探测槽；每槽新建 TCP 连接并发送一组 ClientHello，最多尝试一次，不完成应用会话，无重试。预算或取消可使实际执行少于 10 槽；沿用 `server_rate_limit` 的每 IP 连接间隔。每连接最多读取 64 KiB，仅解析 ServerHello/拒绝响应，不发送应用层请求；同时受块级总预算、任务剩余预算、取消信号及 64 MiB 结果上限约束。
 
@@ -316,7 +318,7 @@ API 字段位置如下：
 - `product_identification.jarm`：没有可展示记录时为 `null`，可能是未启用、没有符合条件的端点、取消/预算不足导致记录未保留，或记录未通过格式校验；不能仅凭 `null` 判断从未尝试过连接。存在记录时包含 `status`（`success` / `partial` / `no_response`）、`fingerprint`（不完整或全部拒绝为 `null`）、`expected_probes`、`attempted_probes`、`completed_probes`、`sni`、`field_path`。`attempted_probes` 是已尝试槽数，`completed_probes` 是可判定槽数，包括 ServerHello、明确 TLS 拒绝及未收到任何字节时的正常关闭，不等同于成功 ServerHello 数或完成 TLS 会话数。
 - `products[].evidence[].detection_method` 标明产品规则使用的方式。新字段缺省兼容旧数据，不把历史观察标成已完成 JARM。
 
-搜索、端口当前与历史 API 沿用产品观察时钟携带这些元数据；JARM 不创建虚构产品或自动恶意标签，也未增加 JARM DSL 过滤字段。只有新扫描能获取新 JARM；重放旧数据不会主动连接网络。
+端口当前与历史 API 按观察携带这些元数据。搜索可用 `jarm = "完整指纹"` 和 `EXISTS(jarm)`，可与同端点的 `product` 组合。索引升级后，新扫描写入有效指纹，已有原始 JARM 的观察可用端点投影重建补齐索引。重放只处理已有观察。
 
 实现使用固定版本 [netfp 0.2.1](https://docs.rs/netfp/0.2.1/netfp/) 的纯编解码与哈希组件，网络、速率及预算由扫描器控制。算法说明见 [Salesforce JARM](https://github.com/salesforce/jarm)。回归仅使用本地合成 TLS 响应，未探测外部 C2，也不代表已完成各类真实部署验证。
 

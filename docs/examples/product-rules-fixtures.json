@@ -2800,5 +2800,903 @@
         }
       ]
     }
+  },
+  {
+    "name": "poshc2_default_leaf",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "subject_dn": "C=US, ST=Minnesota, L=Minnetonka, O=Pajfds, OU=Jethpro, CN=P18055077",
+                    "issuer_dn": "C=US, ST=Minnesota, L=Minnetonka, O=Pajfds, OU=Jethpro, CN=P18055077",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": [
+      "poshc2_default_leaf"
+    ]
+  },
+  {
+    "name": "poshc2_default_leaf_near_miss",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "subject_dn": "C=US, ST=Minnesota, L=Minnetonka, O=Pajfds, OU=Jethpro, CN=P18055077",
+                    "issuer_dn": "C=US, ST=Minnesota, L=Minnetonka, OU=Jethpro, CN=P18055077",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "adaptixc2_docker_default_leaf",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "subject_dn": "C=US, ST=State, L=City, O=AdaptixC2, CN=localhost",
+                    "issuer_dn": "C=US, ST=State, L=City, O=AdaptixC2, CN=localhost",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": [
+      "adaptixc2_docker_default_leaf"
+    ]
+  },
+  {
+    "name": "adaptixc2_docker_default_leaf_near_miss",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "subject_dn": "C=US, ST=State, L=City, O=AdaptixC2, CN=localhost",
+                    "issuer_dn": "C=US, ST=State, L=City, CN=localhost",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "caldera_legacy_management_html",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Login | CALDERA</title><link rel=shortcut href=/gui/img/favicon.png><body><img src=/gui/img/caldera-logo.png><form action=/enter method=POST><input name=username><input type=password name=password></form>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": [
+      "caldera_legacy_management_html"
+    ]
+  },
+  {
+    "name": "caldera_legacy_management_html_near_miss",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Login | CALDERA</title><link rel=shortcut href=/gui/img/favicon.png><body><img src=/logo.png><form action=/enter method=POST><input name=username><input type=password name=password></form>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "caldera_magma_management_html",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Magma | Caldera</title><link rel=icon href=/assets/favicon-abcd1234.ico><script type=module src=/assets/index-cdef1234.js></script><div id=app></div>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": [
+      "caldera_magma_management_html"
+    ]
+  },
+  {
+    "name": "caldera_magma_management_html_near_miss",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Magma | Caldera</title><link rel=icon href=/assets/favicon-abcd1234.ico><script type=module src=//other.example/assets/index-cdef1234.js></script><div id=app></div>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "hookbot_management_title_without_bound_favicon",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>HOOKBOT PANEL</title>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "supershell_management_direct_html",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Supershell - 登录</title><link rel=icon href=/static/img/favicon.ico><body><img src=/static/img/logo.svg><input id=username><input type=password id=password><script src=/static/js/func/login.js></script>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": [
+      "supershell_management_direct_html"
+    ]
+  },
+  {
+    "name": "supershell_management_direct_html_near_miss",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Supershell - 登录</title><link rel=icon href=/static/img/favicon.ico><body><img src=/static/img/logo.svg><input id=username><input type=password id=password><script src=/login.js></script>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "deimosc2_management_html",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Deimos C2</title><link rel=apple-touch-icon href=/apple-icon.png><link rel=icon type=image/png sizes=96x96 href=/favicon.png><body><div id=app class=wrapper></div>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": [
+      "deimosc2_management_html"
+    ]
+  },
+  {
+    "name": "deimosc2_management_html_near_miss",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Vue Black Dashboard</title><link rel=apple-touch-icon href=/apple-icon.png><link rel=icon type=image/png sizes=96x96 href=/favicon.png><body><div id=app class=wrapper></div>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "brute_ratel_observed_leaf",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "d597d6572c5616573170275d0b5d5e3ab0c06d4a9104bbdbe952c4bcb52118c9"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": [
+      "brute_ratel_observed_leaf"
+    ]
+  },
+  {
+    "name": "brute_ratel_observed_leaf_near_miss",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "d597d6572c5616573170275d0b5d5e3ab0c06d4a9104bbdbe952c4bcb52118c0"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "covenant_management_html",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Covenant</title><base href=\"/\"><link rel=stylesheet href=/css/covenant.css><link rel=stylesheet href=/css/covenant-graph.css><body><app></app><script src=/_framework/blazor.server.js></script>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": [
+      "covenant_management_html"
+    ]
+  },
+  {
+    "name": "covenant_management_html_near_miss",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Covenant</title><base href=\"https://other.example/\"><link rel=stylesheet href=/css/covenant.css><link rel=stylesheet href=/css/covenant-graph.css><body><app></app><script src=/_framework/blazor.server.js></script>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "nimplant_management_html",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Nimplant</title><link rel=icon type=image/svg+xml href=/favicon.svg><link rel=icon type=image/png href=/favicon.png><body><div id=__next></div><script id=__NEXT_DATA__ type=application/json>{}</script>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": [
+      "nimplant_management_html"
+    ]
+  },
+  {
+    "name": "nimplant_management_html_near_miss",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Nimplant</title><link rel=icon type=image/svg+xml href=/site.svg><link rel=icon type=image/png href=/favicon.png><body><div id=__next></div><script id=__NEXT_DATA__ type=application/json>{}</script>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "merlin_legacy_distributed_leaf",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha1": "E2C9FBB41712C15B57B5CBB6E6EC96FB5EFED8FD"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": [
+      "merlin_legacy_distributed_leaf"
+    ]
+  },
+  {
+    "name": "merlin_legacy_distributed_leaf_near_miss",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha1": "e2c9fbb41712c15b57b5cbb6e6ec96fb5efed8f0"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "sliver_mtls_listener_profile",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "subject_dn": "CN=panel.example",
+                    "issuer": {},
+                    "signature": {
+                      "self_signed": false,
+                      "signature_algorithm": {
+                        "name": "ECDSA-SHA256"
+                      }
+                    },
+                    "validity": {
+                      "start": "2023-01-01T00:00:00Z",
+                      "end": "2024-12-31T00:00:00Z"
+                    }
+                  }
+                }
+              },
+              "client_hello": {
+                "server_name": "panel.example"
+              }
+            }
+          }
+        },
+        {
+          "module": "jarm",
+          "status": "success",
+          "result": {
+            "profile": "salesforce-jarm",
+            "active_probe": true,
+            "fingerprint": "28d28d28d00028d00043d28d28d43d47390d982d099a542ccbc90628951062",
+            "sni": "PANEL.EXAMPLE",
+            "expected_probes": 10,
+            "attempted_probes": 10,
+            "completed_probes": 10,
+            "probe_statuses": [
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello"
+            ]
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": [
+      "sliver_mtls_listener_profile",
+      "sliver_mtls_historical_jarm_profile"
+    ],
+    "expected_jarm": {
+      "status": "success",
+      "sample_id": "sliver_mtls"
+    }
+  },
+  {
+    "name": "sliver_mtls_listener_different_sni",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "subject_dn": "CN=panel.example",
+                    "issuer": {},
+                    "signature": {
+                      "self_signed": false,
+                      "signature_algorithm": {
+                        "name": "ECDSA-SHA256"
+                      }
+                    },
+                    "validity": {
+                      "start": "2023-01-01T00:00:00Z",
+                      "end": "2024-12-31T00:00:00Z"
+                    }
+                  }
+                }
+              },
+              "client_hello": {
+                "server_name": "panel.example"
+              }
+            }
+          }
+        },
+        {
+          "module": "jarm",
+          "status": "success",
+          "result": {
+            "profile": "salesforce-jarm",
+            "active_probe": true,
+            "fingerprint": "28d28d28d00028d00043d28d28d43d47390d982d099a542ccbc90628951062",
+            "sni": "other.example",
+            "expected_probes": 10,
+            "attempted_probes": 10,
+            "completed_probes": 10,
+            "probe_statuses": [
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello"
+            ]
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "sliver_mtls_listener_generic_certificate",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "subject_dn": "CN=panel.example",
+                    "issuer": {
+                      "common_name": [
+                        "Example CA"
+                      ]
+                    },
+                    "signature": {
+                      "self_signed": false,
+                      "signature_algorithm": {
+                        "name": "ECDSA-SHA256"
+                      }
+                    },
+                    "validity": {
+                      "start": "2023-01-01T00:00:00Z",
+                      "end": "2024-12-31T00:00:00Z"
+                    },
+                    "issuer_dn": "CN=Example CA"
+                  }
+                }
+              },
+              "client_hello": {
+                "server_name": "panel.example"
+              }
+            }
+          }
+        },
+        {
+          "module": "jarm",
+          "status": "success",
+          "result": {
+            "profile": "salesforce-jarm",
+            "active_probe": true,
+            "fingerprint": "28d28d28d00028d00043d28d28d43d47390d982d099a542ccbc90628951062",
+            "sni": "panel.example",
+            "expected_probes": 10,
+            "attempted_probes": 10,
+            "completed_probes": 10,
+            "probe_statuses": [
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello"
+            ]
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "sliver_mtls_listener_missing_jarm",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "subject_dn": "CN=panel.example",
+                    "issuer": {},
+                    "signature": {
+                      "self_signed": false,
+                      "signature_algorithm": {
+                        "name": "ECDSA-SHA256"
+                      }
+                    },
+                    "validity": {
+                      "start": "2023-01-01T00:00:00Z",
+                      "end": "2024-12-31T00:00:00Z"
+                    }
+                  }
+                }
+              },
+              "client_hello": {
+                "server_name": "panel.example"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": []
+  },
+  {
+    "name": "deimos_management_same_sni_jarm",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html"
+                ]
+              },
+              "body": "<title>Deimos C2</title><link rel=apple-touch-icon href=/apple-icon.png><link rel=icon type=image/png sizes=96x96 href=/favicon.png><body><div id=app class=wrapper></div>",
+              "request": {
+                "url": "https://panel.example/",
+                "host": "panel.example",
+                "tls_log": {
+                  "handshake_log": {
+                    "client_hello": {
+                      "server_name": "panel.example"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "module": "jarm",
+          "status": "success",
+          "result": {
+            "profile": "salesforce-jarm",
+            "active_probe": true,
+            "fingerprint": "00000000000000000041d00000041d9535d5979f591ae8e547c5e5743e5b64",
+            "sni": "panel.example",
+            "expected_probes": 10,
+            "attempted_probes": 10,
+            "completed_probes": 10,
+            "probe_statuses": [
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello",
+              "server_hello"
+            ]
+          }
+        }
+      ]
+    },
+    "expected_rule_ids": [
+      "deimosc2_management_html",
+      "deimosc2_historical_jarm_profile"
+    ],
+    "expected_jarm": {
+      "status": "success",
+      "sample_id": "deimosc2"
+    }
   }
 ]

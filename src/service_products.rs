@@ -267,19 +267,6 @@ fn evaluate(
             },
         );
     }
-    if let Some(jarm) = &result.product_identification.jarm {
-        for product in &mut result.products {
-            if product.evidence.len() < MAX_EVIDENCE
-                && let Some(support) = product
-                    .evidence
-                    .iter()
-                    .find_map(|evidence| jarm.corroborate(&product.id, evidence.sni.as_deref()))
-            {
-                product.evidence.push(support);
-            }
-        }
-    }
-
     let observation_id = result
         .product_identification
         .observation_ref
@@ -346,7 +333,13 @@ fn evaluate(
         incomplete |=
             item["truncated"] == true || item["status"].as_str().is_some_and(|s| s != "success");
         if matches!(module, "tls" | "https") {
-            for product in certificate_templates::candidates(item, module, index, rules) {
+            for product in certificate_templates::candidates(
+                item,
+                module,
+                index,
+                rules,
+                result.product_identification.jarm.as_ref(),
+            ) {
                 push(&mut result.products, product);
             }
         }
@@ -372,6 +365,19 @@ fn evaluate(
             }
         }
     }
+    if let Some(jarm) = &result.product_identification.jarm {
+        for product in &mut result.products {
+            if product.evidence.len() < MAX_EVIDENCE
+                && let Some(support) = product
+                    .evidence
+                    .iter()
+                    .find_map(|evidence| jarm.corroborate(&product.id, evidence.sni.as_deref()))
+            {
+                product.evidence.push(support);
+            }
+        }
+    }
+
     let attempt_status = match probe_status {
         Some((_, "success")) => active_declaration.or(Some("invalid_response")),
         Some((_, status)) => Some(status),

@@ -4568,6 +4568,7 @@ fn scan_endpoint_index_definition(replicas: u32) -> Value {
                 "c2_fingerprint": service_fingerprint_mapping(),
             "products": crate::service_products::mapping(),
             "product_identification": {"type":"object", "enabled":false},
+                "jarm": {"type":"keyword", "ignore_above":62},
             "xmrig_confirmations": {"type":"object", "enabled":false},
                 "last_c2_fingerprint": {"type": "object", "enabled": false},
                 "import_policy": {"type": "keyword"},
@@ -4763,6 +4764,7 @@ fn endpoint_projection_document(
         "web": observation.get("web").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| if is_service { json!(crate::web_detection::WebInference::pending(observed_at_ms)) } else { Value::Null }),
         "products": product_detection.as_ref().map(|value| &value.products).cloned().unwrap_or_default(),
         "product_identification": product_detection.as_ref().map(|value| &value.product_identification),
+        "jarm": product_detection.as_ref().and_then(|value| value.product_identification.jarm.as_ref()?.fingerprint.as_deref()),
         "xmrig_confirmations": product_detection.as_ref().map(|value| value.xmrig_confirmations()),
         "c2_fingerprint": c2,
         "last_c2_fingerprint": if c2["status"] == "matched" { &c2 } else { &Value::Null },
@@ -5020,6 +5022,9 @@ fn append_projection_update(
                                         incomingProductIdentification.ruleset_sha256 == productIdentification.ruleset_sha256)))))));
             ctx._source.products = replaceProducts ? params.doc.products : (products != null ? products : []);
             ctx._source.product_identification = replaceProducts ? incomingProductIdentification : productIdentification;
+            def selectedIdentification = ctx._source.product_identification;
+            ctx._source.jarm = selectedIdentification == null || selectedIdentification.jarm == null
+                ? null : selectedIdentification.jarm.fingerprint;
             // Fingerprint observations have their own clock, which includes
             // failed service probes, independently of the service summary.
             ctx._source.c2_fingerprint = newerFingerprint(incomingC2, c2) ? incomingC2 : c2;
@@ -5071,6 +5076,7 @@ fn index_mapping_update() -> Value {
             "c2_fingerprint": service_fingerprint_mapping(),
             "products": crate::service_products::mapping(),
             "product_identification": {"type":"object", "enabled":false},
+            "jarm": {"type":"keyword", "ignore_above":62},
             "xmrig_confirmations": {"type":"object", "enabled":false},
             "last_c2_fingerprint": {"type": "object", "enabled": false},
             "import_policy": {"type": "keyword"},
@@ -5799,6 +5805,10 @@ mod tests {
             document["product_identification"]["jarm"]["completed_probes"],
             10
         );
+        assert_eq!(
+            document["jarm"],
+            document["product_identification"]["jarm"]["fingerprint"]
+        );
         assert_eq!(document["products"].as_array().unwrap().len(), 2);
         assert_eq!(document["service"], "https");
         assert_eq!(document["products"][0]["id"], "cobalt_strike");
@@ -5817,6 +5827,7 @@ mod tests {
         let imported = endpoint_projection_document(&context, &observation, 1000);
         assert_eq!(imported["products"], serde_json::json!([]));
         assert!(imported["product_identification"]["jarm"].is_null());
+        assert!(imported["jarm"].is_null());
         assert_eq!(
             imported["product_identification"]["status"],
             "insufficient_evidence"
@@ -5824,6 +5835,7 @@ mod tests {
         context.task_source = "federation".into();
         let federated = endpoint_projection_document(&context, &observation, 1000);
         assert_eq!(federated["products"], serde_json::json!([]));
+        assert!(federated["jarm"].is_null());
     }
 
     #[test]
@@ -5839,6 +5851,7 @@ mod tests {
             "js_md5",
             "products",
             "product_identification",
+            "jarm",
         ] {
             assert!(
                 definition

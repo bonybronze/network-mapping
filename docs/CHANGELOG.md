@@ -4,6 +4,8 @@
 
 ## 未发布
 
+- **C2 与 JARM** 内置规则 v11 补充 12 条证书、管理页及组合规则，JARM 参考样本从 4 个扩到 14 个。新增 `jarm` 精确检索和 `EXISTS(jarm)`，同端点可与 `product` 组合。新配置默认启用，未改动的初始远端配置在读取时升级并记录修订。[规则与覆盖范围](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则) · [JARM 配置与回填](SERVICE_PROTOCOLS.md#检测方式与-jarm-主动采集)
+
 - **服务产品规则 v11** 新增 AsyncRAT 2105 年到期证书样本和 Supershell 管理端候选。Supershell 需要同源落地页的标题和登录路径同时匹配。JARM 参考库新增 TrickBot 和 Metasploit 历史样本，命中在观测中显示来源。增加 14 条回放样本，涵盖证书变体、跨源跳转、JARM 佐证及独立样本命中。[识别和回放说明](SERVICE_PROTOCOLS.md#supershell-管理端)
 
 - **服务产品规则 v10** 按已记录的 TLS 叶证书摘要识别 Fennec RAT 候选，按同一响应中的登录页结构识别 CHAOS RAT 管理端。新增 9 条规则回放样本。Cobalt Strike 和 AsyncRAT／DcRAT 已有证书候选可附同一观测、同一 SNI 的完整 JARM 历史样本作为佐证。[新增候选和 JARM 使用条件](SERVICE_PROTOCOLS.md#fennec-rat-与-chaos-rat)

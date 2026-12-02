@@ -35,22 +35,31 @@ pub(crate) struct JarmReference {
     pub id: String,
     pub name: String,
     pub source_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap: Option<u32>,
 }
 
 struct HistoricalJarmSample {
     fingerprint: &'static str,
     id: &'static str,
     name: &'static str,
+    source_url: &'static str,
+    overlap: Option<u32>,
     corroborates: Option<(&'static str, &'static str)>,
 }
 
 const SALESFORCE_SAMPLE_SOURCE: &str =
     "https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers";
-const HISTORICAL_JARM_SAMPLES: [HistoricalJarmSample; 4] = [
+const F5_SAMPLE_SOURCE: &str = "https://xc-www.f5.com/content/dam/f5-labs-v2/article/pdfs/2021-TLS-Telemetry-Report.pdf#page=36";
+const PWC_SLIVER_SOURCE: &str = "https://www.pwc.com/gx/en/issues/cybersecurity/cyber-threat-intelligence/cyber-year-in-retrospect/pdf/2022-year-in-retrospect-report.pdf#page=56";
+
+const HISTORICAL_JARM_SAMPLES: &[HistoricalJarmSample] = &[
     HistoricalJarmSample {
         fingerprint: "07d14d16d21d21d07c42d41d00041d24a458a375eef0c576d23a7bab9a9fb1",
         id: "cobalt_strike",
         name: "Cobalt Strike",
+        source_url: SALESFORCE_SAMPLE_SOURCE,
+        overlap: Some(0),
         corroborates: Some((
             service_fingerprint::COBALT_STRIKE,
             "cobalt_strike_historical_jarm_profile",
@@ -60,6 +69,8 @@ const HISTORICAL_JARM_SAMPLES: [HistoricalJarmSample; 4] = [
         fingerprint: "1dd40d40d00040d1dc1dd40d1dd40d3df2d6a0c2caaa0dc59908f0d3602943",
         id: "asyncrat",
         name: "AsyncRAT",
+        source_url: SALESFORCE_SAMPLE_SOURCE,
+        overlap: Some(0),
         corroborates: Some((
             service_fingerprint::ASYNCRAT_FAMILY,
             "asyncrat_historical_jarm_profile",
@@ -69,12 +80,96 @@ const HISTORICAL_JARM_SAMPLES: [HistoricalJarmSample; 4] = [
         fingerprint: "22b22b09b22b22b22b22b22b22b22b352842cd5d6b0278445702035e06875c",
         id: "trickbot",
         name: "TrickBot",
+        source_url: SALESFORCE_SAMPLE_SOURCE,
+        overlap: Some(0),
         corroborates: None,
     },
     HistoricalJarmSample {
         fingerprint: "07d14d16d21d21d00042d43d000000aa99ce74e2c6d013c745aa52b5cc042d",
         id: "metasploit",
         name: "Metasploit",
+        source_url: SALESFORCE_SAMPLE_SOURCE,
+        overlap: Some(0),
+        corroborates: None,
+    },
+    HistoricalJarmSample {
+        fingerprint: "28d28d28d00028d00043d28d28d43d47390d982d099a542ccbc90628951062",
+        id: "sliver_mtls",
+        name: "Sliver mTLS",
+        source_url: PWC_SLIVER_SOURCE,
+        overlap: None,
+        corroborates: Some(("sliver", "sliver_mtls_historical_jarm_profile")),
+    },
+    HistoricalJarmSample {
+        fingerprint: "2ad2ad0002ad2ad00041d2ad2ad41da5207249a18099be84ef3c8811adc883",
+        id: "sliver_historical_tls",
+        name: "Sliver historical TLS",
+        source_url: F5_SAMPLE_SOURCE,
+        overlap: Some(9),
+        corroborates: None,
+    },
+    HistoricalJarmSample {
+        fingerprint: "00000000000000000041d00000041d9535d5979f591ae8e547c5e5743e5b64",
+        id: "deimosc2",
+        name: "DeimosC2",
+        source_url: F5_SAMPLE_SOURCE,
+        overlap: Some(0),
+        corroborates: Some(("deimosc2", "deimosc2_historical_jarm_profile")),
+    },
+    HistoricalJarmSample {
+        fingerprint: "07d14d16d21d21d07c42d43d000000f50d155305214cf247147c43c0f1a823",
+        id: "metasploit_ssl_listener_2",
+        name: "Metasploit SSL listener 2",
+        source_url: F5_SAMPLE_SOURCE,
+        overlap: Some(11),
+        corroborates: None,
+    },
+    HistoricalJarmSample {
+        fingerprint: "04d02d00004d04d04c04d02d04d04d9674c6b4e623ae36cc2d998e99e2262e",
+        id: "qakbot",
+        name: "QakBot",
+        source_url: F5_SAMPLE_SOURCE,
+        overlap: Some(62),
+        corroborates: None,
+    },
+    HistoricalJarmSample {
+        fingerprint: "21d19d00000000021c21d19d21d21db2e1191a3715fa469c667680e6cfab7f",
+        id: "dridex_1",
+        name: "Dridex sample 1",
+        source_url: F5_SAMPLE_SOURCE,
+        overlap: Some(9),
+        corroborates: None,
+    },
+    HistoricalJarmSample {
+        fingerprint: "2ad000000000000000000000000000eeebf944d0b023a00f510f06a29b4f46",
+        id: "macshellswift",
+        name: "MacShellSwift",
+        source_url: F5_SAMPLE_SOURCE,
+        overlap: Some(0),
+        corroborates: None,
+    },
+    HistoricalJarmSample {
+        fingerprint: "29d21b20d29d29d21c41d21b21b41d494e0df9532e75299f15ba73156cee38",
+        id: "merlin",
+        name: "Merlin",
+        source_url: SALESFORCE_SAMPLE_SOURCE,
+        overlap: Some(303),
+        corroborates: None,
+    },
+    HistoricalJarmSample {
+        fingerprint: "2ad2ad0002ad2ad22c2ad2ad2ad2adce7a321e4956e8298ba917e9f2c22849",
+        id: "trickbot_historical_tls_2",
+        name: "TrickBot historical TLS 2",
+        source_url: F5_SAMPLE_SOURCE,
+        overlap: Some(531),
+        corroborates: None,
+    },
+    HistoricalJarmSample {
+        fingerprint: "2ad2ad0002ad2ad00042d42d000000ad9bf51cc3f5a1e29eecb81d0c7b06eb",
+        id: "mythic_macc2_shared_tls",
+        name: "Mythic / MacC2",
+        source_url: F5_SAMPLE_SOURCE,
+        overlap: Some(14),
         corroborates: None,
     },
 ];
@@ -86,17 +181,24 @@ fn historical_jarm_sample(fingerprint: &str) -> Option<&'static HistoricalJarmSa
 }
 
 impl JarmObservation {
+    pub(super) fn same_sni(&self, observed_sni: &str) -> bool {
+        self.sni
+            .as_deref()
+            .is_some_and(|sni| !sni.is_empty() && sni.eq_ignore_ascii_case(observed_sni))
+    }
+
     pub(super) fn corroborate(
         &self,
         family: &str,
         certificate_sni: Option<&str>,
     ) -> Option<Evidence> {
         let sni = self.sni.as_deref().filter(|name| !name.is_empty())?;
-        if !sni.eq_ignore_ascii_case(certificate_sni?) {
+        if !self.same_sni(certificate_sni?) {
             return None;
         }
         let fingerprint = self.fingerprint.as_deref()?;
-        let (expected_family, rule_id) = historical_jarm_sample(fingerprint)?.corroborates?;
+        let sample = historical_jarm_sample(fingerprint)?;
+        let (expected_family, rule_id) = sample.corroborates?;
         (family == expected_family).then(|| Evidence {
             detection_method: Some("jarm".into()),
             rule_id: rule_id.into(),
@@ -105,7 +207,7 @@ impl JarmObservation {
             details: vec![("fingerprint".into(), fingerprint.into())],
             sni: Some(sni.into()),
             http_host: None,
-            source_url: Some(SALESFORCE_SAMPLE_SOURCE.into()),
+            source_url: Some(sample.source_url.into()),
         })
     }
 }
@@ -256,7 +358,8 @@ pub(super) fn jarm(evidence: &[Value]) -> Option<JarmObservation> {
                     .map(|sample| JarmReference {
                         id: sample.id.into(),
                         name: sample.name.into(),
-                        source_url: SALESFORCE_SAMPLE_SOURCE.into(),
+                        source_url: sample.source_url.into(),
+                        overlap: sample.overlap,
                     });
             Some(JarmObservation {
                 status: status.into(),
@@ -299,6 +402,41 @@ mod tests {
         assert!(!metadata.detection_methods[1].observed);
         assert!(!metadata.detection_methods[1].additional_probe);
     }
+    #[test]
+    fn historical_samples_are_unique_and_never_create_a_product() {
+        use std::collections::HashSet;
+        let mut fingerprints = HashSet::new();
+        let mut ids = HashSet::new();
+        for sample in HISTORICAL_JARM_SAMPLES {
+            assert!(fingerprints.insert(sample.fingerprint), "{}", sample.id);
+            assert!(ids.insert(sample.id), "{}", sample.id);
+            let mut item = observation();
+            item["result"]["fingerprint"] = json!(sample.fingerprint);
+            let data = json!({"schema_version":2, "evidence":[item]});
+            let result = crate::service_products::infer(Some(&data), 1234, None);
+            assert!(result.products.is_empty(), "{}", sample.id);
+            let observation = result.product_identification.jarm.unwrap();
+            let reference = observation.reference_sample.as_ref().unwrap();
+            assert_eq!(reference.id, sample.id);
+            assert_eq!(reference.source_url, sample.source_url);
+            assert_eq!(reference.overlap, sample.overlap);
+            if let Some((product, _)) = sample.corroborates {
+                assert!(
+                    observation
+                        .corroborate(product, Some("ASSET.EXAMPLE"))
+                        .is_some()
+                );
+                assert!(
+                    observation
+                        .corroborate(product, Some("other.example"))
+                        .is_none()
+                );
+                assert!(observation.corroborate(product, None).is_none());
+            }
+        }
+        assert_eq!(fingerprints.len(), 14);
+    }
+
     #[test]
     fn rejects_incomplete_zero_malformed_and_inconsistent_success_hashes() {
         let base = observation();
