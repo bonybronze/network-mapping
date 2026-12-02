@@ -43,7 +43,8 @@ pub(crate) fn execute(command: &ProductRulesCommand) -> io::Result<()> {
         "ruleset_revision": pack.stamp.revision,
         "evaluator_revision": pack.stamp.evaluator_revision,
         "ruleset_sha256": pack.stamp.sha256,
-        "rules": pack.count()
+        "rules": pack.count(),
+        "jarm_rules": pack.jarm_rule_count()
     });
     match command {
         ProductRulesCommand::Validate { against, .. } => {

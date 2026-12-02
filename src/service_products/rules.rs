@@ -1,5 +1,5 @@
 //! Compiled, read-only rules over evidence whose provenance was checked by the caller.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -13,8 +13,10 @@ use sha2::{Digest, Sha256};
 use super::{EVALUATOR_REVISION, Evidence, Product, ProductCategory, RETIRED_PRODUCT_IDS, bounded};
 
 mod expression;
+mod jarm;
 mod json;
 use expression::{Expression, Input, Truth};
+pub(super) use jarm::JarmRule;
 
 pub(super) const BUILTIN: &[u8] = include_bytes!("rules.json");
 const MAX_FILE_BYTES: usize = 512 * 1024;
@@ -45,6 +47,7 @@ pub(super) fn initialize(path: Option<&Path>) -> io::Result<()> {
         evaluator_revision = rules.stamp.evaluator_revision,
         ruleset_sha256 = %rules.stamp.sha256,
         rules = rules.count(),
+        jarm_rules = rules.jarm_rule_count(),
         "服务产品规则已加载"
     );
     Ok(())
@@ -62,6 +65,7 @@ pub(super) struct RuleSet {
     pub stamp: Stamp,
     tls: Vec<Rule>,
     http: Vec<Rule>,
+    jarm_rules: jarm::JarmRules,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +74,8 @@ struct FileFormat {
     schema_version: u32,
     ruleset_revision: u32,
     rules: Vec<json::UniqueJson>,
+    #[serde(default)]
+    jarm_rules: Vec<json::UniqueJson>,
 }
 
 #[derive(Deserialize)]
@@ -147,6 +153,16 @@ fn short_text(text: &str, max: usize) -> bool {
     !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
 }
 
+fn valid_reference_url(value: &str) -> bool {
+    short_text(value, 2048)
+        && reqwest::Url::parse(value).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+}
+
 fn reserved_product(id: &str) -> bool {
     matches!(id, "cobalt_strike" | "asyncrat_family" | "qakbot" | "xmrig")
         || RETIRED_PRODUCT_IDS.contains(&id)
@@ -174,7 +190,7 @@ impl RuleSet {
         if file.rules.len() > MAX_RULES {
             return Err(format!("rules: 最多允许 {MAX_RULES} 条规则"));
         }
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashSet::new();
         let mut products = HashMap::new();
         let mut nodes = 0;
         let mut rules = Self {
@@ -185,6 +201,7 @@ impl RuleSet {
             },
             tls: Vec::new(),
             http: Vec::new(),
+            jarm_rules: jarm::JarmRules::default(),
         };
         for (index, json::UniqueJson(raw)) in file.rules.into_iter().enumerate() {
             let id = raw["id"].as_str().filter(|id| identifier(id));
@@ -211,7 +228,22 @@ impl RuleSet {
                 Source::HttpManagementPage => rules.http.push(rule),
             }
         }
+        rules.jarm_rules = jarm::JarmRules::compile(file.jarm_rules, &mut ids, |id| {
+            products.contains_key(id)
+                || matches!(
+                    id,
+                    "cobalt_strike" | "asyncrat_family" | "qakbot" | "sliver"
+                )
+        })?;
         Ok(rules)
+    }
+
+    pub fn jarm_rule(&self, fingerprint: &str) -> Option<&JarmRule> {
+        self.jarm_rules.lookup(fingerprint)
+    }
+
+    pub fn jarm_rule_count(&self) -> usize {
+        self.jarm_rules.count()
     }
 
     pub fn count(&self) -> usize {
@@ -325,15 +357,10 @@ impl RawRule {
         }
         if self.references.is_empty()
             || self.references.len() > 8
-            || self.references.iter().any(|reference| {
-                !short_text(reference, 2048)
-                    || !reqwest::Url::parse(reference).is_ok_and(|url| {
-                        url.scheme() == "https"
-                            && url.has_host()
-                            && url.username().is_empty()
-                            && url.password().is_none()
-                    })
-            })
+            || self
+                .references
+                .iter()
+                .any(|reference| !valid_reference_url(reference))
         {
             return Err(format!(
                 "{path}.references: 必须提供 1 至 8 个 HTTPS 参考链接"

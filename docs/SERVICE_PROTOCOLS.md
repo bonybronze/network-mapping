@@ -294,6 +294,8 @@ JARM 以 TLS 握手响应为依据。证书轮换后，握手响应特征保持�
 
 参考库包含 14 个完整指纹。新增 Sliver mTLS、Sliver 历史 TLS、DeimosC2、Metasploit SSL 监听器 2、QakBot、Dridex 样本 1、MacShellSwift、Merlin、TrickBot 历史 TLS 2，以及 Mythic／MacC2 的共享样本。`product_identification.jarm.reference_sample` 提供 `id`、`name`、`source_url`，以及公开资料提供时的历史网站重合数 `overlap`。重合数对应研究发布时的样本范围。[Salesforce 样本](https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers) · [F5 样本表](https://xc-www.f5.com/content/dam/f5-labs-v2/article/pdfs/2021-TLS-Telemetry-Report.pdf#page=36) · [PwC Sliver 观察](https://www.pwc.com/gx/en/issues/cybersecurity/cyber-threat-intelligence/cyber-year-in-retrospect/pdf/2022-year-in-retrospect-report.pdf#page=56)
 
+外部规则包可增加独立的 `jarm_rules`。匹配结果沿用 `reference_sample`，自定义命中带 `custom: true`，`source_url` 随配置提供。缺失、部分采集和未命中状态独立记录，证书及管理页候选继续按原有条件判定。 [自定义规则用法](SERVICE_PRODUCT_RULES.md#自定义-jarm-规则)
+
 新配置和缺省段默认启用。扫描节点本地 `config.toml` 的默认值如下。
 
 ```toml

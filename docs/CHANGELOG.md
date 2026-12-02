@@ -4,6 +4,8 @@
 
 ## 未发布
 
+- **自定义 JARM 规则** 外部产品规则包可加载独立的 `jarm_rules`，按完整指纹显示线索，还可为同一观测和 SNI 下的已有 C2 候选追加佐证。JARM 采集和匹配状态独立于证书与管理页判定。[规则配置和回放](SERVICE_PRODUCT_RULES.md#自定义-jarm-规则)
+
 - **C2 与 JARM** 内置规则 v11 补充 12 条证书、管理页及组合规则，JARM 参考样本从 4 个扩到 14 个。新增 `jarm` 精确检索和 `EXISTS(jarm)`，同端点可与 `product` 组合。新配置默认启用，未改动的初始远端配置在读取时升级并记录修订。[规则与覆盖范围](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则) · [JARM 配置与回填](SERVICE_PROTOCOLS.md#检测方式与-jarm-主动采集)
 
 - **服务产品规则 v11** 新增 AsyncRAT 2105 年到期证书样本和 Supershell 管理端候选。Supershell 需要同源落地页的标题和登录路径同时匹配。JARM 参考库新增 TrickBot 和 Metasploit 历史样本，命中在观测中显示来源。增加 14 条回放样本，涵盖证书变体、跨源跳转、JARM 佐证及独立样本命中。[识别和回放说明](SERVICE_PROTOCOLS.md#supershell-管理端)

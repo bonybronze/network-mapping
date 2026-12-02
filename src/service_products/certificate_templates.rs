@@ -194,7 +194,7 @@ fn sliver_mtls(leaf: &Value, context: &Context<'_>, jarm: &JarmObservation) -> O
             ],
             sni: Some(sni.into()),
             http_host: context.http_host.map(str::to_owned),
-            source_url: Some(reference.source_url.clone()),
+            source_url: reference.source_url.clone(),
         }],
     })
 }

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Evidence, service_fingerprint};
+use super::{Evidence, rules::JarmRule, service_fingerprint};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct DetectionMethod {
@@ -34,7 +34,10 @@ pub(crate) struct JarmObservation {
 pub(crate) struct JarmReference {
     pub id: String,
     pub name: String,
-    pub source_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlap: Option<u32>,
 }
@@ -180,34 +183,58 @@ fn historical_jarm_sample(fingerprint: &str) -> Option<&'static HistoricalJarmSa
         .find(|sample| sample.fingerprint == fingerprint)
 }
 
+pub(super) fn reserved_jarm_rule_id(id: &str) -> bool {
+    HISTORICAL_JARM_SAMPLES.iter().any(|sample| {
+        id == sample.id
+            || sample
+                .corroborates
+                .is_some_and(|(_, rule_id)| id == rule_id)
+    }) || id == "sliver_mtls_listener_profile"
+}
+
+pub(super) fn reserved_jarm_fingerprint(fingerprint: &str) -> bool {
+    historical_jarm_sample(fingerprint).is_some()
+}
+
 impl JarmObservation {
     pub(super) fn same_sni(&self, observed_sni: &str) -> bool {
-        self.sni
-            .as_deref()
-            .is_some_and(|sni| !sni.is_empty() && sni.eq_ignore_ascii_case(observed_sni))
+        self.sni.as_deref().is_some_and(|sni| {
+            !sni.is_empty()
+                && !sni.bytes().any(|byte| byte.is_ascii_whitespace())
+                && sni.eq_ignore_ascii_case(observed_sni)
+        })
     }
 
     pub(super) fn corroborate(
         &self,
         family: &str,
-        certificate_sni: Option<&str>,
+        evidence_sni: Option<&str>,
+        custom: Option<&JarmRule>,
     ) -> Option<Evidence> {
-        let sni = self.sni.as_deref().filter(|name| !name.is_empty())?;
-        if !self.same_sni(certificate_sni?) {
-            return None;
-        }
+        evidence_sni.filter(|name| self.same_sni(name))?;
         let fingerprint = self.fingerprint.as_deref()?;
-        let sample = historical_jarm_sample(fingerprint)?;
-        let (expected_family, rule_id) = sample.corroborates?;
-        (family == expected_family).then(|| Evidence {
+        let (rule_id, source_url) = if let Some(rule) = custom {
+            if !rule.supports(family) {
+                return None;
+            }
+            (rule.id.as_str(), rule.source_url.as_deref())
+        } else {
+            let sample = historical_jarm_sample(fingerprint)?;
+            let (expected_family, rule_id) = sample.corroborates?;
+            if family != expected_family {
+                return None;
+            }
+            (rule_id, Some(sample.source_url))
+        };
+        Some(Evidence {
             detection_method: Some("jarm".into()),
             rule_id: rule_id.into(),
             probe: "jarm".into(),
             field_path: format!("{}/fingerprint", self.field_path),
             details: vec![("fingerprint".into(), fingerprint.into())],
-            sni: Some(sni.into()),
+            sni: self.sni.clone(),
             http_host: None,
-            source_url: Some(sample.source_url.into()),
+            source_url: source_url.map(str::to_owned),
         })
     }
 }
@@ -358,7 +385,8 @@ pub(super) fn jarm(evidence: &[Value]) -> Option<JarmObservation> {
                     .map(|sample| JarmReference {
                         id: sample.id.into(),
                         name: sample.name.into(),
-                        source_url: sample.source_url.into(),
+                        source_url: Some(sample.source_url.into()),
+                        custom: false,
                         overlap: sample.overlap,
                     });
             Some(JarmObservation {
@@ -418,20 +446,21 @@ mod tests {
             let observation = result.product_identification.jarm.unwrap();
             let reference = observation.reference_sample.as_ref().unwrap();
             assert_eq!(reference.id, sample.id);
-            assert_eq!(reference.source_url, sample.source_url);
+            assert_eq!(reference.source_url.as_deref(), Some(sample.source_url));
+            assert!(!reference.custom);
             assert_eq!(reference.overlap, sample.overlap);
             if let Some((product, _)) = sample.corroborates {
                 assert!(
                     observation
-                        .corroborate(product, Some("ASSET.EXAMPLE"))
+                        .corroborate(product, Some("ASSET.EXAMPLE"), None)
                         .is_some()
                 );
                 assert!(
                     observation
-                        .corroborate(product, Some("other.example"))
+                        .corroborate(product, Some("other.example"), None)
                         .is_none()
                 );
-                assert!(observation.corroborate(product, None).is_none());
+                assert!(observation.corroborate(product, None, None).is_none());
             }
         }
         assert_eq!(fingerprints.len(), 14);

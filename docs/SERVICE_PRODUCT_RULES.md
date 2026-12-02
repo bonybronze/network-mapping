@@ -48,6 +48,39 @@ file = "product-rules.json"
 
 服务启动日志的 `ProductRulesLoaded` 事件包含来源、修订号、摘要和规则条数。将其与 `validate` 的结果核对。详情的 `product_identification.ruleset_revision` 与 `ruleset_sha256` 可核对实际执行过的规则包。
 
+## 自定义 JARM 规则
+
+在同一 JSON 的顶层添加可选的 `jarm_rules`。以下片段表示一条含两个指纹的参考规则。示例指纹用于说明格式，实际配置应填写已采集的完整指纹。
+
+```json
+{
+  "jarm_rules": [
+    {
+      "id": "lab_gateway_tls",
+      "name": "实验室网关 TLS",
+      "fingerprints": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "source_url": "https://inventory.example/jarm/lab-gateway",
+      "corroborates": ["sliver"]
+    }
+  ]
+}
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `id` | 稳定的规则 ID，与包内产品规则、自定义 JARM 规则和内置 JARM ID 共享校验 |
+| `name` | 端口详情显示的名称，最多 160 字节 |
+| `fingerprints` | 1 至 32 个完整的 62 位十六进制指纹，匹配时统一为小写。拒绝全零、重复及内置指纹 |
+| `source_url` | 可选的无凭据 HTTPS 引用链接 |
+| `corroborates` | 可选的 C2 产品 ID 列表，最多 16 个。可引用同一规则包的 C2 产品，以及内置代码识别的 `cobalt_strike`、`asyncrat_family`、`qakbot` 和 `sliver` |
+
+一个规则包最多包含 128 条自定义 JARM 规则。成功采集的指纹精确命中时，端口详情显示「自定义 JARM 线索」。省略 `corroborates` 时，规则独立提供线索。已有候选与 JARM 来自同一次服务观测，且证据中的非空 SNI 一致时，指定的候选才额外记录一条 JARM 佐证。JARM 缺失、部分采集、全部拒绝或成功未命中时，证书和管理页继续按原有证据判定。
+
+配置时可先导出内置包，将上面的 `jarm_rules` 合并到顶层并保留需要的 `rules`，然后用现有 `product-rules validate` 和 `product-rules test` 校验，再重启服务。启动日志及两条命令的摘要将显示自定义 JARM 规则数 `jarm_rules`。内置规则修订保持 v11，自定义内容随外部规则包 SHA-256 记录。已有原始观测可用于重建端点投影，以更新存量线索和佐证。
+
 ## 字段和条件
 
 | 字段 | 含义 |
@@ -99,6 +132,6 @@ file = "product-rules.json"
 
 ## 回放和搜索验证
 
-回放文件是 JSON 数组。每项含 `name`、原始 `data`、`expected_rule_ids` 和可选的 `observed_at`、`expected_status`、`expected_coverage`、`expected_paths`、`expected_jarm`。预期规则 ID 列表按集合比较，未命中用空数组。`expected_jarm` 提供预期的 `status` 和可选的历史 `sample_id`，只给 `status` 时要求该观测无参考样本。命令列出候选组件、规则 ID、原始路径和 JARM 观测，任何样本不符时返回非零退出码。证书与 JARM 的组合回放使用合成观测验证证据关联。[回放样本](examples/product-rules-fixtures.json)
+回放文件是 JSON 数组。每项含 `name`、原始 `data`、`expected_rule_ids` 和可选的 `observed_at`、`expected_status`、`expected_coverage`、`expected_paths`、`expected_jarm`。预期规则 ID 列表按集合比较，未命中用空数组。`expected_jarm` 提供预期的 `status` 和可选的历史 `sample_id`，自定义命中时可把 `sample_id` 设为对应的自定义规则 ID。只给 `status` 时要求该观测无参考样本。命令列出候选组件、规则 ID、原始路径和 JARM 观测，任何样本不符时返回非零退出码。证书与 JARM 的组合回放使用合成观测验证证据关联。[回放样本](examples/product-rules-fixtures.json)
 
 新扫描使用启动时加载的规则。资产详情在原始证据仍可用时可按新规则重算。搜索读取已保存的投影，存量结果需用同一份规则包重建。重建期间固定进程内规则快照，续跑要求规则版本、摘要和内置判定逻辑版本与断点一致。旧版本已开始的重建应使用原程序完成后再升级。验证新增规则时核对 `product = 产品ID`，删除规则时核对旧候选已从重放后的投影消失。[投影升级与回滚](SERVICE_PROTOCOLS.md#存储升级与回滚)

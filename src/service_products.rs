@@ -224,7 +224,14 @@ fn evaluate(
     };
 
     result.product_identification.detection_methods = detection_methods::catalog(evidence);
-    result.product_identification.jarm = detection_methods::jarm(evidence);
+    let mut jarm = detection_methods::jarm(evidence);
+    let custom_jarm = jarm
+        .as_ref()
+        .and_then(|observation| rules.jarm_rule(observation.fingerprint.as_deref()?));
+    if let (Some(observation), Some(rule)) = (&mut jarm, custom_jarm) {
+        observation.reference_sample = Some(rule.reference());
+    }
+    result.product_identification.jarm = jarm;
 
     let historical_matches = certificate_templates::matches(data);
     for hit in certificate.matches.iter().chain(&historical_matches) {
@@ -368,10 +375,9 @@ fn evaluate(
     if let Some(jarm) = &result.product_identification.jarm {
         for product in &mut result.products {
             if product.evidence.len() < MAX_EVIDENCE
-                && let Some(support) = product
-                    .evidence
-                    .iter()
-                    .find_map(|evidence| jarm.corroborate(&product.id, evidence.sni.as_deref()))
+                && let Some(support) = product.evidence.iter().find_map(|evidence| {
+                    jarm.corroborate(&product.id, evidence.sni.as_deref(), custom_jarm)
+                })
             {
                 product.evidence.push(support);
             }
