@@ -5,7 +5,7 @@
 [项目首页](../README.md) · [文档中心](README.md)
 
 本文是服务端部署入口，面向 Linux，覆盖部署选型、安装顺序、原生服务托管和升级。容器的具体命令见 [Docker 部署指南](DOCKER.md)；扫描节点见[扫描端部署指南](https://github.com/wshijiang/Network-Mapping-Scanner/blob/main/docs/DEPLOYMENT.md)。已有 PG 扫描结果的升级必须先阅读[Elasticsearch 存储与迁移](ELASTICSEARCH.md)，不能按空库流程直接切换。
-Docker 环境变量的全部字段、默认值及 Compose 设置见 [完整配置参考](DOCKER_CONFIGURATION.md)。
+Docker 环境变量的全部字段、默认值及 Compose 设置见[完整配置参考](DOCKER_CONFIGURATION.md)。前端默认由服务端托管，也可独立托管后采用前端服务器转发或浏览器直连。见[前端部署](FRONTEND_DEPLOYMENT.md)。
 
 可信 IOC 自动标记和 AI 审核通过数据库与 Web 管理，无需修改扫描器。部署时可配置
 `NM_INTEL_LOCAL_ROOT`、只读来源文件挂载，并在 Web 保存数据库加密凭据或配置服务端凭据
@@ -59,6 +59,7 @@ PG/ES 通常仅对服务端网络开放，扫描节点不需要直接连接存�
 | 原生文件部署 | 默认 `--config-source file`，通过 `--config` 指定 TOML | 重启进程 |
 | 标准 Docker/Compose | 镜像默认 `--config-source env`，内置容器默认值 + `NM__…` 环境变量 | `up -d --force-recreate` |
 | Web 运行策略 | 已发布的数据库值；TOML/env 仅在记录缺失时初始化 | 按[运行时配置](RUNTIME_CONFIGURATION.md)发布与同步 |
+| 前端部署 | Web/CLI 保存数据库修订，启动配置中明确填写的字段优先 | 重启服务端，按需更新静态启动文件 |
 
 文件模式不会合并 `NM__…` 环境变量；容器 env 模式不会读取宿主机 `config.toml`。不要同时修改两处并期待自动覆盖。
 
@@ -233,7 +234,7 @@ enabled = false
 # 关闭 TLS 后可省略 certificate_chain_file 和 private_key_file，也不会读取已有证书路径
 ```
 
-关闭 TLS 时只接受回环 IP 字面量：IPv4 的 `127.0.0.0/8` 或 IPv6 的 `::1`。`0.0.0.0`、`::`、内网/公网地址和 `localhost` 等主机名均会在连接数据库前被拒绝；不会自动修改监听地址。程序直接绑定校验通过的 IP，不通过 DNS 解析。该开关与 PostgreSQL 的 `database.tls`、Elasticsearch 的 HTTPS 配置互相独立。
+原生部署关闭 TLS 时只接受 IPv4 `127.0.0.0/8` 或 IPv6 `::1` 的回环 IP 字面量。程序直接绑定校验通过的 IP。应用端 TLS 与 PostgreSQL 的 `database.tls`、Elasticsearch 的 HTTPS 配置独立。Docker bridge 容器可显式选择本机 HTTP 或反代 HTTPS，配置及端口映射见 [Docker 连接模式](DOCKER.md#docker-连接模式)。
 
 本机可通过 `curl --fail http://127.0.0.1:9999/login` 验证页面；本地 HTTP 会话 Cookie 不设 `Secure`，响应不下发 HSTS，HttpOnly 和 SameSite 规则继续生效。原有浏览器 HSTS 缓存可能仍将曾访问的域名升级到 HTTPS。
 
@@ -455,7 +456,7 @@ sudo journalctl -u network-mapping-server -n 100 --no-pager
 | PG 连接或初始化失败 | 实际 TCP 密码认证、库名、角色/schema 所有权、SQL 文件路径和读取权限 |
 | ES 校验失败 | 版本、认证、CA、索引权限及已有回执关联；禁止用空索引掩盖丢失数据 |
 | TLS 加载失败 | PEM 文件、私钥与证书匹配、服务用户权限 |
-| 关闭 TLS 后拒绝启动 | `server.host` 必须为回环 IP 字面量，例如 `127.0.0.1` 或 `::1`；不能沿用 `0.0.0.0` |
+| 关闭 TLS 后拒绝启动 | 原生部署请使用 `127.0.0.1` 或 `::1` 等回环 IP。Docker bridge 使用通配监听时请配置[本机 HTTP 或可信反代](DOCKER.md#docker-连接模式) |
 | 页面或资源 404 | `frontend.directory` 下四个入口和 `assets/` 是否来自完整构建 |
 | systemd 反复重启 | 绝对 ExecStart、用户、WorkingDirectory、文件权限及 journal 中首个错误 |
 | 改 TOML 后策略不变 | 该策略可能已入库，应在运行时配置页发布 |

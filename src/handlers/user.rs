@@ -1,4 +1,5 @@
 use actix_web::cookie::time::OffsetDateTime;
+use actix_web::http::header;
 use actix_web::{HttpRequest, HttpResponse, Responder, cookie, cookie::Cookie, get, post, web};
 use deadpool_postgres::Pool;
 use serde_json::json;
@@ -291,6 +292,8 @@ pub(crate) async fn user_login_h(
         true => {
             // 使用 401 Unauthorized 表示还需要继续验证 TOTP Token
             HttpResponse::Unauthorized()
+                .insert_header((header::CACHE_CONTROL, "no-store"))
+                .insert_header((crate::frontend_deployment::CSRF_HEADER, csrf_token.as_str()))
                 .cookie(cookies)
                 .cookie(cookie_csrf_token)
                 .json(json!({
@@ -300,6 +303,8 @@ pub(crate) async fn user_login_h(
                 }))
         }
         false => HttpResponse::Ok()
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .insert_header((crate::frontend_deployment::CSRF_HEADER, csrf_token.as_str()))
             .cookie(cookies)
             .cookie(cookie_csrf_token)
             .json(json!({
@@ -332,20 +337,10 @@ async fn user_logout(
                 AuditEvent::user("authentication", "auth.logout", "success", &user);
             audit_event.response_status = Some(200);
             write_standalone(p, &AuditContext::from_request(&req), &audit_event).await;
-            let cookies = Cookie::build("session", &c_s)
-                .path("/")
-                .http_only(true)
-                .secure(crate::tls::request_uses_https(&req))
-                .expires(OffsetDateTime::UNIX_EPOCH)
-                .finish();
-            let cookie_csrf_token = Cookie::build("csrf_token", tmp_csrf_t)
-                .path("/")
-                .secure(crate::tls::request_uses_https(&req))
-                .expires(OffsetDateTime::UNIX_EPOCH)
-                .finish();
+            let (session_cookie, csrf_cookie) = expired_auth_cookies(&req, &c_s, tmp_csrf_t);
             HttpResponse::Ok()
-                .cookie(cookies)
-                .cookie(cookie_csrf_token)
+                .cookie(session_cookie)
+                .cookie(csrf_cookie)
                 .finish()
         }
         Err(e) => {

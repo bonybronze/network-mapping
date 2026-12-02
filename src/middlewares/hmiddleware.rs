@@ -64,6 +64,13 @@ where
     forward_ready!(service);
 
     fn call(&self, req: ServiceRequest) -> Self::Future {
+        if !crate::tls::docker_http_request_allowed(req.request()) {
+            return Box::pin(async {
+                Err(actix_web::error::ErrorForbidden(
+                    "请通过本机地址或配置的可信 HTTPS 反向代理访问",
+                ))
+            });
+        }
         let immutable_asset = req.path().starts_with("/assets/");
         let https = crate::tls::request_uses_https(req.request());
         let fut = self.service.call(req);

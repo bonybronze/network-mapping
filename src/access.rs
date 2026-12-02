@@ -279,6 +279,7 @@ impl Access {
             && matches!(
                 path,
                 "/api/access"
+                    | crate::frontend_deployment::SESSION_PATH
                     | "/api/userinfo/get"
                     | "/api/totp/get"
                     | "/api/user/security/login-ip-allowlist"

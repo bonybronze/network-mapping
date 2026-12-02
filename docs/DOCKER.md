@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [文档中心](README.md) · [常规部署](DEPLOYMENT.md)
 
-服务端镜像包含 Rust 后端、固定提交的 Vue 前端 dist、SQL 和模板；PostgreSQL、Elasticsearch 独立运行。
+默认服务端镜像包含 Rust 后端、固定提交的 Vue 前端 dist、SQL 和模板。PostgreSQL、Elasticsearch 独立运行。独立前端可复用默认镜像，也可构建 `server-only` 目标。见[前端分离部署](FRONTEND_DEPLOYMENT.md#docker-镜像)。
 全部环境变量、类型、容器默认值、生效规则和 Compose 设置见 [Docker 完整配置参考](DOCKER_CONFIGURATION.md)。
 镜像地址为 `ghcr.io/wshijiang/network-mapping-server`，支持 Linux AMD64/ARM64。
 Rust 使用 1.99.0、Node 26.11.1、pnpm 11.9.0；构建与运行环境采用 Debian 12，基础镜像固定多架构 digest。
@@ -124,13 +124,9 @@ env 模式的相对路径以进程工作目录为基准。日志和 Web 检查�
 Web 管理的运行设置继续以数据库为准，env 只提供缺失记录的初始值。
 修改 `.env` 后执行 `docker compose ... up -d --force-recreate` 重新注入环境，单纯 restart 不更新环境。
 
-准备可信 TLS 文件 `docker/runtime/tls/cert.pem`、`key.pem` 和 `ca.pem`；
+使用服务端 HTTPS 时，准备可信 TLS 文件 `docker/runtime/tls/cert.pem`、`key.pem` 和 `ca.pem`。
 ca.pem 用于容器健康探针，必须能验证 cert.pem。`.env` 的 `SERVER_TLS_NAME` 填证书中的真实 DNS 名，
 `SERVER_IMAGE` 填已批准的版本或完整 digest。标准 Compose 默认启用 TLS，宿主机代理的上游使用 HTTPS，并按项目说明配置可信代理。
-
-服务端也支持 `NM__TLS__ENABLED=false`，但必须同时设置 `NM__SERVER__HOST=127.0.0.1` 或 `::1`；此时无需服务端证书和私钥，其他密钥和数据库配置仍必需。文件模式使用 `[tls] enabled = false`。旧配置省略开关仍启用 TLS。
-
-回环绑定限制作用于**容器内部**。普通 bridge 网络中的宿主机端口映射和独立代理容器无法访问该 HTTP 监听，不能通过修改 `SERVER_BIND_ADDRESS` 绕过限制；标准 Compose 应保留 TLS。需要 HTTP 上游时，代理应与服务端共享网络命名空间，或在 Linux 上使用经过配置的 host 网络并由同机代理访问。外部入口继续使用 HTTPS，协议转发头设置见[部署指南](DEPLOYMENT.md#本地-http)。
 
 镜像健康探针自动读取 `NM__TLS__ENABLED`、`NM__SERVER__HOST` 和 `NM__SERVER__PORT`（支持对应 `_FILE`），关闭 TLS 时使用 HTTP 且不读取 CA；开启 TLS 时验证 `SERVER_TLS_NAME` 和 CA 链。`0.0.0.0`、`::` 分别探测对应地址族的回环地址，支持 IPv6 和自定义端口。本地探针不经过容器的出站代理，不会尝试另一协议作为失败回退。`SERVER_TLS_CA_FILE` 可覆盖探针 CA 路径，默认 `/etc/network-mapping/tls/ca.pem`。
 
@@ -157,6 +153,29 @@ sudo chmod 0400 docker/runtime/tls/cert.pem docker/runtime/tls/key.pem docker/ru
 
 如果还有 `elasticsearch-ca.pem`，也需给 UID 10001 读取权限。不要把客户端所需 CA 与服务端私钥一起复制到扫描节点。
 
+## Docker 连接模式
+
+标准 Compose 默认使用服务端 HTTPS，可将宿主机端口发布到需要提供服务的地址。镜像会声明 `NM_DEPLOYMENT=docker`，CLI 和 Web 配置检查会独立报告部署方式、配置来源及生效的连接模式。容器挂载 TOML 时仍显示为 Docker。
+
+### 本机 HTTP
+
+在标准 bridge Compose 的 `.env` 设置以下值，重建容器后访问 `http://127.0.0.1:9999`。仍需准备常规应用密钥及数据库配置。
+
+```dotenv
+NM__TLS__ENABLED=false
+NM__TLS__DOCKER_HTTP=local
+NM__SERVER__HOST=0.0.0.0
+SERVER_BIND_ADDRESS=127.0.0.1
+```
+
+容器监听所有容器接口以接收端口映射，Compose 只发布宿主机回环端口，应用只接受回环 IP 或 `localhost` 的 HTTP Host。自定义 `docker run` 时同时使用 `-p 127.0.0.1:9999:9999` 与 `-e SERVER_BIND_ADDRESS=127.0.0.1`。应用校验声明的宿主机地址，实际发布规则由容器运行时决定。此模式供同机浏览器和扫描器使用。镜像健康探针走 HTTP，可省略 TLS 文件和挂载。
+
+### 反代 HTTPS
+
+需要对外访问时，由反向代理监听 HTTPS。在隔离的容器网络中反代到服务端的 HTTP 端口，设置 `NM__TLS__ENABLED=false`、`NM__TLS__DOCKER_HTTP=reverse_proxy`、`NM__SERVER__HOST=0.0.0.0` 和 `NM__TLS__PROXY_PEER`。最后一项填写服务端看到的代理连接来源 IP，建议为代理分配固定地址。服务端端口仅在专用网络内提供，或按标准 Compose 保持回环发布。代理必须覆盖客户端提供的 `X-Forwarded-Proto`，发给服务端的值应为单个 `https`。服务端仅接受匹配来源 IP 与该协议头的应用请求，容器内部的回环 `/healthz` 仍可直接探测。
+
+挂载 TOML 时使用 `[tls] enabled = false`、`docker_http = "local"` 或 `"reverse_proxy"`，反代另设 `proxy_peer`。Compose 仍负责宿主机发布地址，文件模式的探针命令应显式传入 `http`、容器监听地址和端口。Linux host 网络示例使用 `server.host = "127.0.0.1"`、`tls.enabled = false` 和默认 `docker_http = "disabled"`。
+
 ## Compose 示例
 
 需要 Docker Compose 2.20.0 或更新版本（支持可选启动依赖）。
@@ -174,7 +193,7 @@ docker compose --env-file docker/.env -f docker/compose.example.yml logs --tail=
 `.env.example` 默认启用 `local-postgres,local-elasticsearch` 两个 profile，
 部署一个服务端、一套 PG 18 和 ES 9.5.0，数据库没有宿主机端口映射；PG 18 卷挂载到
 `/var/lib/postgresql`。服务端默认只发布宿主机 127.0.0.1:9999；需要直接访问时在 .env 明确设置
-`SERVER_BIND_ADDRESS=0.0.0.0` 并配置防火墙、可信 DNS 和证书。
+`SERVER_BIND_ADDRESS=0.0.0.0`、保持服务端 HTTPS，并配置防火墙、可信 DNS 和证书。
 
 已有 PostgreSQL 和 Elasticsearch 时，在 `docker/.env` 清空 profile 并指定地址和认证：
 
@@ -253,7 +272,7 @@ ES 示例关闭认证，只适用于隔离的单宿主机网络。生产应按 [
 server-data 保存诊断与可选 MaxMind 数据，server-logs 保存滚动 JSON 日志；数据库分别有独立数据卷。
 docker stdout 日志限制为 3×10MiB，应用文件日志仍需外部保留/轮转管理。
 不要执行 `down -v` 清空生产数据。启动依赖健康检查仅控制启动顺序；服务端健康探针报告
-`/healthz` 的近期 PG/ES 就绪状态，不检查前端资源或完整业务流程。pgBackRest Web 桥接默认关闭，备份由独立服务或宿主机负责。
+`/healthz` 的近期 PG/ES 就绪状态，不检查前端资源或完整业务流程。Docker 的数据备份由宿主机、独立备份服务或数据库平台负责。
 
 ## 首次登录与联调
 
@@ -278,6 +297,12 @@ sudo curl --fail --show-error --silent --cacert docker/runtime/tls/ca.pem \
 随后从浏览器和**实际扫描节点**访问正式域名，检查静态资源、管理员登录和 API 鉴权。`SERVER_TLS_NAME` 只用于容器探针，不会创建 DNS 记录，也不会让客户端自动信任证书。使用 443 代理入口时，节点配置的是代理域名及 443，而非 Compose 内部服务名 `server` 或容器监听端口。
 
 在控制台创建扫描器，按[扫描端部署指南](https://github.com/wshijiang/Network-Mapping-Scanner/blob/main/docs/DEPLOYMENT.md)完成注册。确认心跳、`accepting_tasks`、地址族/profile、首个授权任务、结果上传及搜索。`healthy` 表示近期 PG/ES 检查通过，不替代这组验收。
+
+## Docker 备份
+
+Docker 服务端禁用控制台的 pgBackRest 管理。该规则同时适用于环境变量配置和挂载 TOML。控制台隐藏「数据备份」，备份汇总、任务及日志查询、手动备份和 WAL 检查 API 对已登录管理员返回 `403` 和 `backup_management_unavailable`。已有备份任务及审计记录保留。
+
+升级已有自定义桥接时，先将备份调度迁到宿主机、独立备份服务或数据库平台，并验证任务能成功执行。旧 `NM__BACKUP__ENABLED=true` 或 TOML `backup.enabled=true` 会在启动时提示该设置不生效。部署仍需按恢复目标保存配对的 PostgreSQL 备份、Elasticsearch 快照、配置和长期密钥。
 
 ## 升级与恢复
 

@@ -1,6 +1,6 @@
 //! Bounded immutable discovery snapshots, separate from DNS resource records.
 use super::*;
-use crate::domain_discovery::{Evidence, MAX_NAMES};
+use crate::domain_discovery::Evidence;
 impl ElasticsearchService {
     fn discovery_index(&self) -> String {
         format!("{}-discovery-v1", self.inner.config.dns_record_index)
@@ -32,7 +32,7 @@ impl ElasticsearchService {
         .map(|_| ())
     }
     pub(crate) async fn discovery_read(&self, id: Uuid, owner: i32) -> Result<Evidence, String> {
-        let doc = self
+        let mut doc = self
             .send_json_request(
                 ElasticsearchOperation::DomainFilter,
                 Method::GET,
@@ -43,7 +43,7 @@ impl ElasticsearchService {
         if doc.pointer("/_source/owner_id").and_then(Value::as_i64) != Some(i64::from(owner)) {
             return Err("not found".into());
         }
-        serde_json::from_value(doc["_source"]["evidence"].clone())
+        serde_json::from_value(doc["_source"]["evidence"].take())
             .map_err(|_| "invalid discovery evidence".into())
     }
     pub(crate) async fn discovery_relations(
@@ -51,7 +51,7 @@ impl ElasticsearchService {
         owner: i32,
         domain: &str,
     ) -> Result<Value, String> {
-        let result=self.send_json_request(ElasticsearchOperation::DomainFilter,Method::POST,&format!("/{}/_search?ignore_unavailable=true",self.discovery_index()),|r|r.json(&json!({"size":20,"track_total_hits":true,"sort":[{"fetched_at":"desc"}],"query":{"bool":{"filter":[{"term":{"owner_id":owner}}],"should":[{"term":{"names":domain}},{"term":{"seed":domain}},{"wildcard":{"names":format!("*.{domain}")}}],"minimum_should_match":1}}}))).await?;
+        let result=self.send_json_request(ElasticsearchOperation::DomainFilter,Method::POST,&format!("/{}/_search?ignore_unavailable=true",self.discovery_index()),|r|r.json(&json!({"size":20,"_source":false,"track_total_hits":true,"sort":[{"fetched_at":"desc"}],"query":{"bool":{"filter":[{"term":{"owner_id":owner}}],"should":[{"term":{"names":domain}},{"term":{"seed":domain}},{"wildcard":{"names":format!("*.{domain}")}}],"minimum_should_match":1}}}))).await?;
         validate_scan_search_response(&result)?;
         Ok(result)
     }
@@ -59,6 +59,7 @@ impl ElasticsearchService {
     pub(crate) async fn automatic_inventory_domains(
         &self,
         rule: &Value,
+        limit: usize,
     ) -> Result<(Vec<String>, bool), String> {
         let networks = rule["authorized_cidrs"]
             .as_array()
@@ -95,28 +96,95 @@ impl ElasticsearchService {
                 {"terms":{"record_type":["A","AAAA"]}},
                 {"bool":{"should":network_filters,"minimum_should_match":1}}
             ],"must_not":exclude}},
-            "aggs":{"domains":{"composite":{"size":MAX_NAMES + 1,"sources":[{"name":{"terms":{"field":"domain"}}}]}}}
+            "aggs":{"domains":{"composite":{"size":1000,"sources":[{"name":{"terms":{"field":"domain"}}}]}}}
         });
-        let result = self
+        let point_in_time = self
             .send_json_request(
                 ElasticsearchOperation::DomainFilter,
                 Method::POST,
-                &format!("/{}/_search", self.inner.config.dns_record_index),
-                |request| request.json(&query),
+                &format!(
+                    "/{}/_pit?keep_alive=45s&allow_partial_search_results=false",
+                    self.inner.config.dns_record_index
+                ),
+                |request| request,
             )
             .await?;
-        validate_scan_search_response(&result)?;
-        let matches = result
-            .pointer("/aggregations/domains/buckets")
-            .and_then(Value::as_array)
-            .ok_or("inventory domain aggregation is missing")?;
-        let domains = matches
-            .iter()
-            .take(MAX_NAMES)
-            .filter_map(|bucket| bucket.pointer("/key/name").and_then(Value::as_str))
-            .filter_map(|name| crate::dns::canonical_scan_domain(name).ok())
-            .collect();
-        Ok((domains, matches.len() > MAX_NAMES))
+        validate_scan_search_response(&point_in_time)?;
+        let mut pit_id = point_in_time["id"]
+            .as_str()
+            .ok_or("inventory PIT missing id")?
+            .to_owned();
+        let domains = tokio::time::timeout(
+            Duration::from_secs(100),
+            self.inventory_pages(query, &mut pit_id, limit),
+        )
+        .await;
+        // Expiry also releases the PIT if the worker is cancelled during cleanup.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.send_json_request(
+                ElasticsearchOperation::DomainFilter,
+                Method::DELETE,
+                "/_pit",
+                |request| request.json(&json!({"id":pit_id})),
+            ),
+        )
+        .await;
+        domains.map_err(|_| "inventory domain pagination timed out".to_owned())?
+    }
+
+    async fn inventory_pages(
+        &self,
+        mut query: Value,
+        pit_id: &mut String,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool), String> {
+        let mut domains = std::collections::BTreeSet::new();
+        let mut truncated = false;
+        let last_page = limit.div_ceil(1000) + 1;
+        // Bound work even when malformed historical keys fail canonicalization.
+        for page in 0..=last_page {
+            query["pit"] = json!({"id":pit_id,"keep_alive":"45s"});
+            let result = self
+                .send_json_request(
+                    ElasticsearchOperation::DomainFilter,
+                    Method::POST,
+                    "/_search?allow_partial_search_results=false",
+                    |request| request.json(&query),
+                )
+                .await?;
+            if let Some(latest_id) = result["pit_id"].as_str() {
+                latest_id.clone_into(pit_id);
+            }
+            validate_scan_search_response(&result)?;
+            let matches = result
+                .pointer("/aggregations/domains/buckets")
+                .and_then(Value::as_array)
+                .ok_or("inventory domain aggregation is missing")?;
+            for name in matches
+                .iter()
+                .filter_map(|bucket| bucket.pointer("/key/name").and_then(Value::as_str))
+                .filter_map(|name| crate::dns::canonical_scan_domain(name).ok())
+            {
+                if domains.len() == limit && !domains.contains(&name) {
+                    return Ok((domains.into_iter().collect(), true));
+                }
+                domains.insert(name);
+            }
+            let Some(after) = result
+                .pointer("/aggregations/domains/after_key")
+                .filter(|_| !matches.is_empty())
+            else {
+                break;
+            };
+            let cursor = &mut query["aggs"]["domains"]["composite"]["after"];
+            if *cursor == *after {
+                return Err("inventory domain cursor did not advance".into());
+            }
+            *cursor = after.clone();
+            truncated = page == last_page;
+        }
+        Ok((domains.into_iter().collect(), truncated))
     }
 }
 
@@ -239,7 +307,10 @@ mod tests {
             "authorized_cidrs":["192.0.2.0/24","2001:db8::/32"],
             "excluded_domains":["private.example.net"],
         });
-        let (domains, truncated) = service.automatic_inventory_domains(&rule).await.unwrap();
+        let (domains, truncated) = service
+            .automatic_inventory_domains(&rule, crate::limits::Limits::default().discovery_names)
+            .await
+            .unwrap();
         assert_eq!(
             domains,
             [
@@ -250,7 +321,10 @@ mod tests {
         );
         assert!(!truncated);
         rule["resolver_id"] = json!("internal");
-        let (domains, _) = service.automatic_inventory_domains(&rule).await.unwrap();
+        let (domains, _) = service
+            .automatic_inventory_domains(&rule, crate::limits::Limits::default().discovery_names)
+            .await
+            .unwrap();
         assert_eq!(domains, ["site.example.net"]);
         service
             .send_json_request(

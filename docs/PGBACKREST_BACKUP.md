@@ -1,5 +1,7 @@
 # pgBackRest 备份管理使用指南
 
+本文的控制台备份管理适用于原生部署。Docker 部署由宿主机、独立备份服务或数据库平台执行备份，既有自定义桥接的迁移见 [Docker 备份](DOCKER.md#docker-备份)。
+
 本文说明如何为 Network Mapping 使用的 PostgreSQL 部署 pgBackRest，并通过系统管理页面
 查看备份、手动执行备份、检查 WAL 归档以及查看任务日志。文中的路径、PostgreSQL 版本、
 服务账户和存储参数都是示例，上线前必须按实际环境调整。

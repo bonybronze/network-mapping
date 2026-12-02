@@ -44,17 +44,64 @@ async fn list(pool: web::Data<Pool>, user: UserBaseI) -> HttpResponse {
 async fn detail(pool: web::Data<Pool>, user: UserBaseI, id: web::Path<Uuid>) -> HttpResponse {
     respond(owned(&pool, user.id, *id).await)
 }
+
+#[derive(Deserialize)]
+struct ResultsQuery {
+    page: Option<usize>,
+    search: Option<String>,
+    relation: Option<String>,
+    certificate_id: Option<i64>,
+}
+
+const RESULT_PAGE_SIZE: usize = 100;
+
 async fn result(
     pool: web::Data<Pool>,
     es: web::Data<ElasticsearchService>,
     runtime: web::Data<crate::runtime_config::RuntimeSettings>,
     user: UserBaseI,
     id: web::Path<Uuid>,
+    query: web::Query<ResultsQuery>,
 ) -> HttpResponse {
-    respond(async {let evidence=results(&pool,&es,user.id,*id).await?;let policy=runtime.dns_follow_up.get().await.value;
-        let excluded:Vec<_>=evidence.candidates.iter().filter(|c|!policy.allows_domain(&c.name)).map(|c|c.name.clone()).collect();
-        let tasks=pool.get().await?.query("SELECT domain,task_id FROM domain_discovery_dns_target WHERE job_id=$1", &[&*id]).await?;
-        Ok(json!({"evidence":evidence,"excluded":excluded,"dns_tasks":tasks.iter().map(|r|json!({"domain":r.get::<_,String>(0),"task_id":r.get::<_,String>(1)})).collect::<Vec<_>>()}))}.await)
+    respond(async {
+        let mut evidence = results(&pool, &es, user.id, *id).await?;
+        let page = query.page.unwrap_or_default().min(1000);
+        let offset = page * RESULT_PAGE_SIZE;
+        if let Some(certificate_id) = query.certificate_id {
+            let certificate = evidence.certificates.iter().find(|cert| cert.crtsh_id == certificate_id).ok_or_else(Error::missing)?;
+            let names: Vec<_> = certificate.names.iter().skip(offset).take(RESULT_PAGE_SIZE).collect();
+            return Ok(json!({"names": names, "total": certificate.names.len(), "page": page, "page_size": RESULT_PAGE_SIZE}));
+        }
+        let total = evidence.candidates.len();
+        let pagination = if query.page.is_some() {
+            let search = query.search.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
+            evidence.candidates.retain(|candidate| {
+                candidate.name.contains(&search) && query.relation.as_ref().is_none_or(|relation| relation.is_empty() || candidate.relation == *relation)
+            });
+            let matched = evidence.candidates.len();
+            evidence.candidates = evidence.candidates.into_iter().skip(offset).take(RESULT_PAGE_SIZE).collect();
+            for cert in &mut evidence.certificates {
+                cert.names.clear();
+            }
+            Some(json!({"page":page,"page_size":RESULT_PAGE_SIZE,"total":total,"matched":matched}))
+        } else {
+            None
+        };
+        let policy = runtime.dns_follow_up.get().await.value;
+        let excluded: Vec<_> = evidence.candidates.iter().filter(|c| !policy.allows_domain(&c.name)).map(|c| &c.name).collect();
+        let client = pool.get().await?;
+        let tasks = if query.page.is_some() {
+            let names = evidence.candidates.iter().map(|c| c.name.as_str()).collect::<Vec<_>>();
+            client.query("SELECT domain,task_id FROM domain_discovery_dns_target WHERE job_id=$1 AND domain=ANY($2::TEXT[])", &[&*id,&names]).await?
+        } else {
+            client.query("SELECT domain,task_id FROM domain_discovery_dns_target WHERE job_id=$1", &[&*id]).await?
+        };
+        let mut data = json!({"evidence":evidence,"excluded":excluded,"dns_tasks":tasks.iter().map(|r|json!({"domain":r.get::<_,String>(0),"task_id":r.get::<_,String>(1)})).collect::<Vec<_>>()});
+        if let Some(pagination) = pagination {
+            data["pagination"] = pagination;
+        }
+        Ok(data)
+    }.await)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -208,11 +255,21 @@ async fn read_relations(
 ) -> Result<Value> {
     let domain =
         crate::dns::canonical_scan_domain(domain).map_err(|_| Error::bad("invalid_domain"))?;
+    let limits = {
+        let client = pool.get().await?;
+        crate::limits::read(&client)
+            .await
+            .map_err(|_| Error::unavailable())?
+            .value
+    };
     let hits = es
         .discovery_relations(owner, &domain)
         .await
         .map_err(|_| Error::unavailable())?;
-    let mut sources = vec![];
+    let mut projection = RelationProjection {
+        truncated: hits["hits"]["total"]["value"].as_u64().unwrap_or(0) > 20,
+        ..RelationProjection::default()
+    };
     for hit in hits["hits"]["hits"].as_array().into_iter().flatten() {
         let Some(id) = hit["_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
             continue;
@@ -225,28 +282,58 @@ async fn read_relations(
         if !matches!(visible["status"].as_str(), Some("succeeded" | "partial")) {
             continue;
         }
-        let evidence: Evidence = serde_json::from_value(hit["_source"]["evidence"].clone())
+        let evidence = es
+            .discovery_read(id, owner)
+            .await
             .map_err(|_| Error::unavailable())?;
-        sources.push((id, evidence));
+        projection.add(&domain, id, evidence, limits);
     }
-    Ok(project_relations(
-        &domain,
-        sources,
-        hits["hits"]["total"]["value"].as_u64().unwrap_or(0) > 20,
-    ))
+    Ok(projection.finish(&domain))
 }
+
+#[cfg(test)]
 pub(super) fn project_relations(
     domain: &str,
     sources: Vec<(Uuid, Evidence)>,
-    mut truncated: bool,
+    truncated: bool,
+    limits: Limits,
 ) -> Value {
-    let mut certificates = BTreeMap::<String, Certificate>::new();
-    let mut names = BTreeMap::<String, BTreeSet<i64>>::new();
-    let mut stored_names = 0;
-    let mut jobs = vec![];
+    let mut projection = RelationProjection {
+        truncated,
+        ..RelationProjection::default()
+    };
     for (id, evidence) in sources {
-        jobs.push(id);
-        truncated |= evidence.truncated
+        projection.add(domain, id, evidence, limits);
+    }
+    projection.finish(domain)
+}
+
+#[derive(Default)]
+struct RelationProjection {
+    certificates: BTreeMap<String, Certificate>,
+    names: BTreeMap<String, BTreeSet<i64>>,
+    stored_names: usize,
+    jobs: Vec<Uuid>,
+    truncated: bool,
+}
+
+impl RelationProjection {
+    fn merge_name(&mut self, name: &str, ids: impl IntoIterator<Item = i64>, limit: usize) {
+        if self.names.len() >= limit && !self.names.contains_key(name) {
+            self.truncated = true;
+            return;
+        }
+        let retained = self.names.entry(name.to_owned()).or_default();
+        for id in ids {
+            if retained.insert(id) && retained.len() > MAX_CERTIFICATES {
+                retained.pop_last();
+            }
+        }
+    }
+
+    fn add(&mut self, domain: &str, id: Uuid, evidence: Evidence, limits: Limits) {
+        self.jobs.push(id);
+        self.truncated |= evidence.truncated
             || evidence.incomplete_certificates > 0
             || !evidence.source_errors.is_empty();
         // Hierarchical children remain visible even when the seed itself is not a SAN.
@@ -255,14 +342,11 @@ pub(super) fn project_relations(
             .iter()
             .filter(|c| within_seed(c.name.strip_prefix("*.").unwrap_or(&c.name), domain))
         {
-            if names.len() < MAX_NAMES || names.contains_key(&candidate.name) {
-                names
-                    .entry(candidate.name.clone())
-                    .or_default()
-                    .extend(candidate.certificate_ids.iter().copied());
-            } else {
-                truncated = true;
-            }
+            self.merge_name(
+                &candidate.name,
+                candidate.certificate_ids.iter().copied(),
+                limits.discovery_names,
+            );
         }
         for cert in evidence.certificates {
             if !cert.full_san
@@ -277,31 +361,29 @@ pub(super) fn project_relations(
                 .fingerprint_sha256
                 .clone()
                 .unwrap_or_else(|| cert.crtsh_id.to_string());
-            if certificates.contains_key(&fingerprint) {
+            if self.certificates.contains_key(&fingerprint) {
                 continue;
             }
-            if certificates.len() >= MAX_CERTIFICATES
-                || stored_names + cert.names.len() > MAX_EVIDENCE_NAMES
+            if self.certificates.len() >= MAX_CERTIFICATES
+                || self.stored_names + cert.names.len() > limits.certificate_names
             {
-                truncated = true;
+                self.truncated = true;
                 continue;
             }
-            stored_names += cert.names.len();
+            self.stored_names += cert.names.len();
             for name in &cert.names {
-                if names.len() < MAX_NAMES || names.contains_key(name) {
-                    names.entry(name.clone()).or_default().insert(cert.crtsh_id);
-                } else {
-                    truncated = true;
-                }
+                self.merge_name(name, [cert.crtsh_id], limits.discovery_names);
             }
-            certificates.insert(fingerprint, cert);
+            self.certificates.insert(fingerprint, cert);
         }
     }
-    let candidates:Vec<_>=names.into_iter().map(|(name,ids)|json!({
+    fn finish(self, domain: &str) -> Value {
+        let candidates:Vec<_>=self.names.into_iter().map(|(name,ids)|json!({
         "relation":if name.starts_with("*."){ "wildcard" }else if name==domain{"seed"}else if within_seed(&name,domain){"subdomain"}else{"certificate_related"},
         "name":name,"certificate_ids":ids.into_iter().take(MAX_CERTIFICATES).collect::<Vec<_>>()
     })).collect();
-    json!({"domain":domain,"certificates":certificates.values().collect::<Vec<_>>(),"candidates":candidates,"job_ids":jobs,"truncated":truncated})
+        json!({"domain":domain,"certificates":self.certificates.values().collect::<Vec<_>>(),"candidates":candidates,"job_ids":self.jobs,"truncated":self.truncated})
+    }
 }
 
 pub fn configure(cfg: &mut web::ServiceConfig) {

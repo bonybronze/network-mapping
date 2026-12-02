@@ -49,14 +49,26 @@ pub(super) async fn process_one(
     let automatic_rule: Option<Value> = row.get("automatic_rule");
     let attempt: i64 = i64::from(row.get::<_, i32>("attempts")) + 1;
     let token = Uuid::new_v4();
-    tx.execute("UPDATE domain_discovery_job SET status='running',attempts=attempts+1,claim_token=$2,lease_until=NOW()+INTERVAL '3 minutes',updated_at=NOW() WHERE id=$1", &[&id,&token]).await?;
+    let limits_document: Option<Value> = row.get("limits_snapshot");
+    let limits = match limits_document {
+        Some(document) => crate::limits::parse(document),
+        None => crate::limits::read(&tx)
+            .await
+            .map(|settings| settings.value),
+    }
+    .map_err(|_| Error::unavailable())?;
+    let limits_document = json!(limits);
+    tx.execute("UPDATE domain_discovery_job SET status='running',attempts=attempts+1,claim_token=$2,lease_until=NOW()+INTERVAL '3 minutes',updated_at=NOW(),limits_snapshot=$3 WHERE id=$1", &[&id,&token,&limits_document]).await?;
     tx.commit().await?;
     drop(c);
     let result = if let Some(rule) = automatic_rule
         .as_ref()
         .filter(|rule| rule["source"] == "inventory")
     {
-        let (domains, truncated) = match es.automatic_inventory_domains(rule).await {
+        let (domains, truncated) = match es
+            .automatic_inventory_domains(rule, limits.discovery_names)
+            .await
+        {
             Ok(evidence) => evidence,
             Err(error) => {
                 tracing::warn!(event = "DomainInventoryReadFailed", %error, "自动枚举域名稍后重试");
@@ -65,7 +77,9 @@ pub(super) async fn process_one(
             }
         };
         let mut evidence = Evidence::empty(&seed);
-        evidence.truncated = truncated;
+        if truncated {
+            evidence.truncate("discovery_names");
+        }
         evidence.candidates = domains
             .into_iter()
             .map(|name| Candidate {
@@ -105,7 +119,7 @@ pub(super) async fn process_one(
                 return Ok(true);
             }
         };
-        client::collect(&client, &seed, related, proxy.mode).await
+        client::collect(&client, &seed, related, proxy.mode, limits).await
     };
     match result {
         Ok(evidence) => {
@@ -131,7 +145,8 @@ pub(super) async fn process_one(
             if completed == 1
                 && let Some(rule) = &automatic_rule
             {
-                super::automatic::save_candidates(&tx, id, rule, &evidence).await?;
+                super::automatic::save_candidates(&tx, id, rule, &evidence, limits.discovery_names)
+                    .await?;
             }
             tx.commit().await?;
         }

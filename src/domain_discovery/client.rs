@@ -100,11 +100,15 @@ async fn bytes(
     }
     Ok(data)
 }
-pub(super) fn parse_rows(data: &[u8], out: &mut Evidence) -> std::result::Result<(), SourceError> {
+pub(super) fn parse_rows(
+    data: &[u8],
+    out: &mut Evidence,
+    limits: Limits,
+) -> std::result::Result<(), SourceError> {
     let rows: Vec<Value> =
         serde_json::from_slice(data).map_err(|_| SourceError::transient("source_invalid_json"))?;
     if rows.len() > 20_000 {
-        out.truncated = true;
+        out.truncate("source_rows");
     }
     for row in rows.into_iter().take(20_000) {
         let Some(id) = row["id"].as_i64().filter(|id| *id > 0) else {
@@ -112,19 +116,14 @@ pub(super) fn parse_rows(data: &[u8], out: &mut Evidence) -> std::result::Result
         };
         // Search JSON only contains matching identities, never claim a complete SAN.
         let mut names = BTreeSet::new();
-        for value in row["name_value"]
-            .as_str()
-            .unwrap_or_default()
-            .lines()
-            .take(MAX_NAMES + 1)
-        {
+        for value in row["name_value"].as_str().unwrap_or_default().lines() {
             if let Some(name) = canonical_name(value)
                 && within_seed(name.strip_prefix("*.").unwrap_or(&name), &out.seed)
             {
                 names.insert(name);
             }
-            if names.len() >= MAX_NAMES {
-                out.truncated = true;
+            if names.len() > limits.certificate_names {
+                out.truncate("certificate_names");
                 break;
             }
         }
@@ -137,31 +136,30 @@ pub(super) fn parse_rows(data: &[u8], out: &mut Evidence) -> std::result::Result
             .filter(|c| c.crtsh_id != id)
             .map(|c| c.names.len())
             .sum();
-        let budget = MAX_EVIDENCE_NAMES.saturating_sub(used);
+        let budget = limits.certificate_names.saturating_sub(used);
         if budget == 0 {
-            out.truncated = true;
+            out.truncate("certificate_names");
             continue;
         }
-        if names.len() > budget {
-            out.truncated = true;
-            names = names.into_iter().take(budget).collect();
-        }
-        if let Some(existing) = out.certificates.iter_mut().find(|c| c.crtsh_id == id) {
-            names.extend(existing.names.iter().cloned());
-            if names.len() > MAX_NAMES.min(budget) {
-                out.truncated = true;
+        if let Some(index) = out.certificates.iter().position(|c| c.crtsh_id == id) {
+            names.extend(out.certificates[index].names.iter().cloned());
+            if names.len() > budget {
+                out.truncate("certificate_names");
             }
-            existing.names = names.into_iter().take(MAX_NAMES.min(budget)).collect();
+            out.certificates[index].names = names.into_iter().take(budget).collect();
             continue;
         }
         if out.certificates.len() >= MAX_CERTIFICATES {
-            out.truncated = true;
+            out.truncate("certificates");
             continue;
+        }
+        if names.len() > budget {
+            out.truncate("certificate_names");
         }
         out.certificates.push(Certificate {
             crtsh_id: id,
             fingerprint_sha256: None,
-            names: names.into_iter().collect(),
+            names: names.into_iter().take(budget).collect(),
             full_san: false,
             not_before: row["not_before"].as_str().map(str::to_owned),
             not_after: row["not_after"].as_str().map(str::to_owned),
@@ -169,7 +167,11 @@ pub(super) fn parse_rows(data: &[u8], out: &mut Evidence) -> std::result::Result
     }
     Ok(())
 }
-pub(super) fn enrich(cert: &mut Certificate, data: &[u8]) -> std::result::Result<(), &'static str> {
+pub(super) fn enrich(
+    cert: &mut Certificate,
+    data: &[u8],
+    limit: usize,
+) -> std::result::Result<(), &'static str> {
     use openssl::x509::X509;
     let parsed = X509::from_pem(data)
         .or_else(|_| X509::from_der(data))
@@ -181,11 +183,11 @@ pub(super) fn enrich(cert: &mut Certificate, data: &[u8]) -> std::result::Result
                 && let Some(name) = canonical_name(value)
             {
                 names.insert(name);
+                if names.len() > limit {
+                    return Err("certificate_too_large");
+                }
             }
         }
-    }
-    if names.len() > MAX_NAMES {
-        return Err("certificate_too_large");
     }
     let der = parsed.to_der().map_err(|_| "certificate_invalid")?;
     cert.fingerprint_sha256 = Some(
@@ -203,8 +205,9 @@ pub(super) async fn collect(
     seed: &str,
     related: bool,
     proxy_mode: ProxyMode,
+    limits: Limits,
 ) -> std::result::Result<Evidence, SourceError> {
-    collect_from(client, seed, related, "https://crt.sh/", proxy_mode).await
+    collect_from(client, seed, related, "https://crt.sh/", proxy_mode, limits).await
 }
 pub(super) async fn collect_from(
     client: &Client,
@@ -212,6 +215,7 @@ pub(super) async fn collect_from(
     related: bool,
     endpoint: &str,
     proxy_mode: ProxyMode,
+    limits: Limits,
 ) -> std::result::Result<Evidence, SourceError> {
     let mut out = Evidence::empty(seed);
     let deadline = Instant::now() + Duration::from_secs(100);
@@ -233,7 +237,7 @@ pub(super) async fn collect_from(
             Ok(result) => result,
             Err(_) => Err(SourceError::transient("source_timeout")),
         };
-        match result.and_then(|response| parse_rows(&response, &mut out)) {
+        match result.and_then(|response| parse_rows(&response, &mut out, limits)) {
             Ok(()) => successful += 1,
             Err(error) => {
                 out.source_errors.push(error.code.to_owned());
@@ -268,19 +272,21 @@ pub(super) async fn collect_from(
             .await;
             if let Ok(Ok(data)) = response {
                 let mut complete = out.certificates[index].clone();
-                if enrich(&mut complete, &data).is_ok() {
-                    let used: usize = out
-                        .certificates
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| *i != index)
-                        .map(|(_, c)| c.names.len())
-                        .sum();
-                    if used + complete.names.len() <= MAX_EVIDENCE_NAMES {
-                        out.certificates[index] = complete;
-                    } else {
-                        out.truncated = true;
-                    }
+                let used: usize = out
+                    .certificates
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != index)
+                    .map(|(_, c)| c.names.len())
+                    .sum();
+                match enrich(
+                    &mut complete,
+                    &data,
+                    limits.certificate_names.saturating_sub(used),
+                ) {
+                    Ok(()) => out.certificates[index] = complete,
+                    Err("certificate_too_large") => out.truncate("certificate_names"),
+                    Err(_) => (),
                 }
             }
             if Instant::now() >= deadline {
@@ -289,7 +295,7 @@ pub(super) async fn collect_from(
         }
         out.incomplete_certificates = out.certificates.iter().filter(|c| !c.full_san).count();
     }
-    out.rebuild(related);
+    out.rebuild(related, limits.discovery_names);
     Ok(out)
 }
 

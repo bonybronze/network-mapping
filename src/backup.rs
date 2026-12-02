@@ -14,6 +14,7 @@ use crate::config::BackupConfig;
 #[derive(Clone)]
 pub struct BackupManager {
     config: BackupConfig,
+    management_allowed: bool,
     operation_gate: Arc<Semaphore>,
 }
 
@@ -26,15 +27,20 @@ pub struct CommandResult {
 }
 
 impl BackupManager {
-    pub fn new(config: BackupConfig) -> Self {
+    pub fn new(config: BackupConfig, management_allowed: bool) -> Self {
         Self {
             config,
+            management_allowed,
             operation_gate: Arc::new(Semaphore::new(1)),
         }
     }
 
+    pub fn management_allowed(&self) -> bool {
+        self.management_allowed
+    }
+
     pub fn enabled(&self) -> bool {
-        self.config.enabled
+        self.management_allowed && self.config.enabled
     }
 
     pub fn stanza(&self) -> &str {
@@ -185,7 +191,7 @@ mod tests {
 
     #[test]
     fn operation_gate_allows_only_one_mutating_command() {
-        let manager = BackupManager::new(BackupConfig::default());
+        let manager = BackupManager::new(BackupConfig::default(), true);
         let permit = manager.try_acquire_operation().expect("first permit");
         assert!(manager.operation_running());
         assert!(manager.try_acquire_operation().is_err());
@@ -203,12 +209,15 @@ mod tests {
 
     #[test]
     fn sudo_execution_uses_non_interactive_fixed_run_as_prefix() {
-        let manager = BackupManager::new(BackupConfig {
-            enabled: true,
-            config_file: Some(PathBuf::from("/etc/pgbackrest/pgbackrest.conf")),
-            run_as_user: Some("postgres".to_owned()),
-            ..BackupConfig::default()
-        });
+        let manager = BackupManager::new(
+            BackupConfig {
+                enabled: true,
+                config_file: Some(PathBuf::from("/etc/pgbackrest/pgbackrest.conf")),
+                run_as_user: Some("postgres".to_owned()),
+                ..BackupConfig::default()
+            },
+            true,
+        );
         let (program, arguments) =
             manager.command_spec(&["--type=full".to_owned(), "backup".to_owned()]);
 
@@ -231,10 +240,13 @@ mod tests {
 
     #[test]
     fn direct_execution_remains_available_when_run_as_is_unset() {
-        let manager = BackupManager::new(BackupConfig {
-            enabled: true,
-            ..BackupConfig::default()
-        });
+        let manager = BackupManager::new(
+            BackupConfig {
+                enabled: true,
+                ..BackupConfig::default()
+            },
+            true,
+        );
         let (program, arguments) =
             manager.command_spec(&["--output=json".to_owned(), "info".to_owned()]);
 
@@ -247,13 +259,40 @@ mod tests {
 
     #[tokio::test]
     async fn run_backup_rejects_non_allowlisted_types_before_execution() {
-        let manager = BackupManager::new(BackupConfig {
-            enabled: true,
-            ..BackupConfig::default()
-        });
+        let manager = BackupManager::new(
+            BackupConfig {
+                enabled: true,
+                ..BackupConfig::default()
+            },
+            true,
+        );
 
         let result = manager.run_backup("full --config=/tmp/other.conf").await;
 
         assert_eq!(result.unwrap_err(), "不支持的备份类型");
+    }
+
+    #[tokio::test]
+    async fn deployment_policy_prevents_execution_with_backup_enabled() {
+        let manager = BackupManager::new(
+            BackupConfig {
+                enabled: true,
+                ..BackupConfig::default()
+            },
+            false,
+        );
+        assert!(!manager.enabled());
+        assert_eq!(
+            manager.info().await.unwrap_err(),
+            "pgBackRest 管理功能未启用"
+        );
+        assert_eq!(
+            manager.run_check().await.unwrap_err(),
+            "pgBackRest 管理功能未启用"
+        );
+        assert_eq!(
+            manager.run_backup("full").await.unwrap_err(),
+            "pgBackRest 管理功能未启用"
+        );
     }
 }

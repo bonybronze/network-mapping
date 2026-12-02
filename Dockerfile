@@ -71,7 +71,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /opt/network-mapping
 COPY --from=rust-builder /out/network_mapping_server ./bin/network_mapping_server
 COPY --chmod=0555 docker/healthcheck.sh ./bin/healthcheck
-COPY --from=frontend-builder /frontend/dist ./frontend/dist
 COPY source/database ./source/database
 COPY source/open_source_projects.json ./source/open_source_projects.json
 COPY templates ./templates
@@ -80,8 +79,33 @@ COPY docs/*.sql ./docs/
 RUN find source/database docs -type f -name '*.sql' -print0 | sort -z | xargs -0 sha256sum > SQL-SHA256SUMS \
     && sha256sum --check SQL-SHA256SUMS
 COPY assets/fonts/Noto-LICENSE.txt assets/fonts/Apache-2.0.txt ./licenses/
-COPY --from=frontend-builder /frontend/LICENSE ./licenses/frontend-LICENSE
 COPY --from=rust-builder /out/rust-build-info ./rust-build-info
+USER 10001:10001
+EXPOSE 9999
+ENV SERVER_TLS_NAME=localhost NM_DEPLOYMENT=docker
+# /healthz reports cached PostgreSQL/Elasticsearch readiness without diagnostics.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 CMD ["/opt/network-mapping/bin/healthcheck"]
+ENTRYPOINT ["/opt/network-mapping/bin/network_mapping_server"]
+CMD ["--config-source", "env"]
+
+FROM runtime AS server-only
+USER root
+ARG VERSION=development
+ARG REVISION=unknown
+ARG TARGETARCH
+LABEL org.opencontainers.image.title="network-mapping-server" \
+      org.opencontainers.image.source="https://github.com/wshijiang/network-mapping" \
+      org.opencontainers.image.version=$VERSION \
+      org.opencontainers.image.revision=$REVISION
+RUN printf 'server-version=%s\nserver-commit=%s\narchitecture=%s\n' "$VERSION" "$REVISION" "$TARGETARCH" > BUILD-INFO \
+    && cat rust-build-info >> BUILD-INFO \
+    && rm rust-build-info
+USER 10001:10001
+
+FROM runtime AS bundled
+USER root
+COPY --from=frontend-builder /frontend/dist ./frontend/dist
+COPY --from=frontend-builder /frontend/LICENSE ./licenses/frontend-LICENSE
 COPY --from=frontend-builder /frontend/frontend-build-info ./frontend-build-info
 ARG VERSION=development
 ARG REVISION=unknown
@@ -98,9 +122,3 @@ RUN printf 'server-version=%s\nserver-commit=%s\nfrontend-version=%s\nfrontend-c
     && cat rust-build-info frontend-build-info >> BUILD-INFO \
     && rm rust-build-info frontend-build-info
 USER 10001:10001
-EXPOSE 9999
-ENV SERVER_TLS_NAME=localhost
-# /healthz reports cached PostgreSQL/Elasticsearch readiness without diagnostics.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 CMD ["/opt/network-mapping/bin/healthcheck"]
-ENTRYPOINT ["/opt/network-mapping/bin/network_mapping_server"]
-CMD ["--config-source", "env"]
