@@ -142,12 +142,20 @@ async fn initialize_inner(pool: &Pool, path: Option<&Path>) -> Result<()> {
     Ok(())
 }
 async fn refresh(pool: &Pool) -> Result<()> {
-    let row = pool.get().await?.query_one("SELECT v.revision,v.document,v.sha256 FROM product_rule_library l JOIN product_rule_version v ON v.revision=l.active_revision WHERE l.singleton", &[]).await?;
+    let connection = pool.get().await?;
+    let row = connection.query_one("SELECT v.revision,v.sha256 FROM product_rule_library l JOIN product_rule_version v ON v.revision=l.active_revision WHERE l.singleton", &[]).await?;
     let revision: i32 = row.get("revision");
     let sha: String = row.get("sha256");
     let active = rules::active();
     if active.stamp.revision != revision as u32 || active.stamp.sha256 != sha {
+        let row = connection
+            .query_one(
+                "SELECT document FROM product_rule_version WHERE revision=$1 AND sha256=$2",
+                &[&revision, &sha],
+            )
+            .await?;
         let text: String = row.get("document");
+        drop(connection);
         let compiled = rules::RuleSet::compile(text.as_bytes()).map_err(invalid)?;
         if compiled.stamp.revision != revision as u32 || compiled.stamp.sha256 != sha {
             return Err(internal("published rule stamp mismatch"));
@@ -171,6 +179,7 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
         web::scope("/api/product-rules")
             .app_data(web::JsonConfig::default().limit(2 * 1024 * 1024))
             .route("", web::get().to(show))
+            .route("/status", web::get().to(show_progress))
             .route("/draft", web::put().to(save))
             .route("/validate", web::post().to(validate))
             .route("/publish", web::post().to(publish))
@@ -191,6 +200,21 @@ async fn status(pool: &Pool) -> Result<Value> {
     Ok(
         json!({"revision":revision,"sha256":row.get::<_,String>("sha256"),"generation":row.get::<_,i64>("generation"),"document":serde_json::from_str::<Value>(&published).map_err(internal)?,"draft":serde_json::from_str::<Value>(&draft).map_err(internal)?,"draft_author":row.get::<_,String>("draft_author"),"draft_reason":row.get::<_,String>("draft_reason"),"versions":versions,"loaded":super::ruleset_stamp(),"backfill":backfill,"mode":row.get::<_,String>("apply_mode")}),
     )
+}
+// Polling never fetches or deserializes rule documents or version history.
+async fn progress_status(pool: &Pool) -> Result<Value> {
+    let connection = pool.get().await?;
+    let row=connection.query_one("SELECT l.active_revision,l.generation,v.sha256,v.apply_mode FROM product_rule_library l JOIN product_rule_version v ON v.revision=l.active_revision WHERE l.singleton",&[]).await?;
+    let revision: i32 = row.get("active_revision");
+    Ok(
+        json!({"revision":revision,"generation":row.get::<_,i64>("generation"),"sha256":row.get::<_,String>("sha256"),"mode":row.get::<_,String>("apply_mode"),"loaded":super::ruleset_stamp(),"backfill":job_status(&connection,revision).await?}),
+    )
+}
+async fn show_progress(pool: web::Data<Pool>, user: UserBaseI) -> Result<HttpResponse> {
+    admin(&user)?;
+    Ok(HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(json!({"success":true,"data":progress_status(&pool).await?})))
 }
 async fn show(pool: web::Data<Pool>, user: UserBaseI) -> Result<HttpResponse> {
     admin(&user)?;
@@ -630,6 +654,14 @@ mod tests {
             .await
             .unwrap();
         let initial = status(&pool).await.unwrap();
+        let progress = progress_status(&pool).await.unwrap();
+        assert_eq!(progress["revision"], initial["revision"]);
+        for field in ["document", "draft", "versions"] {
+            assert!(progress.get(field).is_none());
+        }
+        assert!(progress.to_string().len() < 1024);
+        assert!(initial.to_string().len() > progress.to_string().len() * 10);
+
         assert!(
             initial["backfill"].is_null(),
             "first startup must not scan existing data"

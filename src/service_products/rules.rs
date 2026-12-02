@@ -279,11 +279,16 @@ impl RuleSet {
                 Source::HttpManagementPage => rules.http.push(rule),
             }
         }
+        let defaults = default_document();
+        let builtin_products: HashSet<&str> = defaults["rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|rule| rule["product"]["id"].as_str())
+            .collect();
         rules.jarm_rules = jarm::JarmRules::compile(file.jarm_rules, &mut ids, |id| {
             products.contains_key(id)
-                || default_document()["rules"]
-                    .as_array()
-                    .is_some_and(|rules| rules.iter().any(|r| r["product"]["id"] == id))
+                || builtin_products.contains(id)
                 || matches!(
                     id,
                     "cobalt_strike" | "asyncrat_family" | "qakbot" | "sliver"
