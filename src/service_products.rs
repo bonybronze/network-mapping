@@ -160,6 +160,7 @@ fn record_xmrig(
     push(&mut result.products, product);
 }
 
+#[cfg(test)]
 pub(crate) fn infer(
     data: Option<&Value>,
     observed_at: i64,
@@ -494,7 +495,7 @@ pub(crate) fn view(source: &Value, observed_at: i64, use_raw_data: bool) -> Prod
         .as_ref()
         .filter(|_| retain_indexed_xmrig)
         .and_then(|value| value.xmrig_attempt.clone());
-    let identification = identification.filter(|value| value.is_current() || !use_raw_data);
+    // Publication modes govern persisted results. Reading a page never upgrades them.
     let mut result = if let Some(identification) = identification {
         Products {
             products: source
@@ -506,10 +507,11 @@ pub(crate) fn view(source: &Value, observed_at: i64, use_raw_data: bool) -> Prod
             xmrig_confirmations: BTreeMap::new(),
         }
     } else {
-        infer(
+        infer_with_rules(
             source.get("data").filter(|_| use_raw_data),
             observed_at,
             source.get("service_observation_ref").cloned(),
+            rules::default_rules(),
         )
     };
     if retain_indexed_xmrig {
@@ -652,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn same_revision_with_a_different_digest_is_stale_and_recomputed_from_matching_data() {
+    fn old_rule_results_remain_unchanged_when_details_include_raw_data() {
         let data = tls_observation(synthetic_sliver_leaf());
         let mut stored = json!(infer(Some(&data), 1234, None));
         stored["products"] = json!([]);
@@ -663,8 +665,8 @@ mod tests {
         assert!(stale.product_identification.stale);
         assert!(stale.products.is_empty());
         let refreshed = view(&stored, 1234, true);
-        assert!(!refreshed.product_identification.stale);
-        assert_eq!(refreshed.products[0].id, "sliver");
+        assert!(refreshed.product_identification.stale);
+        assert!(refreshed.products.is_empty());
         assert_eq!(refreshed.product_identification.observed_at, 1234);
     }
 
@@ -818,13 +820,13 @@ mod tests {
     }
 
     #[test]
-    fn revision_two_recomputes_matching_raw_observations_without_renewing_old_unrelated_evidence() {
+    fn historical_rule_versions_are_preserved_with_raw_data_available() {
         let data = tls_observation(synthetic_sliver_leaf());
         let mut source = json!(infer(Some(&data), 1000, None));
         source["product_identification"]["ruleset_revision"] = json!(1);
         source["products"] = json!([]);
         source["data"] = data;
-        assert_eq!(view(&source, 1000, true).products[0].id, "sliver");
+        assert!(view(&source, 1000, true).products.is_empty());
         let old = view(&source, 2000, false);
         assert!(old.products.is_empty());
         assert!(old.product_identification.stale);
@@ -887,7 +889,7 @@ mod tests {
         assert_eq!(stale.product_identification.status, "insufficient_evidence");
         let refreshed = view(&stored, 1234, true);
         assert!(refreshed.products.is_empty());
-        assert!(!refreshed.product_identification.stale);
+        assert!(refreshed.product_identification.stale);
         assert_eq!(refreshed.product_identification.observed_at, 1234);
         assert_eq!(
             refreshed.product_identification.status,

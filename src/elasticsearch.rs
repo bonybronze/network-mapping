@@ -13,7 +13,7 @@ use tokio::sync::{Notify, Semaphore};
 
 mod domain_discovery;
 mod os_detection;
-mod product_rules;
+pub(crate) mod product_rules;
 mod projection;
 mod search_statistics;
 mod search_values;
@@ -3535,10 +3535,6 @@ pub async fn run_worker(service: ElasticsearchService, pool: Pool) {
             warn!(event = "WebDetectionWorkerError", error_message = %message, retryable = true);
         }
 
-        if let Err(message) = service.process_product_rule_backfill(&pool).await {
-            warn!(event="ProductRuleBackfillFailed", %message, retryable=true);
-        }
-
         let event = match claim_ip_event(&pool).await {
             Ok(value) => value,
             Err(message) => {
@@ -4573,6 +4569,7 @@ fn scan_endpoint_index_definition(replicas: u32) -> Value {
                 "c2_fingerprint": service_fingerprint_mapping(),
             "products": crate::service_products::mapping(),
             "product_identification": {"type":"object", "enabled":false},
+            "product_rules_stamp":{"type":"keyword","doc_values":false},
                 "jarm": {"type":"keyword", "ignore_above":62},
             "xmrig_confirmations": {"type":"object", "enabled":false},
                 "last_c2_fingerprint": {"type": "object", "enabled": false},
@@ -4769,6 +4766,7 @@ fn endpoint_projection_document(
         "web": observation.get("web").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| if is_service { json!(crate::web_detection::WebInference::pending(observed_at_ms)) } else { Value::Null }),
         "products": product_detection.as_ref().map(|value| &value.products).cloned().unwrap_or_default(),
         "product_identification": product_detection.as_ref().map(|value| &value.product_identification),
+        "product_rules_stamp":product_detection.as_ref().and_then(|p|p.product_identification.ruleset_sha256.as_ref().map(|sha|format!("{}:{}:{}",p.product_identification.evaluator_revision,p.product_identification.ruleset_revision,sha))),
         "jarm": product_detection.as_ref().and_then(|value| value.product_identification.jarm.as_ref()?.fingerprint.as_deref()),
         "xmrig_confirmations": product_detection.as_ref().map(|value| value.xmrig_confirmations()),
         "c2_fingerprint": c2,
@@ -5028,6 +5026,7 @@ fn append_projection_update(
             ctx._source.products = replaceProducts ? params.doc.products : (products != null ? products : []);
             ctx._source.product_identification = replaceProducts ? incomingProductIdentification : productIdentification;
             def selectedIdentification = ctx._source.product_identification;
+            ctx._source.product_rules_stamp = selectedIdentification == null || selectedIdentification.ruleset_sha256 == null ? null : '' + selectedIdentification.evaluator_revision + ':' + selectedIdentification.ruleset_revision + ':' + selectedIdentification.ruleset_sha256;
             ctx._source.jarm = selectedIdentification == null || selectedIdentification.jarm == null
                 ? null : selectedIdentification.jarm.fingerprint;
             // Fingerprint observations have their own clock, which includes
@@ -5081,6 +5080,7 @@ fn index_mapping_update() -> Value {
             "c2_fingerprint": service_fingerprint_mapping(),
             "products": crate::service_products::mapping(),
             "product_identification": {"type":"object", "enabled":false},
+            "product_rules_stamp":{"type":"keyword","doc_values":false},
             "jarm": {"type":"keyword", "ignore_above":62},
             "xmrig_confirmations": {"type":"object", "enabled":false},
             "last_c2_fingerprint": {"type": "object", "enabled": false},

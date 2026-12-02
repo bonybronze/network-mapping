@@ -9,6 +9,25 @@ use deadpool_postgres::Pool;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fmt, path::Path, sync::Arc, time::Duration};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ApplyMode {
+    #[default]
+    NewOnly,
+    Existing,
+    All,
+}
+impl ApplyMode {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::NewOnly => "new_only",
+            Self::Existing => "existing",
+            Self::All => "all",
+        }
+    }
+}
 
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
@@ -111,11 +130,6 @@ async fn initialize_inner(pool: &Pool, path: Option<&Path>) -> Result<()> {
             &[&revision, &text],
         )
         .await?;
-        tx.execute(
-            "INSERT INTO product_rule_backfill(revision) VALUES($1)",
-            &[&revision],
-        )
-        .await?;
     } else if path.is_some() {
         tracing::info!(
             event = "ProductRuleSeedSkipped",
@@ -161,19 +175,21 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
             .route("/validate", web::post().to(validate))
             .route("/publish", web::post().to(publish))
             .route("/restore/{revision}", web::post().to(restore))
-            .route("/download", web::get().to(download)),
+            .route("/download", web::get().to(download))
+            .route("/backfill", web::post().to(start_backfill))
+            .route("/backfill/{action}", web::post().to(control_backfill)),
     );
 }
 async fn status(pool: &Pool) -> Result<Value> {
     let connection = pool.get().await?;
-    let row = connection.query_one("SELECT l.*,v.document,v.sha256 FROM product_rule_library l JOIN product_rule_version v ON v.revision=l.active_revision WHERE l.singleton", &[]).await?;
+    let row = connection.query_one("SELECT l.*,v.document,v.sha256,v.apply_mode FROM product_rule_library l JOIN product_rule_version v ON v.revision=l.active_revision WHERE l.singleton", &[]).await?;
     let revision: i32 = row.get("active_revision");
     let published: String = row.get("document");
     let draft: String = row.get("draft");
-    let versions = connection.query("SELECT revision,sha256,author,reason,created_at::TEXT AS created FROM product_rule_version ORDER BY revision DESC LIMIT 100", &[]).await?.iter().map(|r| json!({"revision":r.get::<_,i32>("revision"),"sha256":r.get::<_,String>("sha256"),"author":r.get::<_,String>("author"),"reason":r.get::<_,String>("reason"),"created_at":r.get::<_,String>("created")})).collect::<Vec<_>>();
-    let backfill = connection.query_opt("SELECT processed,skipped,completed,last_error,updated_at::TEXT AS updated FROM product_rule_backfill WHERE revision=$1", &[&revision]).await?.map(|r|json!({"processed":r.get::<_,i64>("processed"),"skipped":r.get::<_,i64>("skipped"),"completed":r.get::<_,bool>("completed"),"last_error":r.get::<_,Option<String>>("last_error"),"updated_at":r.get::<_,String>("updated")}));
+    let versions = connection.query("SELECT revision,sha256,author,reason,apply_mode,created_at::TEXT AS created FROM product_rule_version ORDER BY revision DESC LIMIT 100", &[]).await?.iter().map(|r| json!({"revision":r.get::<_,i32>("revision"),"sha256":r.get::<_,String>("sha256"),"author":r.get::<_,String>("author"),"mode":r.get::<_,String>("apply_mode"),"reason":r.get::<_,String>("reason"),"created_at":r.get::<_,String>("created")})).collect::<Vec<_>>();
+    let backfill = job_status(&connection, revision).await?;
     Ok(
-        json!({"revision":revision,"sha256":row.get::<_,String>("sha256"),"generation":row.get::<_,i64>("generation"),"document":serde_json::from_str::<Value>(&published).map_err(internal)?,"draft":serde_json::from_str::<Value>(&draft).map_err(internal)?,"draft_author":row.get::<_,String>("draft_author"),"draft_reason":row.get::<_,String>("draft_reason"),"versions":versions,"loaded":super::ruleset_stamp(),"backfill":backfill}),
+        json!({"revision":revision,"sha256":row.get::<_,String>("sha256"),"generation":row.get::<_,i64>("generation"),"document":serde_json::from_str::<Value>(&published).map_err(internal)?,"draft":serde_json::from_str::<Value>(&draft).map_err(internal)?,"draft_author":row.get::<_,String>("draft_author"),"draft_reason":row.get::<_,String>("draft_reason"),"versions":versions,"loaded":super::ruleset_stamp(),"backfill":backfill,"mode":row.get::<_,String>("apply_mode")}),
     )
 }
 async fn show(pool: web::Data<Pool>, user: UserBaseI) -> Result<HttpResponse> {
@@ -192,6 +208,12 @@ struct DraftInput {
 #[serde(deny_unknown_fields)]
 struct PublishInput {
     generation: i64,
+    #[serde(default)]
+    mode: ApplyMode,
+    #[serde(default = "default_page")]
+    page_size: i32,
+    #[serde(default = "default_delay")]
+    delay_ms: i32,
     #[serde(default)]
     reason: String,
 }
@@ -261,6 +283,9 @@ async fn publish(
 ) -> Result<HttpResponse> {
     admin(&user)?;
     reason(&input.reason)?;
+    if !(64..=2000).contains(&input.page_size) || !(0..=10000).contains(&input.delay_ms) {
+        return Err(invalid("批量大小 64–2000，间隔 0–10000 毫秒"));
+    }
     let mut connection = pool.get().await?;
     let tx = connection.transaction().await?;
     let row = tx.query_one("SELECT active_revision,draft,generation FROM product_rule_library WHERE singleton FOR UPDATE", &[]).await?;
@@ -275,19 +300,18 @@ async fn publish(
     let mut value = rules::normalize(text.as_bytes()).map_err(invalid)?;
     value["ruleset_revision"] = json!(next);
     let (text, compiled) = document(serde_json::to_string(&value).map_err(invalid)?.as_bytes())?;
-    tx.execute("INSERT INTO product_rule_version(revision,document,sha256,author,reason) VALUES($1,$2,$3,$4,$5)", &[&next,&text,&compiled.stamp.sha256,&user.username,&input.reason]).await?;
+    tx.execute("INSERT INTO product_rule_version(revision,document,sha256,author,reason,apply_mode) VALUES($1,$2,$3,$4,$5,$6)", &[&next,&text,&compiled.stamp.sha256,&user.username,&input.reason,&input.mode.name()]).await?;
     tx.execute("UPDATE product_rule_library SET active_revision=$1,draft=$2,generation=generation+1,draft_author=$3,draft_reason='',updated_at=clock_timestamp() WHERE singleton", &[&next,&text,&user.username]).await?;
-    tx.execute(
-        "INSERT INTO product_rule_backfill(revision) VALUES($1)",
-        &[&next],
-    )
-    .await?;
+    tx.execute("UPDATE product_rule_backfill SET status='superseded',claim_token=NULL,lease_expires_at=NULL,updated_at=clock_timestamp() WHERE status IN ('queued','running','paused')", &[]).await?;
+    if input.mode != ApplyMode::NewOnly {
+        enqueue(&tx, next, input.mode, input.page_size, input.delay_ms).await?;
+    }
     record(
         &tx,
         &req,
         &user,
         "product_rules.publish",
-        json!({"revision":next,"sha256":compiled.stamp.sha256,"reason":input.reason}),
+        json!({"revision":next,"sha256":compiled.stamp.sha256,"reason":input.reason,"mode":input.mode}),
     )
     .await?;
     tx.commit().await?;
@@ -356,6 +380,155 @@ async fn download(
             "attachment; filename=product-rules.json",
         ))
         .body(row.get::<_, String>("document")))
+}
+
+async fn job_status(
+    connection: &deadpool_postgres::Client,
+    revision: i32,
+) -> Result<Option<Value>> {
+    Ok(connection.query_opt("SELECT *,updated_at::TEXT AS updated FROM product_rule_backfill WHERE revision=$1", &[&revision]).await?.map(|r|json!({
+        "revision":revision,"mode":r.get::<_,String>("mode"),"status":r.get::<_,String>("status"),"run_id":r.get::<_,Option<Uuid>>("run_id"),
+        "processed":r.get::<_,i64>("processed"),"updated":r.get::<_,i64>("updated_count"),"skipped":r.get::<_,i64>("skipped"),
+        "completed":r.get::<_,bool>("completed"),"last_error":r.get::<_,Option<String>>("last_error"),"updated_at":r.get::<_,String>("updated"),
+        "page_size":r.get::<_,i32>("page_size"),"delay_ms":r.get::<_,i32>("delay_ms")
+    })))
+}
+async fn enqueue(
+    tx: &deadpool_postgres::Transaction<'_>,
+    revision: i32,
+    mode: ApplyMode,
+    page_size: i32,
+    delay_ms: i32,
+) -> Result<()> {
+    tx.execute("INSERT INTO product_rule_backfill(revision,mode,status,run_id,page_size,delay_ms) VALUES($1,$2,'queued',$3,$4,$5) ON CONFLICT(revision) DO UPDATE SET mode=EXCLUDED.mode,status='queued',run_id=EXCLUDED.run_id,page_size=EXCLUDED.page_size,delay_ms=EXCLUDED.delay_ms,cursor=NULL,processed=0,skipped=0,updated_count=0,completed=FALSE,claim_token=NULL,lease_expires_at=NULL,last_error=NULL,updated_at=clock_timestamp()", &[&revision,&mode.name(),&Uuid::new_v4(),&page_size,&delay_ms]).await?;
+    Ok(())
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackfillInput {
+    revision: i32,
+    mode: ApplyMode,
+    #[serde(default = "default_page")]
+    page_size: i32,
+    #[serde(default = "default_delay")]
+    delay_ms: i32,
+}
+fn default_page() -> i32 {
+    512
+}
+fn default_delay() -> i32 {
+    100
+}
+async fn start_backfill(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    input: web::Json<BackfillInput>,
+) -> Result<HttpResponse> {
+    admin(&user)?;
+    if input.mode == ApplyMode::NewOnly
+        || !(64..=2000).contains(&input.page_size)
+        || !(0..=10000).contains(&input.delay_ms)
+    {
+        return Err(invalid(
+            "请选择存量更新模式，批量大小 64–2000，间隔 0–10000 毫秒",
+        ));
+    }
+    let mut connection = pool.get().await?;
+    let tx = connection.transaction().await?;
+    let revision: i32 = tx
+        .query_one(
+            "SELECT active_revision FROM product_rule_library WHERE singleton FOR UPDATE",
+            &[],
+        )
+        .await?
+        .get(0);
+    if revision != input.revision {
+        return Err(conflict());
+    }
+    if let Some(row) = tx
+        .query_opt(
+            "SELECT status FROM product_rule_backfill WHERE revision=$1 FOR UPDATE",
+            &[&revision],
+        )
+        .await?
+        && matches!(
+            row.get::<_, String>(0).as_str(),
+            "queued" | "running" | "paused"
+        )
+    {
+        return Err(Error(
+            StatusCode::CONFLICT,
+            "已有更新任务，请先暂停或取消".into(),
+        ));
+    }
+    enqueue(&tx, revision, input.mode, input.page_size, input.delay_ms).await?;
+    record(&tx,&req,&user,"product_rules.backfill_start",json!({"revision":revision,"mode":input.mode,"page_size":input.page_size,"delay_ms":input.delay_ms})).await?;
+    tx.commit().await?;
+    drop(connection);
+    Ok(HttpResponse::Ok().json(json!({"success":true,"data":status(&pool).await?})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlInput {
+    revision: i32,
+    run_id: Uuid,
+}
+async fn control_backfill(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    action: web::Path<String>,
+    input: web::Json<ControlInput>,
+) -> Result<HttpResponse> {
+    admin(&user)?;
+    let next = match action.as_str() {
+        "pause" => "paused",
+        "resume" => "queued",
+        "cancel" => "cancelled",
+        _ => return Err(invalid("未知任务操作")),
+    };
+    let mut connection = pool.get().await?;
+    let tx = connection.transaction().await?;
+    let active: i32 = tx
+        .query_one(
+            "SELECT active_revision FROM product_rule_library WHERE singleton FOR UPDATE",
+            &[],
+        )
+        .await?
+        .get(0);
+    if active != input.revision {
+        return Err(conflict());
+    }
+    let row = tx
+        .query_opt(
+            "SELECT status FROM product_rule_backfill WHERE revision=$1 AND run_id=$2 FOR UPDATE",
+            &[&input.revision, &input.run_id],
+        )
+        .await?
+        .ok_or_else(conflict)?;
+    let previous: String = row.get(0);
+    let allowed = match action.as_str() {
+        "resume" => previous == "paused",
+        "pause" => matches!(previous.as_str(), "queued" | "running"),
+        "cancel" => matches!(previous.as_str(), "queued" | "running" | "paused"),
+        _ => false,
+    };
+    if !allowed {
+        return Err(conflict());
+    }
+    tx.execute("UPDATE product_rule_backfill SET status=$3,claim_token=NULL,lease_expires_at=NULL,updated_at=clock_timestamp() WHERE revision=$1 AND run_id=$2",&[&input.revision,&input.run_id,&next]).await?;
+    record(
+        &tx,
+        &req,
+        &user,
+        "product_rules.backfill_control",
+        json!({"revision":active,"run_id":input.run_id,"action":*action}),
+    )
+    .await?;
+    tx.commit().await?;
+    drop(connection);
+    Ok(HttpResponse::Ok().json(json!({"success":true,"data":status(&pool).await?})))
 }
 
 #[cfg(test)]
@@ -457,6 +630,10 @@ mod tests {
             .await
             .unwrap();
         let initial = status(&pool).await.unwrap();
+        assert!(
+            initial["backfill"].is_null(),
+            "first startup must not scan existing data"
+        );
         let revision = initial["revision"].as_i64().unwrap();
         let generation = initial["generation"].as_i64().unwrap();
         let mut draft = initial["draft"].clone();
@@ -486,6 +663,9 @@ mod tests {
                 web::Data::new(pool.clone()),
                 user(2),
                 web::Json(PublishInput {
+                    mode: ApplyMode::NewOnly,
+                    page_size: 512,
+                    delay_ms: 100,
                     generation: generation + 1,
                     reason: String::new()
                 })
@@ -500,6 +680,9 @@ mod tests {
             web::Data::new(pool.clone()),
             user(1),
             web::Json(PublishInput {
+                mode: ApplyMode::NewOnly,
+                page_size: 512,
+                delay_ms: 100,
                 generation: generation + 1,
                 reason: "publish".into(),
             }),
@@ -513,7 +696,80 @@ mod tests {
             published["document"]["jarm_rules"][0]["name"],
             "Changed label"
         );
-        assert_eq!(published["backfill"]["completed"], false);
+        assert!(
+            published["backfill"].is_null(),
+            "new-only publication must not enqueue work"
+        );
+
+        start_backfill(
+            req(),
+            web::Data::new(pool.clone()),
+            user(1),
+            web::Json(BackfillInput {
+                revision: (revision + 1) as i32,
+                mode: ApplyMode::Existing,
+                page_size: 64,
+                delay_ms: 100,
+            }),
+        )
+        .await
+        .unwrap();
+        let job = status(&pool).await.unwrap()["backfill"].clone();
+        assert_eq!(job["mode"], "existing");
+        assert_eq!(job["status"], "queued");
+        let run_id: Uuid = serde_json::from_value(job["run_id"].clone()).unwrap();
+        for (action, expected) in [
+            ("pause", "paused"),
+            ("resume", "queued"),
+            ("cancel", "cancelled"),
+        ] {
+            control_backfill(
+                req(),
+                web::Data::new(pool.clone()),
+                user(1),
+                web::Path::from(action.to_owned()),
+                web::Json(ControlInput {
+                    revision: (revision + 1) as i32,
+                    run_id,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status(&pool).await.unwrap()["backfill"]["status"], expected);
+        }
+        start_backfill(
+            req(),
+            web::Data::new(pool.clone()),
+            user(1),
+            web::Json(BackfillInput {
+                revision: (revision + 1) as i32,
+                mode: ApplyMode::All,
+                page_size: 512,
+                delay_ms: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            status(&pool).await.unwrap()["backfill"]["run_id"],
+            job["run_id"]
+        );
+        assert_eq!(
+            control_backfill(
+                req(),
+                web::Data::new(pool.clone()),
+                user(1),
+                web::Path::from("cancel".to_owned()),
+                web::Json(ControlInput {
+                    revision: (revision + 1) as i32,
+                    run_id
+                })
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::CONFLICT
+        );
         let generation = published["generation"].as_i64().unwrap();
         restore(
             req(),
@@ -521,6 +777,9 @@ mod tests {
             user(1),
             web::Path::from(revision as i32),
             web::Json(PublishInput {
+                mode: ApplyMode::NewOnly,
+                page_size: 512,
+                delay_ms: 100,
                 generation,
                 reason: String::new(),
             }),
@@ -533,6 +792,9 @@ mod tests {
             web::Data::new(pool.clone()),
             user(1),
             web::Json(PublishInput {
+                mode: ApplyMode::NewOnly,
+                page_size: 512,
+                delay_ms: 100,
                 generation: generation + 1,
                 reason: "rollback".into(),
             }),
@@ -556,8 +818,39 @@ mod tests {
                 .await
                 .unwrap()
                 .get::<_, i64>(0),
-            4
+            9
         );
+        let row = pool
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT status FROM product_rule_backfill WHERE revision=$1",
+                &[&((revision + 1) as i32)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), "superseded");
+        for mode in [ApplyMode::Existing, ApplyMode::All] {
+            let latest = status(&pool).await.unwrap();
+            publish(
+                req(),
+                web::Data::new(pool.clone()),
+                user(1),
+                web::Json(PublishInput {
+                    generation: latest["generation"].as_i64().unwrap(),
+                    mode,
+                    page_size: 128,
+                    delay_ms: 10,
+                    reason: "mode check".into(),
+                }),
+            )
+            .await
+            .unwrap();
+            let latest = status(&pool).await.unwrap();
+            assert_eq!(latest["backfill"]["mode"], mode.name());
+            assert_eq!(latest["backfill"]["status"], "queued");
+        }
         pool.get()
             .await
             .unwrap()

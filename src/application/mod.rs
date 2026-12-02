@@ -575,6 +575,13 @@ pub async fn run(args: Clis) -> io::Result<()> {
     );
     if elasticsearch_service.enabled() {
         background.spawn(
+            "product-rule-backfill",
+            crate::elasticsearch::product_rules::run(
+                elasticsearch_service.clone(),
+                db_pool.clone(),
+            ),
+        );
+        background.spawn(
             "asset-projection",
             run_elasticsearch_worker(elasticsearch_service.clone(), db_pool.clone()),
         );

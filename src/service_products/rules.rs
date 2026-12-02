@@ -91,6 +91,15 @@ pub(crate) struct Stamp {
     pub sha256: String,
 }
 
+impl Stamp {
+    pub(crate) fn key(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.evaluator_revision, self.revision, self.sha256
+        )
+    }
+}
+
 pub(crate) struct RuleSet {
     pub stamp: Stamp,
     tls: Vec<Rule>,

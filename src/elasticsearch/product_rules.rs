@@ -1,6 +1,44 @@
-//! Replay only product projections; immutable observations and other enrichments stay intact.
-use super::os_detection::service_evidence_reference;
+//! Bounded projection replay: independent worker, PIT pages, batched evidence and fenced jobs.
 use super::*;
+use crate::service_products::RuleSet;
+use std::collections::HashMap;
+
+const SLICES: u32 = 32;
+const EVIDENCE_BATCH: usize = 64;
+const RAW_FIELDS: &[&str] = &[
+    "data",
+    "kind",
+    "observed_at",
+    "user_id",
+    "ip_address",
+    "port",
+    "protocol",
+];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Cursor {
+    phase: u8,
+    slice: u32,
+    pit: Option<String>,
+    after: Option<Value>,
+    index: Option<String>,
+}
+struct Job {
+    revision: i32,
+    token: Uuid,
+    run_id: Uuid,
+    mode: String,
+    page_size: usize,
+    delay_ms: u64,
+    cursor: Cursor,
+}
+#[derive(Default)]
+struct Progress {
+    processed: i64,
+    updated: i64,
+    skipped: i64,
+}
 
 const UPDATE_PRODUCTS: &str = r#"
     boolean matches = ctx._source.service_observation_ref != null &&
@@ -10,6 +48,7 @@ const UPDATE_PRODUCTS: &str = r#"
         (ctx._source.service_observation_ref == null || ctx._source.service_observation_ref.observed_at != ctx._source.service_observed_at_ms) &&
         ctx._source.user_id == params.user_id && ctx._source.service_observed_at_ms == params.observed_at &&
         ctx._source.service == params.service && ctx._source.banner == params.banner;
+    if (params.stamp != null && ctx._source.product_rules_stamp == params.stamp) { ctx.op='noop'; return; }
     def old = ctx._source.product_identification;
     boolean newer = old == null || old.ruleset_revision == null ||
         (old.evaluator_revision == null || old.evaluator_revision <= params.identification.evaluator_revision) &&
@@ -27,296 +66,581 @@ const UPDATE_PRODUCTS: &str = r#"
     if (!products.isEmpty()) identification.status = suspected ? 'suspected' : 'identified';
     ctx._source.products = products;
     ctx._source.product_identification = identification;
+    ctx._source.product_rules_stamp = params.stamp;
     ctx._source.jarm = identification.jarm == null ? null : identification.jarm.fingerprint;
 "#;
 
+pub(crate) async fn run(service: ElasticsearchService, pool: Pool) {
+    loop {
+        let delay = if service.can_read() {
+            match service.process_product_rule_backfill(&pool).await {
+                Ok(Some(ms)) => ms,
+                Ok(None) => 2000,
+                Err(error) => {
+                    warn!(event="ProductRuleBackfillFailed",%error);
+                    2000
+                }
+            }
+        } else {
+            2000
+        };
+        sleep(Duration::from_millis(delay)).await;
+    }
+}
+
 impl ElasticsearchService {
-    pub(super) async fn process_product_rule_backfill(&self, pool: &Pool) -> Result<(), String> {
+    async fn claim_product_job(&self, pool: &Pool) -> Result<Option<Job>, String> {
         let token = Uuid::new_v4();
         let row=pool.get().await.map_err(|e|e.to_string())?.query_opt(
-            "UPDATE product_rule_backfill SET claim_token=$1,lease_expires_at=clock_timestamp()+INTERVAL '120 seconds' \
-             WHERE revision=(SELECT active_revision FROM product_rule_library WHERE singleton) AND NOT completed \
-             AND (lease_expires_at IS NULL OR lease_expires_at<clock_timestamp()) RETURNING revision,cursor",
-            &[&token]).await.map_err(|e|e.to_string())?;
-        let Some(row) = row else {
-            return Ok(());
+            "UPDATE product_rule_backfill SET status='running',claim_token=$1,lease_expires_at=clock_timestamp()+INTERVAL '120 seconds' \
+             WHERE revision=(SELECT active_revision FROM product_rule_library WHERE singleton) AND status IN ('queued','running') \
+             AND (lease_expires_at IS NULL OR lease_expires_at<clock_timestamp()) RETURNING *",&[&token]).await.map_err(|e|e.to_string())?;
+        row.map(|r| {
+            Ok(Job {
+                revision: r.get("revision"),
+                token,
+                run_id: r.get("run_id"),
+                mode: r.get("mode"),
+                page_size: r.get::<_, i32>("page_size") as usize,
+                delay_ms: r.get::<_, i32>("delay_ms") as u64,
+                cursor: r
+                    .get::<_, Option<Value>>("cursor")
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("invalid replay checkpoint: {e}"))?
+                    .unwrap_or_default(),
+            })
+        })
+        .transpose()
+    }
+    async fn process_product_rule_backfill(&self, pool: &Pool) -> Result<Option<u64>, String> {
+        let Some(mut job) = self.claim_product_job(pool).await? else {
+            return Ok(None);
         };
-        let revision: i32 = row.get("revision");
-        let cursor: Option<Value> = row.get("cursor");
         let snapshot = crate::service_products::rules_snapshot();
-        if snapshot.stamp.revision != revision as u32 {
-            pool.get().await.map_err(|e|e.to_string())?.execute("UPDATE product_rule_backfill SET lease_expires_at=NULL WHERE revision=$1 AND claim_token=$2",&[&revision,&token]).await.map_err(|e|e.to_string())?;
-            return Ok(());
+        if snapshot.stamp.revision != job.revision as u32 {
+            self.release_product_job(pool, &job, None).await?;
+            return Ok(Some(2000));
         }
-        let work = self.refresh_product_page(pool, cursor.clone(), &snapshot);
-        tokio::pin!(work);
-        let mut heartbeat = interval(Duration::from_secs(30));
-        heartbeat.tick().await;
-        let outcome = loop {
-            tokio::select! {
-                result=&mut work => break result,
-                _=heartbeat.tick()=>{
-                    let count=pool.get().await.map_err(|e|e.to_string())?.execute("UPDATE product_rule_backfill SET lease_expires_at=clock_timestamp()+INTERVAL '120 seconds' WHERE revision=$1 AND claim_token=$2 AND lease_expires_at>clock_timestamp()",&[&revision,&token]).await.map_err(|e|e.to_string())?;
-                    if count!=1 {return Err("Product rule backfill lease lost".into());}
+        let (revision, run_id, token) = (job.revision, job.run_id, job.token);
+        let outcome = {
+            let work = self.refresh_product_page(&mut job, &snapshot);
+            tokio::pin!(work);
+            let mut heartbeat = interval(Duration::from_secs(20));
+            heartbeat.tick().await;
+            loop {
+                tokio::select! {
+                    result=&mut work=>break result,
+                    _=heartbeat.tick()=>{
+                        let count=pool.get().await.map_err(|e|e.to_string())?.execute("UPDATE product_rule_backfill SET lease_expires_at=clock_timestamp()+INTERVAL '120 seconds' WHERE revision=$1 AND run_id=$2 AND claim_token=$3 AND status='running' AND lease_expires_at>clock_timestamp()",&[&revision,&run_id,&token]).await.map_err(|e|e.to_string())?;
+                        if count!=1 {return Ok(Some(2000));}
+                    }
                 }
             }
         };
-        let connection = pool.get().await.map_err(|e| e.to_string())?;
         match outcome {
-            Ok((cursor, count, skipped, done)) => {
-                let updated=connection.execute("UPDATE product_rule_backfill SET cursor=$3,processed=processed+$4,completed=$5,skipped=skipped+$6,lease_expires_at=NULL,claim_token=NULL,last_error=NULL,updated_at=clock_timestamp() WHERE revision=$1 AND claim_token=$2 AND lease_expires_at>clock_timestamp()",&[&revision,&token,&cursor,&count,&done,&skipped]).await.map_err(|e|e.to_string())?;
-                if updated != 1 {
-                    return Err("Product rule backfill lease lost before checkpoint".into());
+            Ok(progress) => {
+                let done = job.cursor.phase >= if job.mode == "all" { 2 } else { 1 };
+                let cursor = serde_json::to_value(&job.cursor).map_err(|e| e.to_string())?;
+                let count=pool.get().await.map_err(|e|e.to_string())?.execute("UPDATE product_rule_backfill SET cursor=$4,processed=processed+$5,skipped=skipped+$6,updated_count=updated_count+$7,completed=$8,status=CASE WHEN $8 THEN 'completed' ELSE 'queued' END,claim_token=NULL,lease_expires_at=CASE WHEN $8 THEN NULL ELSE clock_timestamp()+(delay_ms*INTERVAL '1 millisecond') END,last_error=NULL,updated_at=clock_timestamp() WHERE revision=$1 AND run_id=$2 AND claim_token=$3 AND status='running' AND lease_expires_at>clock_timestamp()",&[&job.revision,&job.run_id,&job.token,&cursor,&progress.processed,&progress.skipped,&progress.updated,&done]).await.map_err(|e|e.to_string())?;
+                if count != 1 {
+                    return Ok(Some(2000));
                 }
             }
             Err(error) => {
-                let message: String = error.chars().take(1000).collect();
-                connection.execute("UPDATE product_rule_backfill SET last_error=$3,lease_expires_at=clock_timestamp()+INTERVAL '30 seconds',claim_token=NULL,updated_at=clock_timestamp() WHERE revision=$1 AND claim_token=$2",&[&revision,&token,&message]).await.map_err(|e|e.to_string())?;
+                self.release_product_job(pool, &job, Some(&error)).await?;
                 return Err(error);
             }
         }
-        Ok(())
+        Ok(Some(job.delay_ms))
     }
-
-    async fn refresh_product_page(
+    async fn release_product_job(
         &self,
         pool: &Pool,
-        cursor: Option<Value>,
-        snapshot: &crate::service_products::RuleSet,
-    ) -> Result<(Option<Value>, i64, i64, bool), String> {
-        let size = self.inner.config.projection_page_size.clamp(1, 64);
-        let mut query = json!({"size":size,"track_total_hits":false,
-            "query":{"bool":{"filter":[{"term":{"kind":"service"}},{"exists":{"field":"execution_id"}}]}},
-            "sort":[{"ip_address":"asc"},{"port":"asc"},{"observed_at":"asc"},{"observation_key":"asc"},{"execution_id":"asc"}]});
-        if let Some(cursor) = &cursor {
-            query["search_after"] = cursor.clone();
-        }
+        job: &Job,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        let error = error.map(|s| s.chars().take(1000).collect::<String>());
+        pool.get().await.map_err(|e|e.to_string())?.execute("UPDATE product_rule_backfill SET status='queued',claim_token=NULL,lease_expires_at=CASE WHEN $4::TEXT IS NULL THEN NULL ELSE clock_timestamp()+INTERVAL '10 seconds' END,last_error=$4,updated_at=clock_timestamp() WHERE revision=$1 AND run_id=$2 AND claim_token=$3 AND status='running'",&[&job.revision,&job.run_id,&job.token,&error]).await.map_err(|e|e.to_string())?;
+        Ok(())
+    }
+    async fn open_product_pit(&self, index: &str) -> Result<String, String> {
         let result = self
-            .scan_query(ScanQueryIndex::Observations, &query)
+            .send_json_request(
+                ElasticsearchOperation::ScanQuery,
+                Method::POST,
+                &format!("/{index}/_pit?keep_alive=5m&allow_partial_search_results=false"),
+                |r| r,
+            )
             .await?;
+        result["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or("Product PIT missing ID".into())
+    }
+    async fn refresh_product_page(
+        &self,
+        job: &mut Job,
+        snapshot: &RuleSet,
+    ) -> Result<Progress, String> {
+        let index = if job.cursor.phase == 0 {
+            &self.inner.config.current_endpoint_index
+        } else {
+            &self.inner.config.execution_endpoint_index
+        };
+        if job
+            .cursor
+            .index
+            .as_ref()
+            .is_some_and(|previous| previous != index)
+        {
+            return Err("投影索引配置已变化，请取消任务后重新开始".into());
+        }
+        if job.cursor.pit.is_none() {
+            job.cursor.pit = Some(self.open_product_pit(index).await?);
+            job.cursor.index = Some(index.clone());
+            job.cursor.after = None;
+        }
+        let stamp = snapshot.stamp.key();
+        let mut query = json!({"size":job.page_size,"track_total_hits":false,
+            "pit":{"id":job.cursor.pit,"keep_alive":"5m"},
+            "slice":{"field":"service_observed_at_ms","id":job.cursor.slice,"max":SLICES},
+            "sort":["_shard_doc"],
+            "_source":["service_observation_ref","service_observed_at_ms","user_id","ip","port","protocol","service","banner"],
+            "query":{"bool":{"filter":[{"exists":{"field":"service_observed_at_ms"}}],"must_not":[{"term":{"product_rules_stamp":stamp}}]}}});
+        if let Some(after) = &job.cursor.after {
+            query["search_after"] = after.clone();
+        }
+        let result = match self.search_analytics_pit(&query).await {
+            Ok(result) => result,
+            Err(error)
+                if error.contains("search_context_missing_exception")
+                    || error.contains("resource_not_found_exception")
+                    || error.contains("point in time") && error.contains("404") =>
+            {
+                // Numeric slicing is stable across PITs. Only the unfinished slice is retried.
+                job.cursor.pit = None;
+                job.cursor.after = None;
+                return Ok(Progress::default());
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(pit) = result["pit_id"].as_str() {
+            job.cursor.pit = Some(pit.to_owned());
+        }
         let hits = result
             .pointer("/hits/hits")
             .and_then(Value::as_array)
-            .ok_or("Product evidence search missing hits")?;
-        let next = hits
-            .last()
-            .map(|h| {
-                h.get("sort")
-                    .cloned()
-                    .ok_or("Product evidence missing sort")
+            .ok_or("Product projection search missing hits")?;
+        let mut progress = Progress {
+            processed: hits.len() as i64,
+            ..Default::default()
+        };
+        let mut cache = HashMap::new();
+        let batches: Vec<_> = hits
+            .chunks(EVIDENCE_BATCH)
+            .map(|targets| targets.to_vec())
+            .collect();
+        let mut batches = stream::iter(batches)
+            .map(|targets| async move {
+                let observations = self.product_evidence_batch(&targets).await?;
+                Ok::<_, String>((targets, observations))
             })
-            .transpose()?
-            .or_else(|| cursor.clone());
-        if !hits.is_empty() && next == cursor {
-            return Err("Product evidence cursor did not advance".into());
-        }
-        let mut contexts = BTreeMap::new();
-        let mut body = String::new();
-        let mut count = 0;
-        let mut skipped = 0_i64;
-        for hit in hits {
-            let source = hit
-                .get("_source")
-                .ok_or("Product evidence missing source")?;
-            let execution_key = source["execution_id"]
-                .as_str()
-                .ok_or("Product evidence invalid execution")?;
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                contexts.entry(execution_key.to_owned())
-            {
-                let connection = pool.get().await.map_err(|e| e.to_string())?;
-                let row = connection
-                    .query_opt(
-                        "SELECT e.id,e.execution_id,t.task_id,t.user_id,t.task_source FROM scan_task_execution e JOIN scan_task t ON t.id=e.task_id WHERE e.execution_id=$1",
-                        &[&execution_key],
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let context = if let Some(row) = row {
-                    let execution_id: i32 = row.get(0);
-                    Some((
-                        ScanBatchContext {
-                            task_id: row.get("task_id"),
-                            execution_id: row.get("execution_id"),
-                            user_id: row.get("user_id"),
-                            task_source: row.get("task_source"),
-                            scanner_id: "product-rule-replay".into(),
-                            scanner_name: None,
-                            upload_id: "product-rule-replay".into(),
-                            batch_index: 0,
-                            is_final: true,
-                        },
-                        super::projection::load_projection_scopes(&connection, execution_id)
-                            .await?,
-                    ))
-                } else {
-                    None
+            .buffered(2);
+        while let Some(batch) = batches.next().await {
+            let (targets, observations) = batch?;
+            let mut body = String::new();
+            let mut actions = 0;
+            for (target, observation) in targets.iter().zip(observations) {
+                let Some(observation) = observation else {
+                    progress.skipped += 1;
+                    continue;
                 };
-                entry.insert(context);
+                let source = &target["_source"];
+                let raw = &observation["_source"];
+                if raw["kind"] != "service"
+                    || raw["observed_at"] != source["service_observed_at_ms"]
+                    || raw["user_id"] != source["user_id"]
+                    || raw["data"]["schema_version"] != 2
+                    || !raw["data"]["evidence"].is_array()
+                {
+                    progress.skipped += 1;
+                    continue;
+                }
+                let at = raw["observed_at"]
+                    .as_i64()
+                    .ok_or("Product observation missing time")?;
+                let id = observation["_id"]
+                    .as_str()
+                    .ok_or("Product observation missing ID")?;
+                let raw_index = observation["_index"]
+                    .as_str()
+                    .ok_or("Product observation missing index")?;
+                let reference = json!({"id":id,"index":raw_index,"observed_at":at});
+                let key = format!("{raw_index}/{id}");
+                let inferred = cache.entry(key).or_insert_with(|| {
+                    crate::service_products::infer_with_rules(
+                        raw.get("data"),
+                        at,
+                        Some(reference.clone()),
+                        snapshot,
+                    )
+                });
+                let params = json!({"stamp":stamp,"reference":reference,"observed_at":at,"allow_legacy":true,"user_id":source["user_id"],"service":source["service"],"banner":source["banner"],"products":inferred.products,"identification":inferred.product_identification});
+                let entry = format!(
+                    "{}\n{}\n",
+                    json!({"update":{"_index":target["_index"],"_id":target["_id"],"retry_on_conflict":3}}),
+                    json!({"script":{"lang":"painless","source":UPDATE_PRODUCTS,"params":params}})
+                );
+                let limit = self.inner.config.projection_bulk_max_bytes;
+                if entry.len() > limit {
+                    progress.skipped += 1;
+                    continue;
+                }
+                if !body.is_empty() && body.len() + entry.len() > limit {
+                    progress.updated += self.write_product_bulk(&body, actions).await?;
+                    body.clear();
+                    actions = 0;
+                }
+                body.push_str(&entry);
+                actions += 1;
             }
-            let Some((context, (api_client_id, publish_global))) = &contexts[execution_key] else {
-                skipped += 1;
-                continue;
-            };
-            if source
-                .get("data")
-                .is_none_or(|data| data["schema_version"] != 2 || !data["evidence"].is_array())
+            if actions > 0 {
+                progress.updated += self.write_product_bulk(&body, actions).await?;
+            }
+        }
+        if let Some(last) = hits.last() {
+            let after = last
+                .get("sort")
+                .cloned()
+                .ok_or("Product PIT missing sort")?;
+            if job.cursor.after.as_ref() == Some(&after) {
+                return Err("Product PIT cursor did not advance".into());
+            }
+            job.cursor.after = Some(after);
+        }
+        if hits.len() < job.page_size {
+            if let Some(pit) = job.cursor.pit.take() {
+                self.close_analytics_pit(&pit).await;
+            }
+            job.cursor.after = None;
+            job.cursor.slice += 1;
+            if job.cursor.slice == SLICES {
+                job.cursor.phase += 1;
+                job.cursor.slice = 0;
+                job.cursor.index = None;
+            }
+        }
+        Ok(progress)
+    }
+    async fn write_product_bulk(&self, body: &str, count: usize) -> Result<i64, String> {
+        let response = self
+            .send_bulk_with_retry(
+                &format!(
+                    "/_bulk?wait_for_active_shards={}",
+                    self.inner.config.write_wait_for_active_shards
+                ),
+                body,
+                false,
+            )
+            .await?;
+        let items = response["items"]
+            .as_array()
+            .ok_or("Product bulk missing items")?;
+        if items.len() != count {
+            return Err("Product bulk item count mismatch".into());
+        }
+        let mut updated = 0;
+        for item in items {
+            let status = item
+                .pointer("/update/status")
+                .and_then(Value::as_u64)
+                .ok_or("Product bulk missing status")?;
+            if status == 404
+                && item.pointer("/update/error/type").and_then(Value::as_str)
+                    == Some("document_missing_exception")
             {
-                skipped += 1;
                 continue;
             }
-            let id = hit["_id"].as_str().ok_or("Product evidence missing ID")?;
-            let index = hit["_index"]
-                .as_str()
-                .ok_or("Product evidence missing index")?;
-            let ip = source["ip_address"]
-                .as_str()
-                .ok_or("Product evidence missing IP")?;
-            let port = source["port"]
-                .as_u64()
-                .and_then(|n| u16::try_from(n).ok())
-                .ok_or("Product evidence invalid port")?;
-            let at = source["observed_at"]
-                .as_i64()
-                .ok_or("Product evidence missing time")?;
-            let reference = service_evidence_reference(context, id, at, Some(index));
-            let products = crate::service_products::infer_with_rules(
-                source.get("data"),
-                at,
-                Some(reference.clone()),
-                snapshot,
-            );
-            let legacy = self
-                .web_legacy_evidence_is_unique(
-                    context.user_id,
-                    ip,
-                    port,
-                    endpoint_protocol(source),
-                    at,
-                    id,
+            if !(200..300).contains(&status) {
+                return Err(format!("Product bulk failed: {item}"));
+            }
+            if item.pointer("/update/result").and_then(Value::as_str) == Some("updated") {
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+    async fn product_evidence_batch(
+        &self,
+        targets: &[Value],
+    ) -> Result<Vec<Option<Value>>, String> {
+        let mut result = vec![None; targets.len()];
+        let mut known = BTreeMap::<(String, String), Vec<usize>>::new();
+        let mut ids = BTreeMap::<String, Vec<usize>>::new();
+        let mut legacy = Vec::new();
+        for (i, target) in targets.iter().enumerate() {
+            let source = &target["_source"];
+            let reference = &source["service_observation_ref"];
+            if let Some(id) = reference["id"].as_str() {
+                if let Some(index) = reference["index"].as_str() {
+                    if !index
+                        .starts_with(&format!("{}-", self.inner.config.observation_index_prefix))
+                        || index.contains([',', '*', '?', '/'])
+                    {
+                        continue;
+                    }
+                    known.entry((index.into(), id.into())).or_default().push(i);
+                } else {
+                    ids.entry(id.into()).or_default().push(i);
+                }
+            } else {
+                legacy.push(i);
+            }
+        }
+        if !known.is_empty() {
+            let docs: Vec<_> = known
+                .keys()
+                .map(|(index, id)| json!({"_index":index,"_id":id,"_source":RAW_FIELDS}))
+                .collect();
+            let response = self
+                .send_json_request(
+                    ElasticsearchOperation::ScanQuery,
+                    Method::POST,
+                    "/_mget",
+                    |r| r.json(&json!({"docs":docs})),
                 )
                 .await?;
-            let params = json!({"reference":reference,"observed_at":at,"allow_legacy":legacy,"user_id":context.user_id,"service":source["service"],"banner":source["banner"],"products":products.products,"identification":products.product_identification});
-            let mut targets = vec![(
-                self.inner.config.execution_endpoint_index.as_str(),
-                sha256_hex(
-                    format!(
-                        "{}\0{ip}\0{port}\0{}",
-                        context.execution_id,
-                        endpoint_protocol(source)
-                    )
-                    .as_bytes(),
-                ),
-            )];
-            for (scope, scope_id) in
-                super::projection::asset_scopes(context.user_id, *api_client_id, *publish_global)
-            {
-                targets.push((
-                    self.inner.config.current_endpoint_index.as_str(),
-                    sha256_hex(
-                        format!(
-                            "{scope}\0{scope_id}\0{ip}\0{port}\0{}",
-                            endpoint_protocol(source)
-                        )
-                        .as_bytes(),
-                    ),
-                ));
+            let docs = response["docs"]
+                .as_array()
+                .ok_or("Product mget missing docs")?;
+            if docs.len() != known.len() {
+                return Err("Product mget count mismatch".into());
             }
-            for (index, id) in targets {
+            for ((_, positions), doc) in known.iter().zip(docs) {
+                if doc.pointer("/error/type").and_then(Value::as_str)
+                    == Some("index_not_found_exception")
+                {
+                    continue;
+                }
+                if doc.get("error").is_some() {
+                    return Err(format!("Product evidence mget failed: {}", doc["error"]));
+                }
+                if doc["found"] == true {
+                    for i in positions {
+                        result[*i] = Some(doc.clone());
+                    }
+                }
+            }
+        }
+        if !ids.is_empty() {
+            let keys: Vec<_> = ids.keys().collect();
+            let query = json!({"size":keys.len()*2+1,"track_total_hits":false,"_source":RAW_FIELDS,"query":{"ids":{"values":keys}}});
+            let response = self
+                .scan_query(ScanQueryIndex::Observations, &query)
+                .await?;
+            let hits = response
+                .pointer("/hits/hits")
+                .and_then(Value::as_array)
+                .ok_or("Product ID lookup missing hits")?;
+            if hits.len() > keys.len() * 2 {
+                return Err("Product evidence IDs have too many ambiguous copies".into());
+            }
+            for (id, positions) in ids {
+                let matches: Vec<_> = hits.iter().filter(|h| h["_id"] == id).collect();
+                if matches.len() == 1 {
+                    for i in positions {
+                        result[i] = Some(matches[0].clone());
+                    }
+                }
+            }
+        }
+        if !legacy.is_empty() {
+            let mut body = String::new();
+            for i in &legacy {
+                let source = &targets[*i]["_source"];
+                let transport = source["protocol"]
+                    .as_str()
+                    .filter(|s| matches!(*s, "tcp" | "udp"))
+                    .map(|s| json!({"term":{"protocol":s}}))
+                    .unwrap_or_else(
+                        || json!({"bool":{"must_not":[{"terms":{"protocol":["tcp","udp"]}}]}}),
+                    );
                 body.push_str(
-                    &json!({"update":{"_index":index,"_id":id,"retry_on_conflict":5}}).to_string(),
-                );
-                body.push('\n');
-                body.push_str(
-                    &json!({"script":{"lang":"painless","source":UPDATE_PRODUCTS,"params":params}})
+                    &json!({"index":format!("{}-*",self.inner.config.observation_index_prefix)})
                         .to_string(),
                 );
                 body.push('\n');
-                count += 1;
+                body.push_str(&json!({"size":2,"track_total_hits":false,"_source":RAW_FIELDS,"query":{"bool":{"filter":[{"term":{"kind":"service"}},{"term":{"user_id":source["user_id"]}},{"term":{"ip_address":source["ip"]}},{"term":{"port":source["port"]}},{"term":{"observed_at":source["service_observed_at_ms"]}},transport]}}}).to_string());
+                body.push('\n');
             }
-        }
-        if count > 0 {
             let response = self
-                .send_bulk_with_retry(
-                    &format!(
-                        "/_bulk?wait_for_active_shards={}",
-                        self.inner.config.write_wait_for_active_shards
-                    ),
-                    &body,
-                    false,
+                .send_json_request(
+                    ElasticsearchOperation::ScanQuery,
+                    Method::POST,
+                    "/_msearch",
+                    |r| r.header("Content-Type", "application/x-ndjson").body(body),
                 )
                 .await?;
-            let items = response["items"]
+            let responses = response["responses"]
                 .as_array()
-                .ok_or("Product bulk response missing items")?;
-            if items.len() != count
-                || items.iter().any(|item| {
-                    let status = item.pointer("/update/status").and_then(Value::as_u64);
-                    let deleted = status == Some(404)
-                        && item.pointer("/update/error/type").and_then(Value::as_str)
-                            == Some("document_missing_exception");
-                    !deleted && status.is_none_or(|s| !(200..300).contains(&s))
-                })
-            {
-                return Err("Product bulk update failed or incomplete".into());
+                .ok_or("Product legacy msearch missing responses")?;
+            if responses.len() != legacy.len() {
+                return Err("Product legacy response count mismatch".into());
+            }
+            for (i, response) in legacy.into_iter().zip(responses) {
+                if response.get("error").is_some() {
+                    return Err(format!(
+                        "Product legacy lookup failed: {}",
+                        response["error"]
+                    ));
+                }
+                validate_scan_search_response(response)?;
+                let hits = response
+                    .pointer("/hits/hits")
+                    .and_then(Value::as_array)
+                    .ok_or("Product legacy missing hits")?;
+                if hits.len() == 1 {
+                    result[i] = Some(hits[0].clone());
+                }
             }
         }
-        Ok((next, hits.len() as i64, skipped, hits.len() < size))
+        Ok(result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[tokio::test]
-    #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL and local HTTP sockets"]
-    async fn product_backfill_reads_uuid_execution_keys_and_preserves_page_snapshots() {
-        let (pool, schema) = super::super::storage_tests::isolated_pool_with_size(4).await;
-        super::super::storage_tests::seed_execution(&pool).await;
-        let fixture = super::super::storage_tests::EsFixture::start();
-        let service = ElasticsearchService::new(ElasticsearchConfig {
-            url: fixture.url.clone(),
-            projection_page_size: 2,
-            bulk_max_retries: 0,
-            ..Default::default()
-        })
-        .unwrap();
-        service.open_api_test_ready();
-        let snapshot = crate::service_products::rules_snapshot();
-        let hit = json!({"_index":"observations-test","_id":"service-one","sort":["192.0.2.1",443,1000,"key","execution"],"_source":{"execution_id":"execution","kind":"service","ip_address":"192.0.2.1","port":443,"protocol":"tcp","service":"https","observed_at":1000,"data":{"schema_version":2,"evidence":[]}}});
-        fixture.state.lock().unwrap().search_responses = [
-            json!({"hits":{"hits":[hit]},"_shards":{"failed":0}}),
-            json!({"hits":{"hits":[]},"_shards":{"failed":0}}),
-        ]
-        .into();
-        let (cursor, processed, skipped, done) = service
-            .refresh_product_page(&pool, None, &snapshot)
+    #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL and real OS_TEST_ELASTICSEARCH_URL"]
+    async fn live_worker_checkpoints_and_enforces_delay_across_instances() {
+        let (pool, schema) = super::super::storage_tests::isolated_pool_with_size(1).await;
+        crate::service_products::management::initialize(&pool, None)
             .await
             .unwrap();
-        assert!(cursor.is_some());
-        assert_eq!(processed, 1);
-        assert_eq!(skipped, 0);
-        assert!(done);
-        {
-            let state = fixture.state.lock().unwrap();
-            let writes: Vec<_> = state
-                .requests
-                .iter()
-                .filter(|r| r.starts_with("POST /_bulk"))
-                .collect();
-            assert_eq!(writes.len(), 1);
-            assert!(state.query_bodies.iter().any(|(_, q)| {
-                q["sort"]
-                    .as_array()
-                    .is_some_and(|s| s.last() == Some(&json!({"execution_id":"asc"})))
-            }));
-        }
+        let mut config = super::super::storage_tests::live_test_elasticsearch_config();
+        config.current_endpoint_index = format!("nm-test-job-fence-{}", Uuid::new_v4().simple());
+        let service = ElasticsearchService::new(config).unwrap();
+        service.open_api_test_ready();
+        let index = &service.inner.config.current_endpoint_index;
+        service
+            .send_json_request(
+                ElasticsearchOperation::IndexAdmin,
+                Method::PUT,
+                &format!("/{index}"),
+                |r| r.json(&scan_endpoint_index_definition(0)),
+            )
+            .await
+            .unwrap();
+        let revision = crate::service_products::ruleset_stamp().revision as i32;
+        assert!(
+            service
+                .process_product_rule_backfill(&pool)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        pool.get().await.unwrap().execute("INSERT INTO product_rule_backfill(revision,mode,status,run_id,delay_ms) VALUES($1,'existing','queued',$2,10000)",&[&revision,&Uuid::new_v4()]).await.unwrap();
+        assert_eq!(
+            service.process_product_rule_backfill(&pool).await.unwrap(),
+            Some(10000)
+        );
+        let row=pool.get().await.unwrap().query_one("SELECT status,cursor,lease_expires_at>clock_timestamp() FROM product_rule_backfill WHERE revision=$1",&[&revision]).await.unwrap();
+        assert_eq!(row.get::<_, String>(0), "queued");
+        assert_eq!(row.get::<_, Value>(1)["slice"], 1);
+        assert!(row.get::<_, bool>(2));
+        assert!(
+            service
+                .process_product_rule_backfill(&pool)
+                .await
+                .unwrap()
+                .is_none(),
+            "another instance must respect the global page delay"
+        );
+        service
+            .send_json_request(
+                ElasticsearchOperation::IndexAdmin,
+                Method::DELETE,
+                &format!("/{index}"),
+                |r| r,
+            )
+            .await
+            .unwrap();
         pool.get()
             .await
             .unwrap()
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await
             .unwrap();
+    }
+    #[tokio::test]
+    #[ignore = "requires real ES via OS_TEST_ELASTICSEARCH_URL"]
+    async fn live_projection_replay_batches_evidence_resumes_pit_and_separates_history() {
+        let count = 4096;
+        let prefix = format!("nm-test-rule-modes-{}", Uuid::new_v4().simple());
+        let mut config = super::super::storage_tests::live_test_elasticsearch_config();
+        config.current_endpoint_index = format!("{prefix}-current");
+        config.execution_endpoint_index = format!("{prefix}-execution");
+        config.observation_index_prefix = format!("{prefix}-raw");
+        let raw_index = format!("{prefix}-raw-2026.12");
+        let service = ElasticsearchService::new(config).unwrap();
+        service.open_api_test_ready();
+        let snapshot = crate::service_products::rules_snapshot();
+        let current = &service.inner.config.current_endpoint_index;
+        let history = &service.inner.config.execution_endpoint_index;
+        let run=async {
+            for index in [current,history] {
+                service.send_json_request(ElasticsearchOperation::IndexAdmin,Method::PUT,&format!("/{index}"),|r|r.json(&scan_endpoint_index_definition(0))).await?;
+            }
+            let template=scan_observation_template(&service.inner.config.observation_index_prefix,0);
+            service.send_json_request(ElasticsearchOperation::IndexAdmin,Method::PUT,&format!("/{raw_index}"),|r|r.json(&template["template"])).await?;
+            let mut body=String::new();
+            for i in 0..count {
+                let raw=json!({"kind":"service","user_id":1,"ip_address":"192.0.2.1","port":443,"protocol":"tcp","observed_at":1000+i,"data":{"schema_version":2,"evidence":[{"module":"tls","status":"success","result":{"handshake_log":{"server_certificates":{"certificate":{"parsed":{"fingerprint_sha256":"87f2085c32b6a2cc709b365f55873e207a9caa10bffecf2fd16d3cf9d94d390c"}}}}}}]}});
+                let reference=if i==0 {json!({"id":format!("obs-{i}"),"observed_at":1000+i})}else{json!({"id":format!("obs-{i}"),"index":raw_index,"observed_at":1000+i})};
+                let target=json!({"user_id":1,"ip":"192.0.2.1","port":443,"protocol":"tcp","service":"https","service_observed_at_ms":1000+i,"service_observation_ref":reference,"products":[],"product_identification":{"ruleset_revision":6,"evaluator_revision":7}});
+                for (index,id,value) in [(&raw_index,format!("obs-{i}"),&raw),(current,format!("target-{i}"),&target)] {
+                    body.push_str(&json!({"index":{"_index":index,"_id":id}}).to_string());body.push('\n');body.push_str(&value.to_string());body.push('\n');
+                }
+                if i==0 {body.push_str(&json!({"index":{"_index":history,"_id":"history-one"}}).to_string());body.push('\n');body.push_str(&target.to_string());body.push('\n');}
+                if i%256==255 {let response=service.send_bulk_with_retry("/_bulk",&body,false).await?;if response["errors"]!=false{return Err(format!("seed bulk failed: {response}"));}body.clear();}
+            }
+            service.send_json_request(ElasticsearchOperation::IndexAdmin,Method::POST,&format!("/{current},{history},{raw_index}/_refresh"),|r|r).await?;
+            let mut job=Job{revision:snapshot.stamp.revision as i32,token:Uuid::new_v4(),run_id:Uuid::new_v4(),mode:"existing".into(),page_size:64,delay_ms:0,cursor:Cursor::default()};
+            let started=Instant::now();let mut processed=0;let mut updated=0;let mut pages=0;
+            while job.cursor.phase<1 {
+                let progress=service.refresh_product_page(&mut job,&snapshot).await?;processed+=progress.processed;updated+=progress.updated;pages+=1;
+                // Exercise persisted cursor roundtrip and forced PIT expiration on an unfinished slice.
+                job.cursor=serde_json::from_value(serde_json::to_value(&job.cursor).unwrap()).unwrap();
+                if pages==1 {let pit=job.cursor.pit.as_ref().expect("unfinished numeric slice");service.close_analytics_pit(pit).await;}
+                if pages==2 {job.page_size=512;}
+            }
+            println!("projection replay: {processed} checked, {updated} updated, {pages} bounded pages, {:?}, {:.0} updates/s",started.elapsed(),updated as f64/started.elapsed().as_secs_f64());
+            assert_eq!(updated,count);assert!(processed>=count);
+            let history_doc=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,&format!("/{history}/_doc/history-one"),|r|r).await?;
+            assert_eq!(history_doc["_source"]["product_identification"]["ruleset_revision"],6);
+            job.mode="all".into();let mut history_updated=0;
+            while job.cursor.phase<2 {history_updated+=service.refresh_product_page(&mut job,&snapshot).await?.updated;}
+            assert_eq!(history_updated,1);
+            let history_doc=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,&format!("/{history}/_doc/history-one"),|r|r).await?;
+            assert_eq!(history_doc["_source"]["products"][0]["id"],"cobalt_strike");
+            assert_eq!(history_doc["_source"]["product_rules_stamp"],snapshot.stamp.key());
+            let missing=json!({"_source":{"service_observation_ref":{"id":"deleted","index":format!("{prefix}-raw-deleted")}}});
+            assert!(service.product_evidence_batch(&[missing]).await?[0].is_none());
+            Ok::<_,String>(())
+        }.await;
+        let cleanup = service
+            .send_json_request(
+                ElasticsearchOperation::IndexAdmin,
+                Method::DELETE,
+                &format!("/{current},{history},{raw_index}"),
+                |r| r,
+            )
+            .await;
+        run.unwrap();
+        cleanup.unwrap();
     }
     #[tokio::test]
     #[ignore = "requires real ES via OS_TEST_ELASTICSEARCH_URL"]
