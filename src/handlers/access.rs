@@ -29,6 +29,10 @@ pub(crate) async fn current(req: HttpRequest) -> HttpResponse {
         return HttpResponse::Unauthorized().finish();
     };
     use Permission::*;
+    let backup_management = access.role == access::ADMIN
+        && req
+            .app_data::<web::Data<crate::backup::BackupManager>>()
+            .is_some_and(|manager| manager.management_allowed());
     HttpResponse::Ok()
         .insert_header(("Cache-Control", "private, no-store"))
         .json(json!({"success":true,"data":{
@@ -40,6 +44,7 @@ pub(crate) async fn current(req: HttpRequest) -> HttpResponse {
             "export_results":access.allows(ExportResults),
             "read_audit":access.allows(ReadAudit),
             "export_audit":access.allows(ExportAudit),
+            "backup_management":backup_management,
             "legacy_user":access.legacy_user(),
             "profiles":access.policy.as_ref().map(|p| &p.profiles),
             "max_priority":access.policy.as_ref().map(|p| p.max_priority),

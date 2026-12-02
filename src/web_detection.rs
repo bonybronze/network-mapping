@@ -13,6 +13,7 @@ const MAX_FEATURES: usize = 512;
 const MAX_TEXT: usize = 4096;
 pub(crate) const MAX_TECHNOLOGIES: usize = 64;
 const MAX_EVIDENCE: usize = 8;
+const MAX_EXCERPTS_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct WebEvidence {
@@ -306,14 +307,25 @@ struct Matches {
     complete: bool,
 }
 
-#[derive(Default)]
 struct Accumulator {
     technologies: BTreeMap<String, Technology>,
     versions: BTreeMap<String, BTreeSet<String>>,
     truncated: bool,
+    excerpt_bytes: usize,
+    remaining_excerpt_bytes: usize,
 }
 
 impl Accumulator {
+    fn new(excerpt_bytes: usize) -> Self {
+        Self {
+            technologies: BTreeMap::new(),
+            versions: BTreeMap::new(),
+            truncated: false,
+            excerpt_bytes,
+            remaining_excerpt_bytes: MAX_EXCERPTS_BYTES,
+        }
+    }
+
     fn apply(&mut self, rule: &Rule, hit: Hit, module: &str, reference: Option<&str>) {
         if !self.technologies.contains_key(&rule.technology)
             && self.technologies.len() >= MAX_TECHNOLOGIES
@@ -351,11 +363,16 @@ impl Accumulator {
             rule_id: rule.id.clone(),
             module: module.into(),
             field_path: hit.path,
-            excerpt: hit.excerpt,
+            excerpt: crate::limits::excerpt(
+                &hit.excerpt,
+                self.excerpt_bytes.min(self.remaining_excerpt_bytes),
+            )
+            .to_owned(),
             observation_ref: reference.map(str::to_owned),
         };
         if !item.evidence.contains(&evidence) {
             if item.evidence.len() < MAX_EVIDENCE {
+                self.remaining_excerpt_bytes -= evidence.excerpt.len();
                 item.evidence.push(evidence);
             } else {
                 self.truncated = true;
@@ -535,19 +552,13 @@ fn capture(
         })
         .map(str::to_owned);
     let excerpt = if existence {
-        compiled.condition.selector.chars().take(160).collect()
+        compiled.condition.selector.as_str()
     } else {
-        captures
-            .get(0)
-            .map(|m| m.as_str())
-            .unwrap_or("")
-            .chars()
-            .take(160)
-            .collect()
+        captures.get(0).map(|m| m.as_str()).unwrap_or("")
     };
     out.hits.push(Hit {
         path,
-        excerpt,
+        excerpt: crate::limits::excerpt(excerpt, MAX_TEXT).to_owned(),
         version,
         usage: if compiled.resource {
             "referenced_resource"
@@ -766,6 +777,7 @@ fn extract(
     true
 }
 
+#[cfg(test)]
 pub(crate) fn infer(
     service: Option<&str>,
     _banner: Option<&str>,
@@ -773,6 +785,22 @@ pub(crate) fn infer(
     _port: u16,
     at: i64,
     reference: Option<&str>,
+) -> WebInference {
+    infer_with_excerpt_limit(
+        service,
+        data,
+        at,
+        reference,
+        crate::limits::DEFAULT_EXCERPT_BYTES,
+    )
+}
+
+pub(crate) fn infer_with_excerpt_limit(
+    service: Option<&str>,
+    data: Option<&Value>,
+    at: i64,
+    reference: Option<&str>,
+    excerpt_bytes: usize,
 ) -> WebInference {
     let mut inference = WebInference::pending(at);
     inference.status = "not_web".into();
@@ -789,7 +817,7 @@ pub(crate) fn infer(
         inference.status = "unsupported".into();
         return inference;
     }
-    let mut out = Accumulator::default();
+    let mut out = Accumulator::new(excerpt_bytes);
     let mut found = false;
     if let Some(items) = data.get("evidence").and_then(Value::as_array) {
         out.truncated |= items.len() > 32;

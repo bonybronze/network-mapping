@@ -10,7 +10,12 @@ const OPTIONAL_DEPLOYMENT_STRING_FIELDS: &[&str] = &[
     "elasticsearch.password",
     "elasticsearch.ca_certificate_file",
     "product_rules.file",
+    "frontend.mode",
+    "frontend.api_origin",
+    "frontend.web_origin",
 ];
+
+const OPTIONAL_DEPLOYMENT_ARRAY_FIELDS: &[&str] = &["frontend.allowed_origins"];
 
 fn invalid(field: &str, message: &str) -> io::Error {
     io::Error::new(
@@ -33,6 +38,7 @@ pub(crate) fn apply(
         let known = |field: &str| {
             allowed(field)
                 || OPTIONAL_DEPLOYMENT_STRING_FIELDS.contains(&field)
+                || OPTIONAL_DEPLOYMENT_ARRAY_FIELDS.contains(&field)
                 || field
                     .split('.')
                     .try_fold(&*defaults, |value, part| value.get(part))
@@ -81,7 +87,12 @@ pub(crate) fn apply(
             .as_object_mut()
             .ok_or_else(|| invalid(&field, "invalid configuration section"))?;
         let leaf = parts[parts.len() - 1];
-        let current = object.get(leaf).unwrap_or(&Value::Null);
+        let absent = if OPTIONAL_DEPLOYMENT_ARRAY_FIELDS.contains(&field.as_str()) {
+            Value::Array(Vec::new())
+        } else {
+            Value::Null
+        };
+        let current = object.get(leaf).unwrap_or(&absent);
         let sensitive = [
             "password",
             "token",

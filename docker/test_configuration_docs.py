@@ -24,9 +24,10 @@ class ConfigurationDocumentationTests(unittest.TestCase):
         cls.defaults = tomllib.loads((ROOT / 'docker/config.example.toml').read_text())
         fields = set((ROOT / 'src/public_config_fields.txt').read_text().splitlines())
         fields.update(leaf_fields(cls.defaults))
-        optional = (ROOT / 'src/config_env.rs').read_text().split(
-            'const OPTIONAL_DEPLOYMENT_STRING_FIELDS', 1)[1].split('];', 1)[0]
-        fields.update(re.findall(r'"([a-z_]+\.[a-z_]+)"', optional))
+        env_parser = (ROOT / 'src/config_env.rs').read_text()
+        for optional in re.findall(r'const OPTIONAL_DEPLOYMENT_\w+_FIELDS:.*?=\s*&\[(.*?)\];',
+                                   env_parser, re.DOTALL):
+            fields.update(re.findall(r'"([a-z_]+\.[a-z_]+)"', optional))
         cls.variables = {'NM__' + field.upper().replace('.', '__') for field in fields}
         cls.example = (ROOT / 'docker/.env.example').read_text()
         cls.assignments = re.findall(r'^(?:#\s*)?([A-Z][A-Z0-9_]*)=(.*)$',

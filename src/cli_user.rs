@@ -24,15 +24,22 @@ use crate::login_allowlist::{display_login_allowlist, normalize_login_allowlist}
 
 type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-pub async fn execute(
+pub(crate) async fn execute(
     command: &ServerCommand,
     pool: &Pool,
     password_config: PasswordHashConfig,
     encrypt_key: &str,
     data_import: &crate::data_import::DataImportConfig,
     data_export: &crate::data_export::DataExportConfig,
+    frontend: (&crate::frontend_deployment::Overrides, &'static str),
 ) -> CliResult {
     match command {
+        ServerCommand::Frontend { command } => {
+            crate::frontend_deployment::execute(pool, command, frontend.0, frontend.1)
+                .await
+                .map_err(|error| error as Box<dyn std::error::Error>)
+        }
+        ServerCommand::Limits { command } => crate::limits::execute(pool, command).await,
         ServerCommand::Intel { command } => crate::threat_intel::cli::execute(command, pool).await,
         ServerCommand::User { command } => execute_user(command, pool, password_config).await,
         ServerCommand::Syslog { command } => {

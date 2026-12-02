@@ -16,6 +16,8 @@ max_body_size = 67108864
 enabled = true
 certificate_chain_file = "/etc/network-mapping/tls/cert.pem"
 private_key_file = "/etc/network-mapping/tls/key.pem"
+docker_http = "disabled"
+proxy_peer = ""
 
 [security]
 # 必填：openssl rand -hex 32；长期固定，变更使已有扫描器令牌失效。
@@ -35,6 +37,11 @@ templates_name = "error.html"
 
 [frontend]
 directory = "/opt/network-mapping/frontend/dist"
+# 省略时使用数据库配置，初始默认 bundled。需拆分时可明确覆盖。
+# mode = "external"
+# api_origin = "https://api.example.com" # 留空使用前端服务器转发
+# web_origin = "https://ui.example.com"
+# allowed_origins = []
 
 # 默认使用内置服务产品规则。若要使用外部规则包，将文件只读挂载到容器内。
 # [product_rules]
@@ -74,7 +81,7 @@ directory = "/var/lib/network-mapping/data-export"
 
 [backup]
 enabled = false
-# 默认镜像没有 pgBackRest/sudo；需独立准备二进制、配置、账户与访问权限。
+# Docker 禁用应用内备份管理。保留本节用于兼容既有挂载配置。
 # binary = "/usr/bin/pgbackrest"
 # stanza = "network_mapping"
 # 可选路径，无默认值；省略时采用 pgBackRest 的默认配置查找规则。

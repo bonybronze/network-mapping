@@ -6,8 +6,8 @@ use crate::outbound_proxy::{ProxyConfig, ProxyMode};
 #[test]
 fn matching_identities_are_not_complete_sans_or_ownership_claims() {
     let mut evidence = Evidence::empty("example.com");
-    client::parse_rows(br#"[{"id":1,"name_value":"api.example.com\n*.example.com\nnotexample.com\nexample.com.evil.test"},{"id":1,"name_value":"api.example.com\nsecond.example.com"},{"id":2,"name_value":"other.example.com"}]"#, &mut evidence).unwrap();
-    evidence.rebuild(true);
+    client::parse_rows(br#"[{"id":1,"name_value":"api.example.com\n*.example.com\nnotexample.com\nexample.com.evil.test"},{"id":1,"name_value":"api.example.com\nsecond.example.com"},{"id":2,"name_value":"other.example.com"}]"#, &mut evidence, crate::limits::Limits::default()).unwrap();
+    evidence.rebuild(true, crate::limits::Limits::default().discovery_names);
     assert_eq!(evidence.certificates.len(), 2);
     assert!(evidence.certificates.iter().all(|c| !c.full_san));
     assert_eq!(evidence.candidates.len(), 4);
@@ -19,7 +19,14 @@ fn matching_identities_are_not_complete_sans_or_ownership_claims() {
     );
     assert!(!evidence.candidates.iter().any(|c| c.name == "example.com"));
     assert!(!evidence.candidates.iter().any(|c| c.name.contains("evil")));
-    assert!(client::parse_rows(b"<html>unavailable</html>", &mut evidence).is_err());
+    assert!(
+        client::parse_rows(
+            b"<html>unavailable</html>",
+            &mut evidence,
+            crate::limits::Limits::default()
+        )
+        .is_err()
+    );
 }
 
 fn fixture_certificate() -> Vec<u8> {
@@ -59,10 +66,16 @@ fn full_san_enrichment_preserves_cross_domain_evidence_and_wildcards() {
     client::parse_rows(
         br#"[{"id":7,"name_value":"api.example.com"}]"#,
         &mut evidence,
+        crate::limits::Limits::default(),
     )
     .unwrap();
-    client::enrich(&mut evidence.certificates[0], &fixture_certificate()).unwrap();
-    evidence.rebuild(true);
+    client::enrich(
+        &mut evidence.certificates[0],
+        &fixture_certificate(),
+        crate::limits::Limits::default().certificate_names,
+    )
+    .unwrap();
+    evidence.rebuild(true, crate::limits::Limits::default().discovery_names);
     let related = evidence
         .candidates
         .iter()
@@ -79,7 +92,7 @@ fn full_san_enrichment_preserves_cross_domain_evidence_and_wildcards() {
         64
     );
     assert!(evidence.certificates[0].full_san);
-    evidence.rebuild(false);
+    evidence.rebuild(false, crate::limits::Limits::default().discovery_names);
     assert!(
         !evidence
             .candidates
@@ -93,11 +106,37 @@ fn large_sources_are_explicitly_truncated() {
     let rows: Vec<_> = (1..=MAX_CERTIFICATES + 1)
         .map(|id| json!({"id":id,"name_value":format!("x{id}.example.com")}))
         .collect();
-    client::parse_rows(&serde_json::to_vec(&rows).unwrap(), &mut evidence).unwrap();
-    evidence.rebuild(false);
+    client::parse_rows(
+        &serde_json::to_vec(&rows).unwrap(),
+        &mut evidence,
+        crate::limits::Limits::default(),
+    )
+    .unwrap();
+    evidence.rebuild(false, crate::limits::Limits::default().discovery_names);
     assert!(evidence.truncated);
     assert_eq!(evidence.certificates.len(), MAX_CERTIFICATES);
     assert!(canonical_name("api-*.example.com").is_none());
+}
+
+#[test]
+fn discovery_retains_more_than_the_previous_limit_and_detects_overflow() {
+    let mut evidence = Evidence::empty("example.com");
+    let limits = Limits {
+        discovery_names: 6_000,
+        ..Limits::default()
+    };
+    let names = (0..=limits.discovery_names)
+        .map(|i| format!("host-{i}.example.com"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source = serde_json::to_vec(&json!([{"id": 42, "name_value": names}])).unwrap();
+    client::parse_rows(&source, &mut evidence, limits).unwrap();
+    evidence.rebuild(false, limits.discovery_names + 1);
+    assert_eq!(evidence.candidates.len(), limits.discovery_names + 1);
+    assert!(!evidence.truncated);
+    evidence.rebuild(false, limits.discovery_names);
+    assert_eq!(evidence.candidates.len(), limits.discovery_names);
+    assert!(evidence.truncation_reasons.contains("discovery_names"));
 }
 
 #[tokio::test]
@@ -151,9 +190,10 @@ async fn discovery_schema_is_idempotent_and_job_ownership_is_enforced() {
     client::parse_rows(
         br#"[{"id":7,"name_value":"api.example.com\nlater.example.com"}]"#,
         &mut evidence,
+        crate::limits::Limits::default(),
     )
     .unwrap();
-    evidence.rebuild(false);
+    evidence.rebuild(false, crate::limits::Limits::default().discovery_names);
     let user = UserBaseI {
         id: 1,
         username: "discovery-one".into(),
@@ -284,15 +324,29 @@ async fn source_queries_merge_matching_names_and_fetch_full_certificates() {
     let handle = server.handle();
     actix_web::rt::spawn(server);
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let basic = client::collect_from(&client, "example.com", false, &endpoint, ProxyMode::Direct)
-        .await
-        .unwrap();
+    let basic = client::collect_from(
+        &client,
+        "example.com",
+        false,
+        &endpoint,
+        ProxyMode::Direct,
+        crate::limits::Limits::default(),
+    )
+    .await
+    .unwrap();
     assert!(basic.candidates.iter().any(|c| c.name == "example.com"));
     assert!(basic.candidates.iter().any(|c| c.name == "api.example.com"));
     assert!(!basic.certificates[0].full_san);
-    let complete = client::collect_from(&client, "example.com", true, &endpoint, ProxyMode::Direct)
-        .await
-        .unwrap();
+    let complete = client::collect_from(
+        &client,
+        "example.com",
+        true,
+        &endpoint,
+        ProxyMode::Direct,
+        crate::limits::Limits::default(),
+    )
+    .await
+    .unwrap();
     assert!(
         complete
             .candidates
@@ -309,11 +363,22 @@ fn root_relationships_include_discovered_children_even_without_a_root_san() {
     client::parse_rows(
         br#"[{"id":7,"name_value":"api.example.com"}]"#,
         &mut evidence,
+        crate::limits::Limits::default(),
     )
     .unwrap();
-    client::enrich(&mut evidence.certificates[0], &fixture_certificate()).unwrap();
-    evidence.rebuild(true);
-    let view = routes::project_relations("example.com", vec![(Uuid::now_v7(), evidence)], false);
+    client::enrich(
+        &mut evidence.certificates[0],
+        &fixture_certificate(),
+        crate::limits::Limits::default().certificate_names,
+    )
+    .unwrap();
+    evidence.rebuild(true, crate::limits::Limits::default().discovery_names);
+    let view = routes::project_relations(
+        "example.com",
+        vec![(Uuid::now_v7(), evidence)],
+        false,
+        crate::limits::Limits::default(),
+    );
     let names = view["candidates"].as_array().unwrap();
     assert!(
         names

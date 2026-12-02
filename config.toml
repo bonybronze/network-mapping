@@ -11,6 +11,8 @@ enabled = true
 # 相对路径以本配置文件所在目录为基准
 certificate_chain_file = "ssl/cert.pem"
 private_key_file = "ssl/key.pem"
+docker_http = "disabled"
+proxy_peer = ""
 
 [security]
 # 扫描器注册令牌和运行令牌的 HMAC Pepper；使用 `openssl rand -hex 32` 生成
@@ -35,6 +37,11 @@ file = ""
 [frontend]
 # Vite 生产构建目录；相对路径以本配置文件所在目录为基准
 directory = "../network-mapping-vue/dist"
+# 省略时使用数据库配置，初始默认 bundled。需拆分时可明确覆盖。
+# mode = "external"
+# api_origin = "https://api.example.com" # 留空使用前端服务器转发
+# web_origin = "https://ui.example.com"
+# allowed_origins = []
 
 [maxmind]
 # GeoLite2-City.mmdb、GeoLite2-Country.mmdb、GeoLite2-ASN.mmdb 所在目录

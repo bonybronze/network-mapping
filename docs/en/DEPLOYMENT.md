@@ -15,6 +15,8 @@ cd network-mapping
 cargo build --locked --release
 ```
 
+For standalone hosting, use a frontend reverse proxy or configure an HTTPS API origin for same-site direct access. Bundled hosting remains the default. See the [frontend deployment guide](https://github.com/wshijiang/network-mapping/blob/main/docs/FRONTEND_DEPLOYMENT.md) for CLI, TOML, environment settings and recovery.
+
 Build the frontend in its separate repository with `pnpm install --frozen-lockfile` and `pnpm build`. Set the server's `[frontend].directory` to the resulting `dist/` directory. The distribution must contain all four entries: `index.html`, `login.html`, `search.html` and `asset.html`, as well as their assets.
 
 ## Configure and start

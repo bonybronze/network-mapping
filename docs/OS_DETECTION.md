@@ -23,6 +23,8 @@
 
 ## 判断依据与限制
 
+系统线索和 Web 技术栈的单条摘录默认保留 1,024 字节，按 UTF‑8 边界截断。每份系统线索最多保留 64 KiB 的摘录文字，每份 Web 技术栈最多保留 256 KiB。系统摘要优先保留能解释各个候选家族的证据。管理员可在运行时配置中或通过 `limits` CLI 调整单条摘录大小。新增或重新处理的证据使用最新值，历史摘录可在仍有原始观察时通过重新推断生成。[配置方法](DOMAIN_DISCOVERY.md#预算与恢复)
+
 当前读取 SSH 标识、HTTP/HTTPS 的 `Server` 响应头，以及 SMB/RDP 返回的明确系统字段。
 FTP、SMTP 中的明确系统标识可作为补充。支持 Windows、Linux、BSD、macOS 和宽泛的 Unix
 类别；Ubuntu、Debian、CentOS、Fedora、RHEL、Rocky Linux、AlmaLinux、Alpine、openSUSE/SLES、

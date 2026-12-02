@@ -31,6 +31,10 @@ impl ExpectedCsrfToken {
         Self(token)
     }
 
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub(crate) fn matches(&self, candidate: &str) -> bool {
         self.0.len() == candidate.len()
             && openssl::memcmp::eq(self.0.as_bytes(), candidate.as_bytes())

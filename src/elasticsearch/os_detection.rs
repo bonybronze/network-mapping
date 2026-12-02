@@ -1,6 +1,6 @@
 //! Resumable OS enrichment. PG clients never cross Elasticsearch I/O.
 use super::*;
-use crate::os_detection::{RULESET_REVISION, infer};
+use crate::os_detection::{RULESET_REVISION, infer_with_excerpt_limit};
 
 struct OsJob {
     execution_id: i32,
@@ -128,7 +128,15 @@ impl ElasticsearchService {
         let Some(job) = self.claim_os_job(pool).await? else {
             return Ok(false);
         };
-        let work = self.enrich_os_page(&job);
+        let work = async {
+            let connection = pool.get().await.map_err(|error| error.to_string())?;
+            let excerpt_bytes = crate::limits::read(&connection)
+                .await?
+                .value
+                .evidence_excerpt_bytes;
+            drop(connection);
+            self.enrich_os_page(&job, excerpt_bytes).await
+        };
         tokio::pin!(work);
         let mut heartbeat = interval(Duration::from_secs(
             self.inner.config.projection_heartbeat_seconds,
@@ -172,7 +180,11 @@ impl ElasticsearchService {
         Ok(true)
     }
 
-    async fn enrich_os_page(&self, job: &OsJob) -> Result<(Option<Value>, bool), String> {
+    async fn enrich_os_page(
+        &self,
+        job: &OsJob,
+        excerpt_bytes: usize,
+    ) -> Result<(Option<Value>, bool), String> {
         let size = self.inner.config.projection_page_size.clamp(1, 64);
         let mut query = json!({"size":size,"track_total_hits":false,
             "query":{"bool":{"filter":[{"term":{"execution_id":job.context.execution_id}},{"term":{"kind":"service"}}]}},
@@ -223,13 +235,14 @@ impl ElasticsearchService {
             let service = source.get("service").and_then(Value::as_str);
             let banner = source.get("banner").and_then(Value::as_str);
             let reference = format!("{index}/{id}");
-            let mut os = infer(
+            let mut os = infer_with_excerpt_limit(
                 service,
                 banner,
                 source.get("data"),
                 port,
                 at,
                 Some(&reference),
+                excerpt_bytes,
             );
             for item in &mut os.evidence {
                 item.scanner_id = Some(job.context.scanner_id.clone());
@@ -355,14 +368,20 @@ mod tests {
                 is_final: true,
             },
         };
-        let (cursor, done) = service.enrich_os_page(&job).await.unwrap();
+        let (cursor, done) = service
+            .enrich_os_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES)
+            .await
+            .unwrap();
         assert!(!done);
         assert_eq!(
             cursor,
             Some(json!(["192.0.2.1", 2222, 1000, "service-2222"]))
         );
         job.cursor = cursor;
-        let (_, done) = service.enrich_os_page(&job).await.unwrap();
+        let (_, done) = service
+            .enrich_os_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES)
+            .await
+            .unwrap();
         assert!(done);
         let state = fixture.state.lock().unwrap();
         assert_eq!(state.query_bodies.len(), 2);
@@ -511,7 +530,7 @@ mod tests {
             let current_id=sha256_hex(format!("user\0{}\0{}\0{}\0tcp",1,"192.0.2.1",2222).as_bytes());
             let mut bulk=String::new(); append_projection_update(&mut bulk,&service.inner.config.current_endpoint_index,&current_id,&event)?;
             let response=service.send_bulk_with_retry("/_bulk",&bulk,false).await?;assert_eq!(response["errors"],false);
-            service.enrich_os_page(&job).await?;
+            service.enrich_os_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES).await?;
             let current=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,&format!("/{}/_doc/{current_id}",service.inner.config.current_endpoint_index),|r|r).await?;
             assert_eq!(current["_source"]["os"]["status"],"pending");
             let raw_after=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,&format!("/{raw_index}/_doc/{raw_id}"),|r|r).await?;

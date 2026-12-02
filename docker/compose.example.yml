@@ -9,6 +9,7 @@ services:
     user: "10001:10001"
     environment:
       SERVER_TLS_NAME: ${SERVER_TLS_NAME:-localhost}
+      SERVER_BIND_ADDRESS: ${SERVER_BIND_ADDRESS:-127.0.0.1}
     # Linux Docker Engine needs this alias to reach services on the host.
     extra_hosts: ["host.docker.internal:host-gateway"]
     # 可选：完整终端日志；自定义 command 时保留配置来源。

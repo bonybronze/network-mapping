@@ -3,7 +3,11 @@ use actix_web::{
     body::EitherBody, // 可以参见 https://docs.rs/actix-web/latest/actix_web/body/enum.EitherBody.html
     dev::{Service, ServiceRequest, ServiceResponse, Transform, forward_ready},
 };
-use actix_web::{HttpMessage, HttpResponse, http::header};
+use actix_web::{
+    HttpMessage, HttpResponse,
+    http::{Method, header},
+    web,
+};
 use std::future::{Ready, ready};
 use std::sync::Arc;
 
@@ -89,7 +93,7 @@ where
             .unwrap_or_else(Uuid::new_v4);
         req.extensions_mut().insert(RequestId(request_id));
         // 向量 path_list 定义了需要做权限校验的路径
-        let path_list = ["/api", "/dashboard", "/logout"];
+        let path_list = ["/api", "/logout"];
         let path = req.path().to_owned();
         let scanner_api_request = is_scanner_api_request(req.method(), &path);
         let svc = self.service.clone();
@@ -101,10 +105,19 @@ where
                 .app_data::<actix_web::web::Data<FrontendAssets>>()
                 .map(|assets| assets.has_page_for_path(&path))
                 .unwrap_or(true);
-        let need_check = path != "/api/login"
-            && !crate::human_verification::is_public_request(req.method(), &path)
-            && !scanner_api_request
+        let frontend_config_request =
+            path == crate::frontend_deployment::MANIFEST_PATH && *req.method() == Method::GET;
+        let public = path == "/api/login"
+            || frontend_config_request
+            || scanner_api_request
+            || crate::human_verification::is_public_request(req.method(), &path);
+        let legacy_dashboard = path.starts_with("/dashboard")
+            && req
+                .app_data::<web::Data<crate::frontend_deployment::Deployment>>()
+                .is_none_or(|deployment| deployment.active.bundled());
+        let need_check = !public
             && ((frontend_page && frontend_page_available)
+                || legacy_dashboard
                 || path_list.iter().any(|prefix| path.starts_with(prefix)));
 
         info!(

@@ -82,6 +82,23 @@ pub struct TlsConfig {
     pub certificate_chain_file: PathBuf,
     #[serde(default)]
     pub private_key_file: PathBuf,
+    #[serde(default)]
+    pub docker_http: DockerHttp,
+    #[serde(default)]
+    pub proxy_peer: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DockerHttp {
+    #[default]
+    Disabled,
+    Local,
+    ReverseProxy,
+}
+
+pub(crate) fn is_docker_deployment() -> bool {
+    std::env::var("NM_DEPLOYMENT").as_deref() == Ok("docker")
 }
 
 pub(crate) fn default_tls_enabled() -> bool {
@@ -90,6 +107,56 @@ pub(crate) fn default_tls_enabled() -> bool {
 
 impl TlsConfig {
     pub fn validate_listener(&self, host: &str) -> std::io::Result<()> {
+        self.validate_listener_for_deployment(
+            host,
+            is_docker_deployment(),
+            std::env::var("SERVER_BIND_ADDRESS").ok().as_deref(),
+        )
+    }
+
+    fn validate_listener_for_deployment(
+        &self,
+        host: &str,
+        docker: bool,
+        published_host: Option<&str>,
+    ) -> std::io::Result<()> {
+        use std::net::IpAddr;
+        let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+        if self.docker_http != DockerHttp::Disabled {
+            if self.enabled || !docker {
+                return Err(invalid(
+                    "tls.docker_http 要求 Docker 部署且 tls.enabled = false",
+                ));
+            }
+            if host.parse::<IpAddr>().is_err() {
+                return Err(invalid("Docker HTTP 的 server.host 必须是 IP 字面量"));
+            }
+            if self.docker_http == DockerHttp::ReverseProxy
+                && !self
+                    .proxy_peer
+                    .parse::<IpAddr>()
+                    .is_ok_and(|address| !address.is_unspecified() && !address.is_multicast())
+            {
+                return Err(invalid(
+                    "Docker 反代模式必须在 tls.proxy_peer 中指定反向代理的来源 IP",
+                ));
+            }
+            if self.docker_http == DockerHttp::Local && published_host.is_none() {
+                return Err(invalid(
+                    "Docker 本机 HTTP 模式需要声明回环地址 SERVER_BIND_ADDRESS",
+                ));
+            }
+            if published_host.is_some_and(|value| {
+                !value
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+            }) {
+                return Err(invalid("Docker HTTP 的宿主机端口只允许绑定回环 IP"));
+            }
+            return Ok(());
+        }
         if self.enabled {
             if self.certificate_chain_file.as_os_str().is_empty()
                 || self.private_key_file.as_os_str().is_empty()
@@ -111,6 +178,14 @@ impl TlsConfig {
         Ok(())
     }
 
+    pub(crate) fn transport(&self) -> &'static str {
+        match (self.enabled, self.docker_http) {
+            (true, _) => "https",
+            (false, DockerHttp::ReverseProxy) => "reverse_proxy_https",
+            (false, _) => "local_http",
+        }
+    }
+
     fn resolve_relative_to(&mut self, config_path: &Path) {
         let base_directory = config_path.parent().unwrap_or_else(|| Path::new(""));
 
@@ -123,6 +198,38 @@ impl TlsConfig {
             self.private_key_file = base_directory.join(&self.private_key_file);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn docker_wildcard_http_requires_an_explicit_loopback_publication() {
+    let local = TlsConfig {
+        enabled: false,
+        certificate_chain_file: PathBuf::new(),
+        private_key_file: PathBuf::new(),
+        docker_http: DockerHttp::Local,
+        proxy_peer: String::new(),
+    };
+    assert!(
+        local
+            .validate_listener_for_deployment("0.0.0.0", true, Some("127.0.0.1"))
+            .is_ok()
+    );
+    assert!(
+        local
+            .validate_listener_for_deployment("0.0.0.0", true, Some("0.0.0.0"))
+            .is_err()
+    );
+    assert!(
+        local
+            .validate_listener_for_deployment("0.0.0.0", true, None)
+            .is_err()
+    );
+    assert!(
+        local
+            .validate_listener_for_deployment("0.0.0.0", false, Some("127.0.0.1"))
+            .is_err()
+    );
 }
 
 impl SelfChecking for Config {
@@ -183,6 +290,7 @@ impl SelfChecking for Config {
             Ok(false) => return Ok(false),
             Err(e) => return Err(e),
         }
+        self.frontend.deployment.validate()?;
         self.security.try_check()?;
         self.requests.try_check()?;
         self.monitor.try_check()?;
@@ -986,12 +1094,15 @@ pub struct TemplatesConfig {
 pub struct FrontendConfig {
     /// Vite 生产构建目录；文件缺失时对应页面或资源返回 404。
     pub directory: PathBuf,
+    #[serde(flatten)]
+    pub(crate) deployment: crate::frontend_deployment::Overrides,
 }
 
 impl Default for FrontendConfig {
     fn default() -> Self {
         Self {
             directory: PathBuf::from("../network-mapping-vue/dist"),
+            deployment: Default::default(),
         }
     }
 }
@@ -1654,6 +1765,11 @@ impl Config {
         })?;
         config.tls.validate_listener(&config.server.host)?;
         config
+            .frontend
+            .deployment
+            .validate()
+            .map_err(std::io::Error::other)?;
+        config
             .human_verification
             .validate()
             .map_err(std::io::Error::other)?;
@@ -1695,6 +1811,11 @@ impl Config {
             )
         })?;
         config.tls.validate_listener(&config.server.host)?;
+        config
+            .frontend
+            .deployment
+            .validate()
+            .map_err(std::io::Error::other)?;
         config
             .human_verification
             .validate()
@@ -2187,6 +2308,8 @@ mod tests {
             enabled: true,
             certificate_chain_file: PathBuf::from("ssl/cert.pem"),
             private_key_file: PathBuf::from("ssl/key.pem"),
+            docker_http: crate::config::DockerHttp::Disabled,
+            proxy_peer: String::new(),
         };
 
         tls.resolve_relative_to(Path::new("/etc/network-mapping/config.toml"));
@@ -2207,6 +2330,8 @@ mod tests {
             enabled: true,
             certificate_chain_file: PathBuf::from("/run/secrets/cert.pem"),
             private_key_file: PathBuf::from("/run/secrets/key.pem"),
+            docker_http: crate::config::DockerHttp::Disabled,
+            proxy_peer: String::new(),
         };
 
         tls.resolve_relative_to(Path::new("/etc/network-mapping/config.toml"));
@@ -2259,9 +2384,29 @@ mod tests {
     }
 
     #[test]
+    fn frontend_environment_keeps_absent_overrides_distinct_from_explicit_empty_values() {
+        let (config, _) = super::Config::from_env_pairs(environment_pairs(&[])).unwrap();
+        assert!(config.frontend.deployment.mode.is_none());
+        assert!(config.frontend.deployment.api_origin.is_none());
+        let (config, _) = super::Config::from_env_pairs(environment_pairs(&[
+            ("NM__FRONTEND__MODE", "external"),
+            ("NM__FRONTEND__API_ORIGIN", ""),
+            ("NM__FRONTEND__ALLOWED_ORIGINS", "[]"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            config.frontend.deployment.mode,
+            Some(crate::frontend_deployment::Mode::External)
+        );
+        assert_eq!(config.frontend.deployment.api_origin.as_deref(), Some(""));
+        assert_eq!(config.frontend.deployment.allowed_origins, Some(Vec::new()));
+    }
+
+    #[test]
     fn frontend_directory_is_resolved_relative_to_config_file() {
         let mut frontend = FrontendConfig {
             directory: PathBuf::from("../frontend/dist"),
+            ..Default::default()
         };
 
         frontend.resolve_relative_to(Path::new("/etc/network-mapping/config.toml"));
@@ -2674,10 +2819,11 @@ pub struct MailConfig {
 #[command(
     name = "networkm",
     version,
-    about = "这是一个网络测绘系统的服务端，可用于向扫描器分发扫描任务，并接收扫描器上传的数据，然后存入数据库。"
+    about = "这是一个网络测绘系统的服务端，可用于向扫描器分发扫描任务，并接收扫描器上传的数据，然后存入数据库。",
+    after_help = "原生：network_mapping_server --config ./config.toml limits show\nDocker：docker compose exec server /opt/network-mapping/bin/network_mapping_server --config-source env limits show\nDocker 挂载 TOML：在同一容器内使用 --config-source file --config /etc/network-mapping/config.toml。"
 )]
 pub struct Clis {
-    /// 配置来源：文件部署使用 file，Docker 使用 env
+    /// 配置来源：原生默认 file，Docker 默认 env，也可挂载 TOML 使用 file
     #[arg(long, value_enum, default_value = "file")]
     pub config_source: ConfigSource,
     /// 配置文件路径
@@ -2756,6 +2902,16 @@ pub enum ConfigSource {
 
 #[derive(Debug, Subcommand)]
 pub enum ServerCommand {
+    /// 管理前端部署拓扑
+    Frontend {
+        #[command(subcommand)]
+        command: crate::frontend_deployment::Command,
+    },
+    /// 管理域名发现与技术证据上限（仅需 PostgreSQL）
+    Limits {
+        #[command(subcommand)]
+        command: crate::limits::LimitsCommand,
+    },
     /// 本地情报管理（仅需 PostgreSQL，不启动 HTTP/Elasticsearch）
     Intel {
         #[command(subcommand)]

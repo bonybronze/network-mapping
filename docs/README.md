@@ -40,6 +40,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [部署选型与原生安装](DEPLOYMENT.md) | 环境准备、组件安装顺序、systemd、升级与验收 |
+| [一体与分离前端部署](FRONTEND_DEPLOYMENT.md) | 转发、浏览器直连、Web/CLI 管理和启动覆盖 |
 | [Docker 部署](DOCKER.md) | Compose、首次登录、持久化、升级排障与镜像构建 |
 | [Docker 配置参考](DOCKER_CONFIGURATION.md) | 环境变量、默认值、生效方式和 Compose 设置 |
 | [启动配置检查](CONFIG_CHECK.md) | 缺省字段提示、配置来源及 Web 检查快照 |

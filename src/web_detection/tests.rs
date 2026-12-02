@@ -399,7 +399,7 @@ fn grouped_rules_apply_all_any_and_safe_negative_conditions() {
     ] {
         let response = json!({"headers":headers,"body":body});
         let view = ResponseView::new(response.as_object().unwrap(), "/data/result", truncated);
-        let mut out = Accumulator::default();
+        let mut out = Accumulator::new(crate::limits::DEFAULT_EXCERPT_BYTES);
         apply_rules(&mut out, &rules, &view, "http", "/data/result", None);
         assert_eq!(out.technologies.contains_key("fixture"), expected);
         assert!(

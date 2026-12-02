@@ -1932,6 +1932,7 @@ CREATE TABLE IF NOT EXISTS domain_discovery_job (
     claim_token UUID,
     lease_until TIMESTAMPTZ,
     summary JSONB NOT NULL DEFAULT '{}',
+    limits_snapshot JSONB,
     last_error TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

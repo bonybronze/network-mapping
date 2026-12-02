@@ -38,6 +38,7 @@ const SPA_ROUTES: &[&str] = &[
     "/setting/maintenance",
     "/setting/scan",
     "/setting/runtime",
+    "/setting/frontend-deployment",
     "/setting/human-verification",
     "/setting/mail-templates",
     "/setting/notification-templates",
@@ -63,6 +64,7 @@ const FRONTEND_STATIC_DIRECTORIES: &[(&str, &str)] = &[("/assets", "assets"), ("
 #[derive(Clone, Debug)]
 pub struct FrontendAssets {
     directory: PathBuf,
+    bundled: bool,
 }
 
 impl FrontendAssets {
@@ -90,7 +92,17 @@ impl FrontendAssets {
             }
         }
 
-        Self { directory }
+        Self {
+            directory,
+            bundled: true,
+        }
+    }
+
+    pub(crate) fn external(directory: impl Into<PathBuf>) -> Self {
+        Self {
+            directory: directory.into(),
+            bundled: false,
+        }
     }
 
     pub fn directory(&self) -> &Path {
@@ -98,6 +110,9 @@ impl FrontendAssets {
     }
 
     pub fn has_page_for_path(&self, path: &str) -> bool {
+        if !self.bundled {
+            return false;
+        }
         let file_name = if is_spa_path(path) {
             "index.html"
         } else if path == "/search.html" {
@@ -245,7 +260,10 @@ pub fn is_protected_frontend_path(path: &str) -> bool {
 
 pub fn is_frontend_resource_path(path: &str) -> bool {
     is_protected_frontend_path(path)
-        || matches!(path, "/login" | "/login.html" | "/favicon.ico")
+        || matches!(
+            path,
+            "/login" | "/login.html" | "/favicon.ico" | "/runtime-config.json"
+        )
         || FRONTEND_STATIC_DIRECTORIES.iter().any(|(route, _)| {
             path.strip_prefix(route)
                 .is_some_and(|path| path.starts_with('/'))

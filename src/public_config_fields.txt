@@ -111,5 +111,7 @@ server.port
 templates.templates_directory
 templates.templates_name
 tls.certificate_chain_file
+tls.docker_http
 tls.enabled
 tls.private_key_file
+tls.proxy_peer

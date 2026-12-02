@@ -61,10 +61,43 @@ pub async fn run(args: Clis) -> io::Result<()> {
         return crate::service_products::execute_rules_command(command);
     }
 
-    let (config, config_check) = match args.config_source {
+    let (mut config, mut config_check) = match args.config_source {
         config::ConfigSource::File => config::Config::from_file_with_check(&args.config)?,
         config::ConfigSource::Env => config::Config::from_env_with_check()?,
     };
+    let docker = config::is_docker_deployment();
+    let config_source = match args.config_source {
+        config::ConfigSource::File => "file",
+        config::ConfigSource::Env => "env",
+    };
+    let deployment = crate::config_check::DeploymentInfo {
+        kind: if docker { "docker" } else { "native" }.into(),
+        config_source: config_source.into(),
+        transport: config.tls.transport().into(),
+        listener: Some(format!("{}:{}", config.server.host, config.server.port)),
+    };
+    eprintln!(
+        "部署方式={} 配置来源={} 连接模式={} 监听={}",
+        deployment.kind,
+        deployment.config_source,
+        deployment.transport,
+        deployment.listener.as_deref().unwrap_or_default()
+    );
+    config_check.deployment = Some(deployment);
+    if docker {
+        if config.backup.enabled {
+            eprintln!(
+                "Docker 部署已禁用应用内备份管理，backup.enabled 不生效。请在应用容器外运行备份。"
+            );
+        }
+        config.backup.enabled = false;
+        config_check
+            .items
+            .retain(|item| !item.field.starts_with("backup."));
+        config_check
+            .public_fields
+            .retain(|field| !field.starts_with("backup."));
+    }
 
     let log_file_rolling = match config.log.file_rolling {
         0 => LogRollingMode::Daily,
@@ -201,11 +234,21 @@ pub async fn run(args: Clis) -> io::Result<()> {
             &ser_con.encrypt_key,
             &data_import_config,
             &config.data_export,
+            (&config.frontend.deployment, config_source),
         )
         .await
         .map_err(|error| io::Error::other(format!("管理命令失败：{error}")))?;
         return Ok(());
     }
+    let frontend_deployment = web::Data::new(
+        crate::frontend_deployment::Deployment::load(
+            &db_pool,
+            &config.frontend.deployment,
+            config_source,
+        )
+        .await
+        .map_err(io::Error::other)?,
+    );
     let (rebuild_concurrency, rebuild_page_size) = args.transport_rebuild_tuning();
     let elasticsearch_config = if args.rebuild_transport_endpoints {
         ElasticsearchService::transport_rebuild_config(
@@ -484,7 +527,8 @@ pub async fn run(args: Clis) -> io::Result<()> {
             network_proxy.clone(),
         ),
     );
-    if let Ok(client) = db_pool.get().await
+    if !docker
+        && let Ok(client) = db_pool.get().await
         && let Err(error_value) = client
             .execute(
                 "UPDATE backup_job SET status = 'failed', finished_at = NOW(), \
@@ -624,9 +668,12 @@ pub async fn run(args: Clis) -> io::Result<()> {
         None
     };
     let tls_config = web::Data::new(config.tls);
-    let frontend_assets = FrontendAssets::new(frontend_directory);
-    let frontend_directory = frontend_assets.directory().to_path_buf();
-    let frontend_assets = web::Data::new(frontend_assets);
+    let bundled_frontend = frontend_deployment.active.bundled();
+    let frontend_assets = web::Data::new(if bundled_frontend {
+        FrontendAssets::new(&frontend_directory)
+    } else {
+        FrontendAssets::external(&frontend_directory)
+    });
 
     let sys = Systems::new();
     let sys_2 = sys.clone();
@@ -702,7 +749,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
         OpenSourceCatalog::from_embedded()
             .map_err(|error| io::Error::other(format!("开源项目清单格式错误: {error}")))?,
     );
-    let backup_manager = web::Data::new(BackupManager::new(config.backup.clone()));
+    let backup_manager = web::Data::new(BackupManager::new(config.backup, !docker));
 
     info!(target: "server::startup",
         address = %format!("{}:{}", server_host, server_port),
@@ -713,6 +760,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
         template_directory = %template_info.templates_directory,
         template_name = %template_info.templates_name,
         frontend_directory = %frontend_directory.display(),
+        bundled_frontend,
         maxmind_directory = %maxmind_directory.display(),
         automatic_target_enabled = automatic_target_service.get().await.value.enabled,
         status_interval_seconds = log.status_duration,
@@ -926,6 +974,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
             .app_data(report_renderer.clone())
             .app_data(web::Data::new(scanner_latency_history.clone()))
             .app_data(frontend_assets.clone())
+            .app_data(frontend_deployment.clone())
             .app_data(scanner_diagnostics_data.clone())
             .app_data(web::Data::new(data_import_config.clone()))
             .app_data(web::Data::new(config.data_export.clone()))
@@ -937,6 +986,9 @@ pub async fn run(args: Clis) -> io::Result<()> {
             .wrap(AuthMiddleware)
             .wrap(rate_limiter.clone())
             .wrap(ApiErrorMiddleware)
+            .wrap(actix_web::middleware::from_fn(
+                crate::frontend_deployment::cors,
+            ))
             .wrap_fn(move |req, service| {
                 let request_id = req
                     .headers()
@@ -1148,8 +1200,16 @@ pub async fn run(args: Clis) -> io::Result<()> {
             // 最外层先按可信代理规则解析一次来源 IP，供请求日志、限流、认证与审计复用。
             .wrap(ClientIpMiddleware::new(trusted_proxy_state.clone()))
             .configure(crate::http::configure)
-            .configure(frontend::configure)
-            .configure(|cfg| frontend::configure_assets(cfg, &frontend_directory))
+            .configure(|cfg| {
+                if bundled_frontend {
+                    frontend::configure(cfg);
+                    frontend::configure_assets(cfg, &frontend_directory);
+                    cfg.route(
+                        "/runtime-config.json",
+                        web::get().to(crate::frontend_deployment::manifest),
+                    );
+                }
+            })
             .default_service(web::to(crate::handlers::utils::not_found))
     });
     let scheme = if tls.is_some() { "https" } else { "http" };

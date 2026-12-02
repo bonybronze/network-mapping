@@ -34,6 +34,17 @@ pub struct ConfigCheck {
     pub items: Vec<ConfigIssue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub public_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<DeploymentInfo>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DeploymentInfo {
+    pub kind: String,
+    pub config_source: String,
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener: Option<String>,
 }
 
 impl ConfigCheck {
@@ -44,6 +55,7 @@ impl ConfigCheck {
             checked_at: Utc::now(),
             items: Vec::new(),
             public_fields: Vec::new(),
+            deployment: None,
         };
         for field in required {
             if lookup(raw, field).is_none() {
@@ -182,6 +194,12 @@ impl ConfigCheck {
     /// Bounds apply to scanner-supplied reports before persistence.
     pub fn valid_scanner_report(&self) -> bool {
         self.component == "scanner"
+            && self.deployment.as_ref().is_none_or(|deployment| {
+                matches!(deployment.kind.as_str(), "docker" | "native")
+                    && matches!(deployment.config_source.as_str(), "file" | "env")
+                    && matches!(deployment.transport.as_str(), "https" | "local_http")
+                    && deployment.listener.is_none()
+            })
             && self.version.len() <= 64
             && self.items.len() <= 256
             && self.public_fields.len() <= 256
