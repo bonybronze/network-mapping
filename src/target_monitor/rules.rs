@@ -480,29 +480,27 @@ pub async fn runs(
         "SELECT id,rule_id,task_id,status,skip_reason,started_at,finished_at,change_count,summary FROM target_monitor_run WHERE rule_id=$1 AND ($2::UUID IS NULL OR id<$2) ORDER BY id DESC LIMIT 51",
         &[&rule_id, &before],
     ).await?;
-    let items: Vec<Value> = rows
-        .iter()
-        .take(50)
-        .map(|row| {
-            json!({
-                "id": row.get::<_, Uuid>("id"),
-                "rule_id": row.get::<_, Uuid>("rule_id"),
-                "task_id": row.get::<_, Option<String>>("task_id"),
-                "status": row.get::<_, String>("status"),
-                "skip_reason": row.get::<_, Option<String>>("skip_reason"),
-                "started_at": row.get::<_, Option<DateTime<Utc>>>("started_at"),
-                "finished_at": row.get::<_, Option<DateTime<Utc>>>("finished_at"),
-                "change_count": row.get::<_, i32>("change_count"),
-                "summary": row.get::<_, Option<Value>>("summary"),
-            })
-        })
-        .collect();
+    let items: Vec<Value> = rows.iter().take(50).map(run_json).collect();
     let next = if rows.len() > 50 {
         items.last().and_then(|v| v.get("id")).cloned()
     } else {
         None
     };
     Ok(json!({"items":items,"next_before":next}))
+}
+
+fn run_json(row: &tokio_postgres::Row) -> Value {
+    json!({
+        "id": row.get::<_, Uuid>("id"),
+        "rule_id": row.get::<_, Uuid>("rule_id"),
+        "task_id": row.get::<_, Option<String>>("task_id"),
+        "status": row.get::<_, String>("status"),
+        "skip_reason": row.get::<_, Option<String>>("skip_reason"),
+        "started_at": row.get::<_, Option<DateTime<Utc>>>("started_at"),
+        "finished_at": row.get::<_, Option<DateTime<Utc>>>("finished_at"),
+        "change_count": row.get::<_, i32>("change_count"),
+        "summary": row.get::<_, Option<Value>>("summary"),
+    })
 }
 
 fn change_json(row: &tokio_postgres::Row) -> Value {
@@ -520,17 +518,11 @@ fn change_json(row: &tokio_postgres::Row) -> Value {
 }
 
 pub async fn run_changes(pool: &Pool, user: &UserBaseI, run_id: Uuid) -> Result<Value> {
-    let rule_id: Option<Uuid> = pool
-        .get()
-        .await?
-        .query_opt(
-            "SELECT rule_id FROM target_monitor_run WHERE id=$1",
-            &[&run_id],
-        )
-        .await?
-        .map(|row| row.get(0));
-    let rule_id = rule_id.ok_or_else(Error::missing)?;
-    accessible_rule(pool, user, rule_id).await?;
+    let run = pool.get().await?.query_opt(
+        "SELECT id,rule_id,task_id,status,skip_reason,started_at,finished_at,change_count,summary FROM target_monitor_run WHERE id=$1",
+        &[&run_id],
+    ).await?.ok_or_else(Error::missing)?;
+    accessible_rule(pool, user, run.get("rule_id")).await?;
     let rows = pool
         .get()
         .await?
@@ -539,7 +531,7 @@ pub async fn run_changes(pool: &Pool, user: &UserBaseI, run_id: Uuid) -> Result<
             &[&run_id],
         )
         .await?;
-    Ok(json!({"items": rows.iter().map(change_json).collect::<Vec<_>>()}))
+    Ok(json!({"items": rows.iter().map(change_json).collect::<Vec<_>>(), "run": run_json(&run)}))
 }
 
 pub async fn changes(

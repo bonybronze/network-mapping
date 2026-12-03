@@ -32,6 +32,16 @@ const ROUTES: &[(&str, &str)] = &[
     ("/api/reports/{id}/events", "reports"),
     ("/api/task/{id}/events", "tasks"),
     ("/api/inbox/events", "inbox"),
+    ("/api/target-monitor/rules/events", "monitor_rules"),
+    ("/api/target-monitor/changes/events", "monitor_rules"),
+    (
+        "/api/target-monitor/rules/{id}/runs/events",
+        "monitor_rules",
+    ),
+    (
+        "/api/target-monitor/runs/{id}/changes/events",
+        "monitor_runs",
+    ),
 ];
 
 /// Only registered event routes inherit the corresponding query's route policy.
@@ -44,7 +54,21 @@ pub(crate) fn query_path(path: &str) -> Option<&str> {
             | "/api/federation/runs"
             | "/api/domain-discovery/jobs"
             | "/api/reports"
+            | "/api/target-monitor/rules"
+            | "/api/target-monitor/changes"
     ) {
+        return Some(base);
+    }
+    if [
+        ("/api/target-monitor/rules/", "/runs"),
+        ("/api/target-monitor/runs/", "/changes"),
+    ]
+    .iter()
+    .any(|(prefix, suffix)| {
+        base.strip_prefix(prefix)
+            .and_then(|tail| tail.strip_suffix(suffix))
+            .is_some_and(|id| Uuid::parse_str(id).is_ok())
+    }) {
         return Some(base);
     }
     if base == "/api/inbox" {
@@ -205,7 +229,9 @@ impl Scope {
         }
         match self.resource {
             "inbox" | "discovery" => change.owner == Some(user.id),
-            "exports" | "tasks" => user.role == 1 || change.owner == Some(user.id),
+            "exports" | "tasks" | "monitor_rules" | "monitor_runs" => {
+                user.role == 1 || change.owner == Some(user.id)
+            }
             _ => true,
         }
     }
@@ -234,6 +260,14 @@ impl Scope {
             match self.resource {
                 "reports" => client.query_one(
                     "SELECT EXISTS(SELECT 1 FROM report_run r WHERE r.id=$1 AND ($2=1 OR (r.status='ready' AND ($3=ANY(r.recipient_ids) OR EXISTS(SELECT 1 FROM report_subscription s WHERE s.user_id=$3 AND s.period_type=r.period_type)))))",
+                    &[&id, &user.role, &user.id],
+                ).await,
+                "monitor_rules" => client.query_one(
+                    "SELECT EXISTS(SELECT 1 FROM target_monitor_rule WHERE id=$1 AND deleted_at IS NULL AND ($2=1 OR created_by=$3))",
+                    &[&id, &user.role, &user.id],
+                ).await,
+                "monitor_runs" => client.query_one(
+                    "SELECT EXISTS(SELECT 1 FROM target_monitor_run run JOIN target_monitor_rule rule ON rule.id=run.rule_id WHERE run.id=$1 AND rule.deleted_at IS NULL AND ($2=1 OR rule.created_by=$3))",
                     &[&id, &user.role, &user.id],
                 ).await,
                 "federation" => client.query_one("SELECT EXISTS(SELECT 1 FROM federation_run WHERE id=$1)", &[&id]).await,
@@ -461,6 +495,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn monitor_streams_match_only_the_requested_rule_or_run_and_visible_owner() {
+        for resource in ["monitor_rules", "monitor_runs"] {
+            let scope = Scope {
+                resource,
+                key: Some("selected".into()),
+                execution: None,
+            };
+            let mut change = Change {
+                resource: resource.into(),
+                key: "selected".into(),
+                owner: Some(2),
+                execution: None,
+            };
+            assert!(scope.matches(&change, &user(2, 2)));
+            assert!(!scope.matches(&change, &user(3, 2)));
+            assert!(scope.matches(&change, &user(3, 1)));
+            change.key = "other-resource".into();
+            assert!(!scope.matches(&change, &user(2, 1)));
+        }
+    }
+
     #[actix_web::test]
     #[ignore = "requires disposable REALTIME_TEST_DATABASE_URL"]
     async fn postgres_commit_rollback_resource_visibility_and_http_stream() {
@@ -489,6 +545,7 @@ mod tests {
             include_str!("../source/database/migrate_data_import.sql"),
             include_str!("../source/database/migrate_data_export.sql"),
             include_str!("../source/database/migrate_federation.sql"),
+            include_str!("../source/database/migrate_target_monitor.sql"),
             include_str!("../source/database/migrate_resource_events.sql"),
             include_str!("../source/database/migrate_resource_events.sql"),
         ] {
@@ -570,7 +627,8 @@ mod tests {
                 .app_data(web_events)
                 .app_data(web_pool)
                 .wrap(crate::middlewares::smiddleware::AuthMiddleware)
-                .configure(configure),
+                .configure(configure)
+                .configure(crate::target_monitor::configure),
         )
         .await;
         let unauthorized = test::call_service(
@@ -596,7 +654,7 @@ mod tests {
             &app,
             test::TestRequest::get()
                 .uri(&format!("/api/task/{task_id}/events"))
-                .cookie(Cookie::new("session", foreign_token))
+                .cookie(Cookie::new("session", foreign_token.clone()))
                 .to_request(),
         )
         .await;
@@ -637,6 +695,183 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(changed, frame("changed"));
+        // Monitoring uses rule/run resources, not a global topic subscription.
+        let rule_id = Uuid::new_v4();
+        let foreign_rule = Uuid::new_v4();
+        client.execute("INSERT INTO target_monitor_rule(id,name,created_by,recipient_ids,targets) VALUES($1,'own rule',$2,ARRAY[$3::INTEGER],ARRAY['192.0.2.1']),($4,'other rule',$3,'{}'::INTEGER[],ARRAY['192.0.2.2'])", &[&rule_id,&owner,&other,&foreign_rule]).await.unwrap();
+        let run_id = Uuid::new_v4();
+        client
+            .execute(
+                "INSERT INTO target_monitor_run(id,rule_id,status) VALUES($1,$2,'running')",
+                &[&run_id, &rule_id],
+            )
+            .await
+            .unwrap();
+        for (resource, key) in [("monitor_rules", rule_id), ("monitor_runs", run_id)] {
+            let scope = Scope {
+                resource,
+                key: Some(key.to_string()),
+                execution: None,
+            };
+            assert!(scope.permitted(&pool, &user(owner, 2), None).await.unwrap());
+            assert!(
+                !scope.permitted(&pool, &user(other, 2), None).await.unwrap(),
+                "notification recipients cannot read the rule"
+            );
+            assert!(scope.permitted(&pool, &user(other, 1), None).await.unwrap());
+        }
+        for path in [
+            format!("/api/target-monitor/rules/{foreign_rule}/runs/events"),
+            format!("/api/target-monitor/runs/{run_id}/changes/events"),
+        ] {
+            // The second path belongs to owner, so authenticate the other user.
+            let cookie = if path.contains(&foreign_rule.to_string()) {
+                token.clone()
+            } else {
+                foreign_token.clone()
+            };
+            let denied = test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri(&path)
+                    .cookie(Cookie::new("session", cookie))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(denied.status(), 403);
+        }
+        let mut monitoring = Vec::new();
+        for path in [
+            "/api/target-monitor/rules/events".to_string(),
+            "/api/target-monitor/changes/events".to_string(),
+            format!("/api/target-monitor/rules/{rule_id}/runs/events"),
+            format!("/api/target-monitor/runs/{run_id}/changes/events"),
+        ] {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri(&path)
+                    .cookie(Cookie::new("session", token.clone()))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), 200, "{path}");
+            let mut stream = Box::pin(response.into_body());
+            assert_eq!(
+                futures_util::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                frame("ready")
+            );
+            monitoring.push(stream);
+        }
+        // A different owner's rule must never reach this user's collection.
+        client
+            .execute(
+                "UPDATE target_monitor_rule SET enabled=FALSE WHERE id=$1",
+                &[&foreign_rule],
+            )
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                futures_util::future::poll_fn(|cx| monitoring[0].as_mut().poll_next(cx))
+            )
+            .await
+            .is_err()
+        );
+        let mut notifications = events.sender.subscribe();
+        // Drain earlier commits before asserting that a rolled-back run is silent.
+        let barrier = Uuid::new_v4().to_string();
+        let payload = serde_json::json!({"resource":"test_barrier","key":barrier,"owner":null,"execution":null}).to_string();
+        client
+            .query_one("SELECT pg_notify('nm_resource_events',$1)", &[&payload])
+            .await
+            .unwrap();
+        loop {
+            let change = tokio::time::timeout(Duration::from_secs(2), notifications.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if change.resource == "test_barrier" && change.key == barrier {
+                break;
+            }
+        }
+        let tx = client.transaction().await.unwrap();
+        tx.execute(
+            "UPDATE target_monitor_run SET status='succeeded' WHERE id=$1",
+            &[&run_id],
+        )
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), notifications.recv())
+                .await
+                .is_err()
+        );
+        let tx = client.transaction().await.unwrap();
+        tx.execute("INSERT INTO target_monitor_change(id,run_id,rule_id,kind,severity,target) VALUES($1,$2,$3,'port_opened','warning','192.0.2.1')",&[&Uuid::new_v4(),&run_id,&rule_id]).await.unwrap();
+        tx.execute("UPDATE target_monitor_run SET status='succeeded',change_count=1,finished_at=NOW() WHERE id=$1",&[&run_id]).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut notified_resources = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let notification = tokio::time::timeout(Duration::from_secs(2), notifications.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(notification.owner, Some(owner));
+            notified_resources.insert(notification.resource);
+        }
+        assert_eq!(
+            notified_resources,
+            std::collections::HashSet::from([
+                "monitor_rules".to_string(),
+                "monitor_runs".to_string()
+            ])
+        );
+        for stream in &mut monitoring {
+            let changed = tokio::time::timeout(
+                Duration::from_secs(2),
+                futures_util::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            assert_eq!(changed, frame("changed"));
+        }
+        let detail: serde_json::Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/api/target-monitor/runs/{run_id}/changes"))
+                .cookie(Cookie::new("session", token.clone()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(detail["data"]["run"]["status"], "succeeded");
+        assert_eq!(detail["data"]["items"].as_array().unwrap().len(), 1);
+        client
+            .execute(
+                "UPDATE target_monitor_rule SET deleted_at=NOW() WHERE id=$1",
+                &[&rule_id],
+            )
+            .await
+            .unwrap();
+        let run_scope = Scope {
+            resource: "monitor_runs",
+            key: Some(run_id.to_string()),
+            execution: None,
+        };
+        assert!(
+            !run_scope
+                .permitted(&pool, &user(owner, 2), None)
+                .await
+                .unwrap()
+        );
+        drop(monitoring);
         client
             .execute(
                 "UPDATE session SET is_enable=FALSE WHERE token=$1",
@@ -677,6 +912,19 @@ mod tests {
         );
         assert_eq!(query_path("/api/task/not-an-id/events"), None);
         assert_eq!(query_path("/api/config/events"), None);
+        let id = Uuid::new_v4();
+        for path in [
+            "/api/target-monitor/rules".to_string(),
+            "/api/target-monitor/changes".to_string(),
+            format!("/api/target-monitor/rules/{id}/runs"),
+            format!("/api/target-monitor/runs/{id}/changes"),
+        ] {
+            assert_eq!(query_path(&format!("{path}/events")), Some(path.as_str()));
+        }
+        assert_eq!(
+            query_path("/api/target-monitor/rules/not-a-uuid/runs/events"),
+            None
+        );
     }
     #[test]
     fn connection_leases_are_bounded_and_released() {

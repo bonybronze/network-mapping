@@ -486,8 +486,15 @@ sudo journalctl -u network-mapping-server -n 100 --no-pager
 | 报表集合 / 单份报表 | `/api/reports/events`、`/api/reports/{id}/events` |
 | 单个扫描任务 | `/api/task/{id}/events`，可选 `execution_id=<执行 UUID>` |
 | 当前用户收件箱 | `/api/inbox/events` |
+| 目标监控规则集合 / 最近变化 | `/api/target-monitor/rules/events`、`/api/target-monitor/changes/events` |
+| 某条监控规则的运行历史 | `/api/target-monitor/rules/{id}/runs/events` |
+| 单次监控运行的变化明细 | `/api/target-monitor/runs/{id}/changes/events` |
 
 接口使用现有会话 Cookie；资源流继承对应查询接口的路由权限，并检查资源归属。导入、联测、域名发现仍仅管理员可用，域名发现仅观察本人作业。导出按用户归属过滤；管理员可以观察所有导出任务。报表按现有就绪状态、收件人及订阅规则检查。收件箱始终只观察当前用户，包括管理员。服务端每 15 秒复核会话、路由权限和所观察资源的可见性；失效时发送终止事件并关闭流。
+
+目标监控的规则、运行、变化记录在提交后触发通知。集合流按规则所有者过滤，管理员可观察全部；运行流检查所属规则未删除且调用者可读取。选为告警收件人不会获得规则读取权限。关闭用户自助创建仅影响管理能力，已有规则读取范围保持原有语义。规则编辑或删除、执行状态改变、变化明细入库均会更新对应观察；纯查询、连接和心跳不会创建或执行监控任务。
+
+`GET /api/target-monitor/runs/{id}/changes` 保留 `data.items`，并补充 `data.run`（与运行历史相同的公开字段：ID、规则 ID、任务 ID、状态、跳过原因、起止时间、变化数和摘要），供选中运行或通知深链刷新状态。SSE 本身仍只推送重新查询提示，告警投递继续使用已有站内通知和渠道队列。
 
 响应为 `text/event-stream`，事件数据当前均为 `{}`：
 
@@ -504,6 +511,6 @@ sudo journalctl -u network-mapping-server -n 100 --no-pager
 
 代理必须支持流式响应并关闭缓冲与缓存。生产入口建议启用 HTTP/2，减少多个可见标签页受到 HTTP/1.1 连接数限制的影响。已有 `deploy/nginx/frontend-proxy.conf` 已设置 `proxy_buffering off`、`proxy_cache off` 和 `proxy_read_timeout 600s`；实际网关和负载均衡的空闲超时应大于 15 秒心跳间隔。应用返回 `X-Accel-Buffering: no` 和 `Cache-Control: no-cache, no-store, no-transform`。避免在中间层压缩或缓存 SSE。直连前端复用 `runtime-config.json` 后端地址与既有凭据 CORS 配置，无需把会话凭据写进 URL。
 
-验收时在浏览器 Network 中查看对应资源的 `/events` 请求及持续到达的心跳；修改另一个资源不应刷新当前详情。短暂断网恢复后应重新出现 `ready` 并更新查询。若一直降级，检查 SSE 状态码、PostgreSQL LISTEN 连接、代理缓冲和网关超时。此批不修改扫描器心跳、任务领取协议、监控采样和其他管理页轮询。
+验收时在浏览器 Network 中查看对应资源的 `/events` 请求及持续到达的心跳；修改另一个资源不应刷新当前详情。短暂断网恢复后应重新出现 `ready` 并更新查询。若一直降级，检查 SSE 状态码、PostgreSQL LISTEN 连接、代理缓冲和网关超时。扫描器心跳、任务领取和监控采样保持原协议；未列出的管理页面仍使用原有刷新方式。
 
 开发验证可运行 `cargo test --lib realtime` 和 `cargo test --lib resource_streams_inherit`。真实事务及 HTTP 流回归使用 `REALTIME_TEST_DATABASE_URL=<一次性 PostgreSQL URL> cargo test --lib realtime -- --ignored`；测试创建独立临时 schema，验证迁移可重复执行、回滚无通知、提交可达、归属权限及会话撤销，完成后清理 schema。不要指向生产数据库。

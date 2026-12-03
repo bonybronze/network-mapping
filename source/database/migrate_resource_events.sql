@@ -24,6 +24,15 @@ BEGIN
         SELECT task_id, user_id INTO resource_key, resource_owner
           FROM scan_task WHERE id=(row_data->>'task_id')::INTEGER;
         execution_key := row_data->>'execution_id';
+    ELSIF TG_ARGV[1] = 'monitor_rule' THEN
+        SELECT id::TEXT, created_by INTO resource_key, resource_owner
+          FROM target_monitor_rule WHERE id=(row_data->>'rule_id')::UUID;
+        IF resource_key IS NOT NULL THEN
+            PERFORM pg_notify('nm_resource_events', json_build_object(
+                'resource', 'monitor_runs',
+                'key', COALESCE(row_data->>'run_id', row_data->>'id'),
+                'owner', resource_owner, 'execution', NULL)::TEXT);
+        END IF;
     ELSE
         resource_key := row_data->>TG_ARGV[1];
         IF TG_NARGS > 2 THEN resource_owner := (row_data->>TG_ARGV[2])::INTEGER; END IF;
@@ -53,7 +62,10 @@ BEGIN
         ['scan_projection_outbox','tasks','execution',''],
         ['os_detection_outbox','tasks','execution',''],
         ['web_detection_outbox','tasks','execution',''],
-        ['notification_inbox','inbox','id','user_id']
+        ['notification_inbox','inbox','id','user_id'],
+        ['target_monitor_rule','monitor_rules','id','created_by'],
+        ['target_monitor_run','monitor_rules','monitor_rule',''],
+        ['target_monitor_change','monitor_rules','monitor_rule','']
     ] LOOP
         EXECUTE format('DROP TRIGGER IF EXISTS resource_changed ON %I', entry[1]);
         EXECUTE format('CREATE TRIGGER resource_changed AFTER INSERT OR UPDATE OR DELETE ON %I
