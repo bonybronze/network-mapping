@@ -471,3 +471,39 @@ sudo journalctl -u network-mapping-server -n 100 --no-pager
 ## actix-files 0.7 文件响应
 
 前端资源与扫描器诊断下载使用 `NamedFile::open`，文件打开及元数据读取通过 Actix `web::block` 调度，避免阻塞请求执行器。actix-files 0.7 已移除旧 `open_async` 接口；不存在文件的处理、管理员权限、已就绪快照检查及下载文件名保持原语义。升级时用前端资源 GET/HEAD/缓存/404 和诊断下载回归验证。
+
+
+## 资源状态实时更新（SSE）
+
+配套控制台通过资源级 SSE 观察后台状态，现有查询、分页、创建、取消、重试和下载 API 保持原有职责。事件只提示重新查询，不包含任务结果、通知正文或跨资源业务数据。连接与页面生命周期一致；铃铛另行观察当前用户收件箱。
+
+| 观察对象 | GET 事件接口 |
+| --- | --- |
+| 导入任务集合 | `/api/data-import/tasks/events` |
+| 导出任务集合 | `/api/data-export/tasks/events` |
+| 联测集合 / 单次联测 | `/api/federation/runs/events`、`/api/federation/runs/{id}/events` |
+| 域名发现集合 / 单个作业 | `/api/domain-discovery/jobs/events`、`/api/domain-discovery/jobs/{id}/events` |
+| 报表集合 / 单份报表 | `/api/reports/events`、`/api/reports/{id}/events` |
+| 单个扫描任务 | `/api/task/{id}/events`，可选 `execution_id=<执行 UUID>` |
+| 当前用户收件箱 | `/api/inbox/events` |
+
+接口使用现有会话 Cookie；资源流继承对应查询接口的路由权限，并检查资源归属。导入、联测、域名发现仍仅管理员可用，域名发现仅观察本人作业。导出按用户归属过滤；管理员可以观察所有导出任务。报表按现有就绪状态、收件人及订阅规则检查。收件箱始终只观察当前用户，包括管理员。服务端每 15 秒复核会话、路由权限和所观察资源的可见性；失效时发送终止事件并关闭流。
+
+响应为 `text/event-stream`，事件数据当前均为 `{}`：
+
+- `ready`：监听已经建立，客户端应查询当前状态。
+- `changed`：对应资源发生变化，应合并刷新当前查询。
+- `resync_required`：缓冲溢出或监听恢复，需要重新查询。
+- `heartbeat`：每 15 秒保活。
+- `unauthorized`、`forbidden`：会话或权限失效，停止观察。
+- `unavailable`：事件监听不可用，重新连接并按需降级查询。
+
+事件没有历史重放保证，不使用 `Last-Event-ID` 补发。首次连接及每次重连均重新查询快照；服务端在发送 `ready` 前先注册监听，初始化期间的变化会保留在有界队列中。每条流最多每秒发送一条变更提示，积压的变更合并为一次重新查询。每进程共享 512 条通知缓冲，最多 512 条活动流、每用户每实例最多 8 条；超限返回 `429`。监听尚未就绪时返回 `503`。
+
+启动自动执行 `migrate_resource_events.sql`，在状态表上建立轻量通知触发器。通知随事务提交生效，回滚不会通知；仅续租等内部字段变化不会触发刷新。每个服务实例另开一条 PostgreSQL `LISTEN` 连接，不长期占用查询连接池，也不为每个浏览器启动数据库轮询。数据库连接预算应计入这条额外连接。后台进度、投影及 OS/Web 识别检查点均可触发任务更新；前端对任务索引执行事件后的有限补查，不对每个识别批次强制刷新 Elasticsearch。
+
+代理必须支持流式响应并关闭缓冲与缓存。生产入口建议启用 HTTP/2，减少多个可见标签页受到 HTTP/1.1 连接数限制的影响。已有 `deploy/nginx/frontend-proxy.conf` 已设置 `proxy_buffering off`、`proxy_cache off` 和 `proxy_read_timeout 600s`；实际网关和负载均衡的空闲超时应大于 15 秒心跳间隔。应用返回 `X-Accel-Buffering: no` 和 `Cache-Control: no-cache, no-store, no-transform`。避免在中间层压缩或缓存 SSE。直连前端复用 `runtime-config.json` 后端地址与既有凭据 CORS 配置，无需把会话凭据写进 URL。
+
+验收时在浏览器 Network 中查看对应资源的 `/events` 请求及持续到达的心跳；修改另一个资源不应刷新当前详情。短暂断网恢复后应重新出现 `ready` 并更新查询。若一直降级，检查 SSE 状态码、PostgreSQL LISTEN 连接、代理缓冲和网关超时。此批不修改扫描器心跳、任务领取协议、监控采样和其他管理页轮询。
+
+开发验证可运行 `cargo test --lib realtime` 和 `cargo test --lib resource_streams_inherit`。真实事务及 HTTP 流回归使用 `REALTIME_TEST_DATABASE_URL=<一次性 PostgreSQL URL> cargo test --lib realtime -- --ignored`；测试创建独立临时 schema，验证迁移可重复执行、回滚无通知、提交可达、归属权限及会话撤销，完成后清理 schema。不要指向生产数据库。

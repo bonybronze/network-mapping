@@ -937,6 +937,11 @@ pub async fn run(args: Clis) -> io::Result<()> {
         ),
     );
 
+    let resource_events = web::Data::new(crate::realtime::ResourceEvents::new());
+    background.spawn(
+        "resource-events",
+        crate::realtime::listen(database_c2.clone(), resource_events.get_ref().clone()),
+    );
     let renderer_shutdown = report_renderer.clone();
     let http_server = HttpServer::new(move || {
         let request_log_tx = request_log_tx.clone();
@@ -944,6 +949,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
         let monitor_handle = monitor_handle.clone();
 
         App::new()
+            .app_data(resource_events.clone())
             .app_data(human_verification.clone())
             .app_data(health_state.clone())
             .app_data(tls_config.clone())
