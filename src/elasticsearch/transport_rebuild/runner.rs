@@ -31,7 +31,7 @@ pub(super) async fn run(
         if run.format_version != FORMAT_VERSION {
             return Err("不支持此重建断点版本".into());
         }
-        if run.phase != Phase::Complete && run.product_rules.as_ref() != Some(product_rules) {
+        if run.phase != Phase::Complete && run.product_rules.as_ref() != Some(&product_rules) {
             return Err("重建断点的产品规则与当前规则不一致，请使用原程序和原规则配置续跑".into());
         }
         run

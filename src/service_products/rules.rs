@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
@@ -15,42 +15,72 @@ use super::{EVALUATOR_REVISION, Evidence, Product, ProductCategory, RETIRED_PROD
 mod expression;
 mod jarm;
 mod json;
+mod native;
 use expression::{Expression, Input, Truth};
 pub(super) use jarm::JarmRule;
 
 pub(super) const BUILTIN: &[u8] = include_bytes!("rules.json");
-const MAX_FILE_BYTES: usize = 512 * 1024;
+pub(super) const MAX_FILE_BYTES: usize = 512 * 1024;
 const MAX_RULES: usize = 256;
 const MIN_REVISION: u32 = 6;
 
-static DEFAULT: LazyLock<RuleSet> =
-    LazyLock::new(|| RuleSet::compile(BUILTIN).expect("embedded product rules must be valid"));
-static ACTIVE: OnceLock<RuleSet> = OnceLock::new();
+static DEFAULT: LazyLock<Arc<RuleSet>> = LazyLock::new(|| {
+    Arc::new(RuleSet::compile(BUILTIN).expect("embedded product rules must be valid"))
+});
+static ACTIVE: LazyLock<RwLock<Option<Arc<RuleSet>>>> = LazyLock::new(|| RwLock::new(None));
 
-pub(super) fn active() -> &'static RuleSet {
-    ACTIVE.get().unwrap_or(&DEFAULT)
+pub(super) fn active() -> Arc<RuleSet> {
+    ACTIVE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| DEFAULT.clone())
 }
-
-pub(super) fn initialize(path: Option<&Path>) -> io::Result<()> {
-    if let Some(path) = path {
-        let rules = RuleSet::read(path)?;
-        ACTIVE
-            .set(rules)
-            .map_err(|_| io::Error::other("产品规则已初始化"))?;
+pub(super) fn install(rules: Arc<RuleSet>) {
+    let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
+    // A slow refresh must never replace a newer publication.
+    if active
+        .as_ref()
+        .is_none_or(|old| rules.stamp.revision >= old.stamp.revision)
+    {
+        *active = Some(rules);
     }
-    let rules = active();
-    tracing::info!(
-        target: "server::startup",
-        event = "ProductRulesLoaded",
-        source = %path.map_or_else(|| "embedded".into(), |path| path.display().to_string()),
-        ruleset_revision = rules.stamp.revision,
-        evaluator_revision = rules.stamp.evaluator_revision,
-        ruleset_sha256 = %rules.stamp.sha256,
-        rules = rules.count(),
-        jarm_rules = rules.jarm_rule_count(),
-        "服务产品规则已加载"
-    );
-    Ok(())
+}
+pub(super) fn enabled() -> bool {
+    true
+}
+pub(super) fn default_document() -> Value {
+    serde_json::from_slice(BUILTIN).expect("valid bundled document")
+}
+/// Upgrade old external files once; v2 is a complete, self-contained rule library.
+pub(super) fn normalize(bytes: &[u8]) -> Result<Value, String> {
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err("规则包超过 512 KiB".into());
+    }
+    let json::UniqueJson(mut document) =
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if document["schema_version"] == 1 {
+        if document.get("native_rules").is_some() {
+            return Err("native_rules: 请使用 schema_version=2".into());
+        }
+        let defaults = default_document();
+        let custom = document
+            .get("jarm_rules")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+        let mut jarm = defaults["jarm_rules"].as_array().expect("array").clone();
+        jarm.extend(
+            custom
+                .as_array()
+                .ok_or("jarm_rules: 必须是数组")?
+                .iter()
+                .cloned(),
+        );
+        document["jarm_rules"] = Value::Array(jarm);
+        document["native_rules"] = defaults["native_rules"].clone();
+        document["schema_version"] = Value::from(2);
+    }
+    Ok(document)
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -61,11 +91,21 @@ pub(crate) struct Stamp {
     pub sha256: String,
 }
 
-pub(super) struct RuleSet {
+impl Stamp {
+    pub(crate) fn key(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.evaluator_revision, self.revision, self.sha256
+        )
+    }
+}
+
+pub(crate) struct RuleSet {
     pub stamp: Stamp,
     tls: Vec<Rule>,
     http: Vec<Rule>,
     jarm_rules: jarm::JarmRules,
+    native_rules: HashMap<String, native::NativeRule>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +116,8 @@ struct FileFormat {
     rules: Vec<json::UniqueJson>,
     #[serde(default)]
     jarm_rules: Vec<json::UniqueJson>,
+    #[serde(default)]
+    native_rules: Vec<json::UniqueJson>,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +131,8 @@ struct RawRule {
     expression: Value,
     references: Vec<String>,
     prefilter: Option<String>,
+    #[serde(default = "enabled")]
+    enabled: bool,
 }
 
 #[derive(Deserialize, PartialEq, Eq, Clone)]
@@ -179,10 +223,12 @@ impl RuleSet {
         })
     }
 
-    fn compile(bytes: &[u8]) -> Result<Self, String> {
-        let file: FileFormat = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-        if file.schema_version != 1 {
-            return Err("schema_version: 只支持版本 1".into());
+    pub(super) fn compile(bytes: &[u8]) -> Result<Self, String> {
+        let document = normalize(bytes)?;
+        let file: FileFormat =
+            serde_json::from_value(document).map_err(|error| error.to_string())?;
+        if file.schema_version != 2 {
+            return Err("schema_version: 只支持版本 1 或 2".into());
         }
         if file.ruleset_revision < MIN_REVISION {
             return Err(format!("ruleset_revision: 必须至少为 {MIN_REVISION}"));
@@ -202,6 +248,7 @@ impl RuleSet {
             tls: Vec::new(),
             http: Vec::new(),
             jarm_rules: jarm::JarmRules::default(),
+            native_rules: native::compile(file.native_rules, &mut ids)?,
         };
         for (index, json::UniqueJson(raw)) in file.rules.into_iter().enumerate() {
             let id = raw["id"].as_str().filter(|id| identifier(id));
@@ -211,6 +258,7 @@ impl RuleSet {
             );
             let rule: RawRule =
                 serde_json::from_value(raw).map_err(|e| format!("{location}: {e}"))?;
+            let enabled = rule.enabled;
             let (source, rule) = rule.compile(&location, &mut nodes)?;
             if !ids.insert(rule.id.clone()) {
                 return Err(format!("{location}.id: 规则 ID 重复"));
@@ -223,13 +271,24 @@ impl RuleSet {
                     "{location}.product: 同一产品 ID 的名称及组件必须一致"
                 ));
             }
+            if !enabled {
+                continue;
+            }
             match source {
                 Source::TlsLeaf => rules.tls.push(rule),
                 Source::HttpManagementPage => rules.http.push(rule),
             }
         }
+        let defaults = default_document();
+        let builtin_products: HashSet<&str> = defaults["rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|rule| rule["product"]["id"].as_str())
+            .collect();
         rules.jarm_rules = jarm::JarmRules::compile(file.jarm_rules, &mut ids, |id| {
             products.contains_key(id)
+                || builtin_products.contains(id)
                 || matches!(
                     id,
                     "cobalt_strike" | "asyncrat_family" | "qakbot" | "sliver"
@@ -238,7 +297,11 @@ impl RuleSet {
         Ok(rules)
     }
 
-    pub fn jarm_rule(&self, fingerprint: &str) -> Option<&JarmRule> {
+    pub(super) fn native_rule(&self, id: &str) -> Option<&native::NativeRule> {
+        self.native_rules.get(id).filter(|r| r.enabled)
+    }
+
+    pub(super) fn jarm_rule(&self, fingerprint: &str) -> Option<&JarmRule> {
         self.jarm_rules.lookup(fingerprint)
     }
 
@@ -250,14 +313,14 @@ impl RuleSet {
         self.tls.len() + self.http.len()
     }
 
-    pub fn tls_products(&self, leaf: &Value, context: &Context<'_>) -> Vec<Product> {
+    pub(super) fn tls_products(&self, leaf: &Value, context: &Context<'_>) -> Vec<Product> {
         self.tls
             .iter()
             .filter_map(|rule| rule.evaluate(&Input::Tls(leaf), context, "tls_certificate"))
             .collect()
     }
 
-    pub fn http_products(
+    pub(super) fn http_products(
         &self,
         body: &str,
         landing_path: Option<&str>,
