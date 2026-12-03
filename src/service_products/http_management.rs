@@ -423,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn v4_replay_uses_only_the_original_service_observation_and_time() {
+    fn reading_old_management_results_preserves_the_saved_rule_version() {
         let source = json!({
             "data": observation(STARKILLER),
             "service_observation_ref": {"id":"original"},
@@ -432,13 +432,13 @@ mod tests {
                 "observed_at":1200,"stale":false,"observation_ref":{"id":"original"}}
         });
         let updated = view(&source, 1200, true);
-        assert_eq!(updated.products[0].id, "empire");
+        assert!(updated.products.is_empty());
         assert_eq!(updated.product_identification.observed_at, 1200);
         assert_eq!(
             updated.product_identification.observation_ref,
             Some(json!({"id":"original"}))
         );
-        assert!(!updated.product_identification.stale);
+        assert!(updated.product_identification.stale);
         let port_only = view(&source, 1300, false);
         assert!(port_only.products.is_empty());
         assert_eq!(port_only.product_identification.observed_at, 1200);

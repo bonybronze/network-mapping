@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "ruleset_revision": 11,
   "rules": [
     {
@@ -684,5 +684,229 @@
         "https://github.com/Ne0nd0g/merlin/blob/v0.6.4/pkg/servers/http2/http2.go#L121"
       ]
     }
+  ],
+  "native_rules": [
+    {
+      "id": "cobalt_strike_default_certificate",
+      "name": "Cobalt Strike 默认叶证书",
+      "enabled": true,
+      "references": [
+        "https://www.recordedfuture.com/research/cobalt-strike-servers"
+      ]
+    },
+    {
+      "id": "asyncrat_observed_2105_certificate",
+      "name": "AsyncRAT 历史叶证书",
+      "enabled": true,
+      "references": [
+        "https://hunt.io/blog/practical-guide-unconvering-malicious-infrastructure"
+      ]
+    },
+    {
+      "id": "asyncrat_family_certificate_template",
+      "name": "AsyncRAT / DcRAT 证书模板",
+      "enabled": true,
+      "references": [
+        "https://www.trendmicro.com/content/dam/trendmicro/global/en/research/21/i/ssl-tls-technical-brief/ssl-tls-technical-brief.pdf"
+      ]
+    },
+    {
+      "id": "qakbot_historical_certificate_shape",
+      "name": "QakBot 证书关联条件",
+      "enabled": true,
+      "references": [
+        "https://www.embeeresearch.io/advanced-threat-intel-queries-catching-83-qakbot-servers-with-regex-censys-and-tls-certificates/"
+      ]
+    },
+    {
+      "id": "sliver_mtls_listener_profile",
+      "name": "Sliver mTLS 组合条件",
+      "enabled": true,
+      "references": [
+        "https://www.pwc.com/gx/en/issues/cybersecurity/cyber-threat-intelligence/cyber-year-in-retrospect/pdf/2022-year-in-retrospect-report.pdf#page=56"
+      ]
+    }
+  ],
+  "jarm_rules": [
+    {
+      "id": "cobalt_strike",
+      "name": "Cobalt Strike",
+      "fingerprints": [
+        "07d14d16d21d21d07c42d41d00041d24a458a375eef0c576d23a7bab9a9fb1"
+      ],
+      "source_url": "https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers",
+      "corroborates": [
+        "cobalt_strike"
+      ],
+      "origin": "builtin",
+      "enabled": true,
+      "evidence_id": "cobalt_strike_historical_jarm_profile",
+      "overlap": 0
+    },
+    {
+      "id": "asyncrat",
+      "name": "AsyncRAT",
+      "fingerprints": [
+        "1dd40d40d00040d1dc1dd40d1dd40d3df2d6a0c2caaa0dc59908f0d3602943"
+      ],
+      "source_url": "https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers",
+      "corroborates": [
+        "asyncrat_family"
+      ],
+      "origin": "builtin",
+      "enabled": true,
+      "evidence_id": "asyncrat_historical_jarm_profile",
+      "overlap": 0
+    },
+    {
+      "id": "trickbot",
+      "name": "TrickBot",
+      "fingerprints": [
+        "22b22b09b22b22b22b22b22b22b22b352842cd5d6b0278445702035e06875c"
+      ],
+      "source_url": "https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers",
+      "corroborates": [],
+      "origin": "builtin",
+      "enabled": true,
+      "overlap": 0
+    },
+    {
+      "id": "metasploit",
+      "name": "Metasploit",
+      "fingerprints": [
+        "07d14d16d21d21d00042d43d000000aa99ce74e2c6d013c745aa52b5cc042d"
+      ],
+      "source_url": "https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers",
+      "corroborates": [],
+      "origin": "builtin",
+      "enabled": true,
+      "overlap": 0
+    },
+    {
+      "id": "sliver_mtls",
+      "name": "Sliver mTLS",
+      "fingerprints": [
+        "28d28d28d00028d00043d28d28d43d47390d982d099a542ccbc90628951062"
+      ],
+      "source_url": "https://www.pwc.com/gx/en/issues/cybersecurity/cyber-threat-intelligence/cyber-year-in-retrospect/pdf/2022-year-in-retrospect-report.pdf#page=56",
+      "corroborates": [
+        "sliver"
+      ],
+      "origin": "builtin",
+      "enabled": true,
+      "evidence_id": "sliver_mtls_historical_jarm_profile"
+    },
+    {
+      "id": "sliver_historical_tls",
+      "name": "Sliver historical TLS",
+      "fingerprints": [
+        "2ad2ad0002ad2ad00041d2ad2ad41da5207249a18099be84ef3c8811adc883"
+      ],
+      "source_url": "https://xc-www.f5.com/content/dam/f5-labs-v2/article/pdfs/2021-TLS-Telemetry-Report.pdf#page=36",
+      "corroborates": [],
+      "origin": "builtin",
+      "enabled": true,
+      "overlap": 9
+    },
+    {
+      "id": "deimosc2",
+      "name": "DeimosC2",
+      "fingerprints": [
+        "00000000000000000041d00000041d9535d5979f591ae8e547c5e5743e5b64"
+      ],
+      "source_url": "https://xc-www.f5.com/content/dam/f5-labs-v2/article/pdfs/2021-TLS-Telemetry-Report.pdf#page=36",
+      "corroborates": [
+        "deimosc2"
+      ],
+      "origin": "builtin",
+      "enabled": true,
+      "evidence_id": "deimosc2_historical_jarm_profile",
+      "overlap": 0
+    },
+    {
+      "id": "metasploit_ssl_listener_2",
+      "name": "Metasploit SSL listener 2",
+      "fingerprints": [
+        "07d14d16d21d21d07c42d43d000000f50d155305214cf247147c43c0f1a823"
+      ],
+      "source_url": "https://xc-www.f5.com/content/dam/f5-labs-v2/article/pdfs/2021-TLS-Telemetry-Report.pdf#page=36",
+      "corroborates": [],
+      "origin": "builtin",
+      "enabled": true,
+      "overlap": 11
+    },
+    {
+      "id": "qakbot",
+      "name": "QakBot",
+      "fingerprints": [
+        "04d02d00004d04d04c04d02d04d04d9674c6b4e623ae36cc2d998e99e2262e"
+      ],
+      "source_url": "https://xc-www.f5.com/content/dam/f5-labs-v2/article/pdfs/2021-TLS-Telemetry-Report.pdf#page=36",
+      "corroborates": [],
+      "origin": "builtin",
+      "enabled": true,
+      "overlap": 62
+    },
+    {
+      "id": "dridex_1",
+      "name": "Dridex sample 1",
+      "fingerprints": [
+        "21d19d00000000021c21d19d21d21db2e1191a3715fa469c667680e6cfab7f"
+      ],
+      "source_url": "https://xc-www.f5.com/content/dam/f5-labs-v2/article/pdfs/2021-TLS-Telemetry-Report.pdf#page=36",
+      "corroborates": [],
+      "origin": "builtin",
+      "enabled": true,
+      "overlap": 9
+    },
+    {
+      "id": "macshellswift",
+      "name": "MacShellSwift",
+      "fingerprints": [
+        "2ad000000000000000000000000000eeebf944d0b023a00f510f06a29b4f46"
+      ],
+      "source_url": "https://xc-www.f5.com/content/dam/f5-labs-v2/article/pdfs/2021-TLS-Telemetry-Report.pdf#page=36",
+      "corroborates": [],
+      "origin": "builtin",
+      "enabled": true,
+      "overlap": 0
+    },
+    {
+      "id": "merlin",
+      "name": "Merlin",
+      "fingerprints": [
+        "29d21b20d29d29d21c41d21b21b41d494e0df9532e75299f15ba73156cee38"
+      ],
+      "source_url": "https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers",
+      "corroborates": [],
+      "origin": "builtin",
+      "enabled": true,
+      "overlap": 303
+    },
+    {
+      "id": "trickbot_historical_tls_2",
+      "name": "TrickBot historical TLS 2",
+      "fingerprints": [
+        "2ad2ad0002ad2ad22c2ad2ad2ad2adce7a321e4956e8298ba917e9f2c22849"
+      ],
+      "source_url": "https://xc-www.f5.com/content/dam/f5-labs-v2/article/pdfs/2021-TLS-Telemetry-Report.pdf#page=36",
+      "corroborates": [],
+      "origin": "builtin",
+      "enabled": true,
+      "overlap": 531
+    },
+    {
+      "id": "mythic_macc2_shared_tls",
+      "name": "Mythic / MacC2",
+      "fingerprints": [
+        "2ad2ad0002ad2ad00042d42d000000ad9bf51cc3f5a1e29eecb81d0c7b06eb"
+      ],
+      "source_url": "https://xc-www.f5.com/content/dam/f5-labs-v2/article/pdfs/2021-TLS-Telemetry-Report.pdf#page=36",
+      "corroborates": [],
+      "origin": "builtin",
+      "enabled": true,
+      "overlap": 14
+    }
   ]
+
 }

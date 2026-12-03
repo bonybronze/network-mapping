@@ -123,7 +123,12 @@ pub(super) fn candidates(
         }),
     };
     let mut products = rules.tls_products(leaf, &context);
-    if let Some(product) = jarm.and_then(|jarm| sliver_mtls(leaf, &context, jarm)) {
+    if let Some(native) = rules.native_rule("sliver_mtls_listener_profile")
+        && let Some(mut product) = jarm.and_then(|jarm| sliver_mtls(leaf, &context, jarm))
+    {
+        for evidence in &mut product.evidence {
+            evidence.source_url = native.references.first().cloned();
+        }
         products.push(product);
     }
     products

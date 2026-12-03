@@ -121,9 +121,6 @@ pub async fn run(args: Clis) -> io::Result<()> {
     );
     config_check.emit_startup();
     config.check();
-    if args.command.is_none() && args.reset_admin_password.is_none() {
-        crate::service_products::initialize_rules(config.product_rules.file.as_deref())?;
-    }
     let request_log_config = config.requests.clone();
     let monitor_config = config.monitor.clone();
     let elasticsearch_config = config.elasticsearch.clone();
@@ -226,6 +223,13 @@ pub async fn run(args: Clis) -> io::Result<()> {
             panic!("初始化数据库错误：{}", diagnostics.error_chain);
         }
     };
+    if args.command.is_none() {
+        crate::service_products::management::initialize(
+            &db_pool,
+            config.product_rules.file.as_deref(),
+        )
+        .await?;
+    }
     if let Some(command) = args.command.as_ref() {
         cli_user::execute(
             command,
@@ -555,6 +559,10 @@ pub async fn run(args: Clis) -> io::Result<()> {
 
     let maxmind_state = MaxMindState::from_directory(&maxmind_directory);
 
+    background.spawn(
+        "product-rules",
+        crate::service_products::management::run(db_pool.clone()),
+    );
     let elasticsearch_data = web::Data::new(elasticsearch_service.clone());
     let health_state = web::Data::new(crate::readiness::HealthState::default());
     background.spawn(
@@ -566,6 +574,13 @@ pub async fn run(args: Clis) -> io::Result<()> {
         ),
     );
     if elasticsearch_service.enabled() {
+        background.spawn(
+            "product-rule-backfill",
+            crate::elasticsearch::product_rules::run(
+                elasticsearch_service.clone(),
+                db_pool.clone(),
+            ),
+        );
         background.spawn(
             "asset-projection",
             run_elasticsearch_worker(elasticsearch_service.clone(), db_pool.clone()),
