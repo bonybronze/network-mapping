@@ -3,18 +3,21 @@
 //! 历史趋势由 PostgreSQL 的 `system_status` 聚合提供；这里只保留仪表盘近期请求所需的
 //! 完整快照，并使用固定容量避免服务长时间运行后无界增长。
 
-use std::sync::{Arc, RwLock};
+use tokio::sync::watch;
 
 use crate::system_resources::SystemResource;
 
-#[derive(Default)]
-struct CacheInner {
-    latest: Option<SystemResource>,
+#[derive(Clone)]
+pub struct SystemResourceCache {
+    latest: watch::Sender<Option<SystemResource>>,
 }
 
-#[derive(Clone, Default)]
-pub struct SystemResourceCache {
-    inner: Arc<RwLock<CacheInner>>,
+impl Default for SystemResourceCache {
+    fn default() -> Self {
+        Self {
+            latest: watch::channel(None).0,
+        }
+    }
 }
 
 impl SystemResourceCache {
@@ -27,16 +30,16 @@ impl SystemResourceCache {
         if resource.create_at.is_none() {
             return;
         }
-        let mut inner = self
-            .inner
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        inner.latest = Some(resource);
+        self.latest.send_replace(Some(resource));
     }
 
     pub fn latest(&self) -> Option<SystemResource> {
-        let inner = self.inner.read().unwrap_or_else(|error| error.into_inner());
-        inner.latest.clone()
+        self.latest.borrow().clone()
+    }
+
+    /// Subscribers receive the existing sampler's latest value without sampling again.
+    pub fn subscribe(&self) -> watch::Receiver<Option<SystemResource>> {
+        self.latest.subscribe()
     }
 }
 
@@ -75,6 +78,25 @@ mod tests {
             },
             create_at: Some(timestamp),
         }
+    }
+
+    #[tokio::test]
+    async fn subscribers_observe_latest_sample_and_ignore_unstamped_values() {
+        let cache = SystemResourceCache::new();
+        let mut subscriber = cache.subscribe();
+        let mut invalid = resource(1, 0.0, 0.0, 0);
+        invalid.create_at = None;
+        cache.record(invalid);
+        assert!(!subscriber.has_changed().unwrap());
+        for timestamp in 1..100 {
+            cache.record(resource(timestamp, 0.0, 0.0, 0));
+        }
+        subscriber.changed().await.unwrap();
+        assert_eq!(
+            subscriber.borrow_and_update().as_ref().unwrap().create_at,
+            Some(99)
+        );
+        assert!(!subscriber.has_changed().unwrap());
     }
 
     #[test]

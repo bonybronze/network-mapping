@@ -160,6 +160,13 @@ async fn get_runtime_config_h(
                 Err(_) => HttpResponse::ServiceUnavailable().finish(),
             }
         }
+        crate::sse_settings::NAMESPACE => {
+            if crate::sse_settings::refresh(pool.get_ref(), &settings.sse).await.is_err() {
+                return HttpResponse::ServiceUnavailable().json(json!({"success": false, "message": "SSE 连接配置读取失败"}));
+            }
+            let value = settings.sse.get().await;
+            HttpResponse::Ok().json(json!({"success": true, "data": RuntimeConfigResponse { namespace: crate::sse_settings::NAMESPACE, revision: value.revision, document: value.value }}))
+        }
         STATISTICS_CACHE_NAMESPACE => {
             let client = match pool.get().await { Ok(c)=>c, Err(_)=>return HttpResponse::ServiceUnavailable().finish() };
             match client.query_one("SELECT document,revision FROM runtime_configuration WHERE namespace=$1", &[&STATISTICS_CACHE_NAMESPACE]).await {
@@ -349,6 +356,12 @@ async fn save_runtime_config_h(
             crate::limits::NAMESPACE,
             crate::limits::parse,
             limits,
+            |_| {}
+        ),
+        crate::sse_settings::NAMESPACE => publish!(
+            crate::sse_settings::NAMESPACE,
+            crate::sse_settings::parse,
+            sse,
             |_| {}
         ),
         STATISTICS_CACHE_NAMESPACE => publish!(

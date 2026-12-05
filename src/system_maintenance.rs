@@ -89,19 +89,22 @@ impl SystemMaintenanceState {
     pub async fn from_database(
         pool: &Pool,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let client = pool.get().await?;
-        let row = client
-            .query_one(
-                "SELECT enabled, phase, maintenance_id, message, expected_end_at, \
-                 retry_after_seconds, started_at, updated_at, revision \
-                 FROM system_maintenance_state WHERE singleton = TRUE;",
-                &[],
-            )
-            .await?;
         Ok(Self {
-            snapshot: RwLock::new(MaintenanceSnapshot::from_row(&row)),
+            snapshot: RwLock::new(Self::load_snapshot(pool).await?),
             consecutive_empty_checks: AtomicU8::new(0),
         })
+    }
+
+    /// An event-triggered read must see the committed state on every instance,
+    /// without resetting the coordinator's drain checks.
+    pub async fn load_snapshot(
+        pool: &Pool,
+    ) -> Result<MaintenanceSnapshot, Box<dyn std::error::Error + Send + Sync>> {
+        let client = pool.get().await?;
+        let row = client.query_one(
+            "SELECT enabled, phase, maintenance_id, message, expected_end_at, retry_after_seconds, started_at, updated_at, revision FROM system_maintenance_state WHERE singleton=TRUE", &[]
+        ).await?;
+        Ok(MaintenanceSnapshot::from_row(&row))
     }
 
     pub async fn snapshot(&self) -> MaintenanceSnapshot {

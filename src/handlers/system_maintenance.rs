@@ -148,15 +148,25 @@ async fn status_response(pool: &Pool, snapshot: MaintenanceSnapshot) -> HttpResp
 }
 
 #[get("/api/admin/system-maintenance")]
-pub async fn get_maintenance_status(
-    pool: web::Data<Pool>,
-    state: web::Data<SystemMaintenanceState>,
-    user: UserBaseI,
-) -> impl Responder {
+pub async fn get_maintenance_status(pool: web::Data<Pool>, user: UserBaseI) -> impl Responder {
     if let Err(response) = require_admin(&user) {
         return response;
     }
-    status_response(pool.get_ref(), state.snapshot().await).await
+    match SystemMaintenanceState::load_snapshot(pool.get_ref()).await {
+        Ok(snapshot) => status_response(pool.get_ref(), snapshot).await,
+        Err(error) => {
+            log_maintenance_failure(
+                "SystemMaintenanceReadError",
+                "load_committed_state",
+                error.as_ref(),
+                None,
+                None,
+                "request_failed",
+            );
+            HttpResponse::ServiceUnavailable()
+                .json(json!({"success": false, "message": "读取维护状态失败"}))
+        }
+    }
 }
 
 #[get("/api/admin/system-maintenance/history")]

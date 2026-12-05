@@ -3,6 +3,7 @@ use crate::handlers;
 use actix_web::web;
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
+    crate::realtime::configure(cfg);
     crate::readiness::configure(cfg);
     crate::service_products::management::configure(cfg);
     crate::frontend_deployment::configure(cfg);

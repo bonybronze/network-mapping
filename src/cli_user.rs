@@ -40,6 +40,7 @@ pub(crate) async fn execute(
                 .map_err(|error| error as Box<dyn std::error::Error>)
         }
         ServerCommand::Limits { command } => crate::limits::execute(pool, command).await,
+        ServerCommand::Sse { command } => crate::sse_settings::execute(pool, command).await,
         ServerCommand::Intel { command } => crate::threat_intel::cli::execute(command, pool).await,
         ServerCommand::User { command } => execute_user(command, pool, password_config).await,
         ServerCommand::Syslog { command } => {

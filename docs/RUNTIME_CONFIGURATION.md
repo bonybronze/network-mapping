@@ -11,6 +11,7 @@
 | namespace | 首次初始化来源 | 管理入口 |
 | --- | --- | --- |
 | `general` | 内置默认值 | 常规设置中的系统时间配置 |
+| `sse` | 每会话 15 条，每实例 512 条 | 常规设置 → 系统安全 → SSE 连接限制，或 `sse` CLI |
 | `requests` | TOML `[requests]` | 运行时配置 → 请求日志 |
 | `monitor` | TOML `[monitor]` | 运行时配置 → 健康监控 |
 | `automatic_target` | TOML `[automatic_target]` | 运行时配置 → 自动目标 |
@@ -58,7 +59,21 @@
 
 发布成功后，处理请求的进程立即替换配置快照。请求日志、自动目标、DNS 后续任务和分析快照由相应处理路径或后台循环读取；新策略按这些路径的读取时机生效。监控发布还会更新 `MonitorHandle`，慢 SQL 循环在下一轮读取新配置，已开始的等待不会被立即中断。
 
-`general` 另有每 5 秒刷新数据库的后台循环。其他运行策略目前没有通用的 15 秒 revision 轮询，也没有 PostgreSQL `NOTIFY` 同步机制。多实例部署时不能假定一次发布会自动同步所有实例；其他实例需重新启动加载数据库中的配置。直接修改数据库也不会立即更新这些域的进程内快照。
+`general` 和 `sse` 另有每 5 秒刷新数据库的后台循环。其他运行策略目前没有通用的 15 秒 revision 轮询，也没有 PostgreSQL `NOTIFY` 同步机制。多实例部署时不能假定一次发布会自动同步所有实例；其他实例需重新启动加载数据库中的配置。直接修改数据库也不会立即更新这些域的进程内快照。
+
+## SSE 连接限制
+
+`sse` 域的 `per_session` 限制单个已认证登录会话在同一服务实例上的活动连接数，`per_instance` 限制该实例的活动连接总数。同一会话的标签页共用额度，独立登录分别计数。两项均为 1–4096 的整数，每会话上限不能超过每实例总上限。首次初始化使用 15 和 512。旧配置中的 `per_user` 值作为会话上限读取，下次保存时写入 `per_session`。超限的新连接返回 HTTP 429，原有连接会继续使用。
+
+Web 发布所在实例立即使用新值。CLI 与 Web 共用同一文档、修订历史和审计，运行中的实例通常在 5 秒内读取 CLI 或其他实例发布的值。
+
+```bash
+network_mapping_server --config ./config.toml sse show
+network_mapping_server --config ./config.toml sse set --per-session 24 --per-instance 768
+network_mapping_server --config-source env sse set --per-session 24
+```
+
+`sse set` 至少指定一个上限，可选传入 `--change-reason`。省略的字段保留当前值。
 
 ## 登录保护配置
 

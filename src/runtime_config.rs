@@ -76,6 +76,7 @@ impl<T: Clone> RuntimeConfig<T> {
 #[derive(Clone)]
 pub struct RuntimeSettings {
     pub limits: RuntimeConfig<crate::limits::Limits>,
+    pub(crate) sse: RuntimeConfig<crate::sse_settings::SseLimits>,
     pub statistics_cache: RuntimeConfig<crate::statistics::CacheConfig>,
     pub general: RuntimeConfig<crate::system_time::GeneralSettings>,
     pub requests: RuntimeConfig<RequestsConfig>,
@@ -195,6 +196,7 @@ impl RuntimeSettings {
         crate::system_time::apply(loaded.value, loaded.revision);
         Ok(Self {
             limits: crate::limits::initialize(pool).await?,
+            sse: crate::sse_settings::initialize(pool).await?,
             statistics_cache: load_namespace(
                 pool,
                 crate::statistics::NAMESPACE,

@@ -146,6 +146,16 @@ async fn refresh(pool: &Pool) -> Result<()> {
     let row = connection.query_one("SELECT v.revision,v.sha256 FROM product_rule_library l JOIN product_rule_version v ON v.revision=l.active_revision WHERE l.singleton", &[]).await?;
     let revision: i32 = row.get("revision");
     let sha: String = row.get("sha256");
+    ensure_loaded(&connection, revision, &sha).await
+}
+
+// Querying a committed publication must not depend on the background refresh timer.
+// Unchanged stamps keep the lightweight path; only a missing local version reads the package.
+async fn ensure_loaded(
+    connection: &deadpool_postgres::Client,
+    revision: i32,
+    sha: &str,
+) -> Result<()> {
     let active = rules::active();
     if active.stamp.revision != revision as u32 || active.stamp.sha256 != sha {
         let row = connection
@@ -155,7 +165,6 @@ async fn refresh(pool: &Pool) -> Result<()> {
             )
             .await?;
         let text: String = row.get("document");
-        drop(connection);
         let compiled = rules::RuleSet::compile(text.as_bytes()).map_err(invalid)?;
         if compiled.stamp.revision != revision as u32 || compiled.stamp.sha256 != sha {
             return Err(internal("published rule stamp mismatch"));
@@ -193,6 +202,7 @@ async fn status(pool: &Pool) -> Result<Value> {
     let connection = pool.get().await?;
     let row = connection.query_one("SELECT l.*,v.document,v.sha256,v.apply_mode FROM product_rule_library l JOIN product_rule_version v ON v.revision=l.active_revision WHERE l.singleton", &[]).await?;
     let revision: i32 = row.get("active_revision");
+    ensure_loaded(&connection, revision, row.get("sha256")).await?;
     let published: String = row.get("document");
     let draft: String = row.get("draft");
     let versions = connection.query("SELECT revision,sha256,author,reason,apply_mode,created_at::TEXT AS created FROM product_rule_version ORDER BY revision DESC LIMIT 100", &[]).await?.iter().map(|r| json!({"revision":r.get::<_,i32>("revision"),"sha256":r.get::<_,String>("sha256"),"author":r.get::<_,String>("author"),"mode":r.get::<_,String>("apply_mode"),"reason":r.get::<_,String>("reason"),"created_at":r.get::<_,String>("created")})).collect::<Vec<_>>();
@@ -201,11 +211,12 @@ async fn status(pool: &Pool) -> Result<Value> {
         json!({"revision":revision,"sha256":row.get::<_,String>("sha256"),"generation":row.get::<_,i64>("generation"),"document":serde_json::from_str::<Value>(&published).map_err(internal)?,"draft":serde_json::from_str::<Value>(&draft).map_err(internal)?,"draft_author":row.get::<_,String>("draft_author"),"draft_reason":row.get::<_,String>("draft_reason"),"versions":versions,"loaded":super::ruleset_stamp(),"backfill":backfill,"mode":row.get::<_,String>("apply_mode")}),
     )
 }
-// Polling never fetches or deserializes rule documents or version history.
+// Progress responses omit documents and history; a newly published stamp is installed before returning.
 async fn progress_status(pool: &Pool) -> Result<Value> {
     let connection = pool.get().await?;
     let row=connection.query_one("SELECT l.active_revision,l.generation,v.sha256,v.apply_mode FROM product_rule_library l JOIN product_rule_version v ON v.revision=l.active_revision WHERE l.singleton",&[]).await?;
     let revision: i32 = row.get("active_revision");
+    ensure_loaded(&connection, revision, row.get("sha256")).await?;
     Ok(
         json!({"revision":revision,"generation":row.get::<_,i64>("generation"),"sha256":row.get::<_,String>("sha256"),"mode":row.get::<_,String>("apply_mode"),"loaded":super::ruleset_stamp(),"backfill":job_status(&connection,revision).await?}),
     )
@@ -882,6 +893,38 @@ mod tests {
             let latest = status(&pool).await.unwrap();
             assert_eq!(latest["backfill"]["mode"], mode.name());
             assert_eq!(latest["backfill"]["status"], "queued");
+        }
+        // Simulate another instance committing new-only publications without installing
+        // them in this process. Neither the two-second refresher nor backfill runs here.
+        for lightweight in [true, false] {
+            let old_stamp = super::super::ruleset_stamp();
+            let next = old_stamp.revision as i32 + 1;
+            let mut remote = initial["document"].clone();
+            remote["ruleset_revision"] = json!(next);
+            let (text, compiled) = document(remote.to_string().as_bytes()).unwrap();
+            let sha = compiled.stamp.sha256;
+            let mut connection = pool.get().await.unwrap();
+            let tx = connection.transaction().await.unwrap();
+            tx.execute("INSERT INTO product_rule_version(revision,document,sha256,author,reason,apply_mode) VALUES($1,$2,$3,'other-instance','remote publish','new_only')", &[&next,&text,&sha]).await.unwrap();
+            tx.execute("UPDATE product_rule_library SET active_revision=$1,draft=$2,generation=generation+1 WHERE singleton", &[&next,&text]).await.unwrap();
+            tx.commit().await.unwrap();
+            drop(connection);
+            assert_eq!(super::super::ruleset_stamp(), old_stamp);
+            let observed = if lightweight {
+                progress_status(&pool).await.unwrap()
+            } else {
+                status(&pool).await.unwrap()
+            };
+            assert_eq!(observed["revision"], next);
+            assert_eq!(observed["loaded"]["revision"], next);
+            assert_eq!(observed["loaded"]["sha256"], sha);
+            assert!(observed["backfill"].is_null());
+            if lightweight {
+                assert!(observed.get("document").is_none());
+                assert!(observed.get("draft").is_none());
+                assert!(observed.get("versions").is_none());
+                assert!(observed.to_string().len() < 1024);
+            }
         }
         pool.get()
             .await

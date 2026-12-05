@@ -3,7 +3,8 @@ use chrono::{DateTime, Duration, Utc};
 use deadpool_postgres::Pool;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use tokio_postgres::{Error, IsolationLevel};
 
 use crate::admin::UserBaseI;
 use crate::logs::write::{database_error_diagnostics, error_logs};
@@ -424,6 +425,64 @@ fn elasticsearch_sizes_from_json(
         .collect()
 }
 
+async fn resource_points(
+    client: &impl deadpool_postgres::GenericClient,
+    start: i64,
+    end: i64,
+    bucket: i64,
+) -> Result<Vec<ResourceHistoryPoint>, Error> {
+    let rows = client
+        .query(RESOURCE_HISTORY_SQL, &[&start, &end, &bucket])
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ResourceHistoryPoint {
+            timestamp_ms: row.get::<_, i64>("bucket_start") * 1_000,
+            sample_count: row.get("sample_count"),
+            cpu_avg: rounded(row.get("cpu_avg")),
+            cpu_max: rounded(row.get("cpu_max")),
+            ram_avg: rounded(row.get("ram_avg")),
+            ram_max: rounded(row.get("ram_max")),
+            swap_avg: rounded(row.get("swap_avg")),
+            swap_max: rounded(row.get("swap_max")),
+            disk_avg: rounded(row.get("disk_avg")),
+            disk_max: rounded(row.get("disk_max")),
+        })
+        .collect())
+}
+
+async fn database_points(
+    client: &impl deadpool_postgres::GenericClient,
+    start: i64,
+    end: i64,
+    bucket: i64,
+) -> Result<Vec<DatabaseHistoryPoint>, Error> {
+    let rows = client
+        .query(DATABASE_HISTORY_SQL, &[&start, &end, &bucket])
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let tables = table_sizes_from_json(row.get("tables"));
+            let elasticsearch_indices =
+                elasticsearch_sizes_from_json(row.get("elasticsearch_indices"));
+            DatabaseHistoryPoint {
+                timestamp_ms: row.get::<_, i64>("bucket_start") * 1_000,
+                sample_count: row.get("sample_count"),
+                database_size: row.get("database_size"),
+                connection_count: row.get("connection_count"),
+                tables,
+                elasticsearch_enabled: row.get("elasticsearch_enabled"),
+                elasticsearch_available: row.get("elasticsearch_available"),
+                elasticsearch_primary_size: row.get("elasticsearch_primary_size"),
+                elasticsearch_replica_size: row.get("elasticsearch_replica_size"),
+                elasticsearch_total_size: row.get("elasticsearch_total_size"),
+                elasticsearch_indices,
+            }
+        })
+        .collect())
+}
+
 #[get("/api/data/system-resource-history")]
 pub(crate) async fn get_system_resource_history(
     req: HttpRequest,
@@ -452,14 +511,8 @@ pub(crate) async fn get_system_resource_history(
             return HttpResponse::InternalServerError().finish();
         }
     };
-    let rows = match client
-        .query(
-            RESOURCE_HISTORY_SQL,
-            &[&start_seconds, &end_seconds, &bucket_seconds],
-        )
-        .await
-    {
-        Ok(value) => value,
+    let points = match resource_points(&client, start_seconds, end_seconds, bucket_seconds).await {
+        Ok(points) => points,
         Err(error_value) => {
             error_logs(
                 &req,
@@ -469,21 +522,6 @@ pub(crate) async fn get_system_resource_history(
             return HttpResponse::InternalServerError().finish();
         }
     };
-    let points: Vec<ResourceHistoryPoint> = rows
-        .into_iter()
-        .map(|row| ResourceHistoryPoint {
-            timestamp_ms: row.get::<_, i64>("bucket_start") * 1_000,
-            sample_count: row.get("sample_count"),
-            cpu_avg: rounded(row.get("cpu_avg")),
-            cpu_max: rounded(row.get("cpu_max")),
-            ram_avg: rounded(row.get("ram_avg")),
-            ram_max: rounded(row.get("ram_max")),
-            swap_avg: rounded(row.get("swap_avg")),
-            swap_max: rounded(row.get("swap_max")),
-            disk_avg: rounded(row.get("disk_avg")),
-            disk_max: rounded(row.get("disk_max")),
-        })
-        .collect();
     let point_count = points.len();
 
     HttpResponse::Ok().json(ResourceHistoryResponse {
@@ -529,14 +567,8 @@ pub(crate) async fn get_database_size_history(
     let start_seconds = normalized.start_at.timestamp();
     let end_seconds = normalized.end_at.timestamp();
     let bucket_seconds = normalized.granularity.seconds();
-    let rows = match client
-        .query(
-            DATABASE_HISTORY_SQL,
-            &[&start_seconds, &end_seconds, &bucket_seconds],
-        )
-        .await
-    {
-        Ok(value) => value,
+    let points = match database_points(&client, start_seconds, end_seconds, bucket_seconds).await {
+        Ok(points) => points,
         Err(error_value) => {
             error_logs(
                 &req,
@@ -546,31 +578,13 @@ pub(crate) async fn get_database_size_history(
             return HttpResponse::InternalServerError().finish();
         }
     };
-
-    let mut table_names = BTreeSet::new();
-    let mut elasticsearch_index_names = BTreeSet::new();
-    let points: Vec<DatabaseHistoryPoint> = rows
-        .into_iter()
-        .map(|row| {
-            let tables = table_sizes_from_json(row.get("tables"));
-            let elasticsearch_indices =
-                elasticsearch_sizes_from_json(row.get("elasticsearch_indices"));
-            table_names.extend(tables.keys().cloned());
-            elasticsearch_index_names.extend(elasticsearch_indices.keys().cloned());
-            DatabaseHistoryPoint {
-                timestamp_ms: row.get::<_, i64>("bucket_start") * 1_000,
-                sample_count: row.get("sample_count"),
-                database_size: row.get("database_size"),
-                connection_count: row.get("connection_count"),
-                tables,
-                elasticsearch_enabled: row.get("elasticsearch_enabled"),
-                elasticsearch_available: row.get("elasticsearch_available"),
-                elasticsearch_primary_size: row.get("elasticsearch_primary_size"),
-                elasticsearch_replica_size: row.get("elasticsearch_replica_size"),
-                elasticsearch_total_size: row.get("elasticsearch_total_size"),
-                elasticsearch_indices,
-            }
-        })
+    let table_names: BTreeSet<_> = points
+        .iter()
+        .flat_map(|point| point.tables.keys().cloned())
+        .collect();
+    let elasticsearch_index_names: BTreeSet<_> = points
+        .iter()
+        .flat_map(|point| point.elasticsearch_indices.keys().cloned())
         .collect();
     let point_count = points.len();
 
@@ -590,6 +604,208 @@ pub(crate) async fn get_database_size_history(
             point_count,
         },
     })
+}
+
+const MAX_PENDING_HISTORY_TIMESTAMPS: usize = 64;
+const MAX_HISTORY_QUERY_SPANS: usize = 8;
+const HISTORY_FRAME_BYTES: usize = 512 * 1024;
+
+pub(crate) struct LiveHistory {
+    duration: i64,
+    granularity: Granularity,
+    database: bool,
+    previous_end: Option<i64>,
+    changed_at: BTreeSet<i64>,
+}
+
+impl LiveHistory {
+    pub(crate) fn new(
+        range: &str,
+        granularity: Option<String>,
+        database: bool,
+    ) -> Result<Self, &'static str> {
+        let duration = match range {
+            "30m" => 1_800,
+            "1h" => 3_600,
+            "6h" => 21_600,
+            "24h" => 86_400,
+            "7d" => 604_800,
+            "30d" => 2_592_000,
+            _ => return Err("invalid rolling history range"),
+        };
+        let end = Utc::now();
+        let query = ResourceHistoryQuery {
+            start_at: Some(end - Duration::seconds(duration)),
+            end_at: Some(end),
+            granularity,
+        };
+        let normalized = if database {
+            normalize_database_query(&query)?
+        } else {
+            normalize_query(&query)?
+        };
+        Ok(Self {
+            duration,
+            granularity: normalized.granularity,
+            database,
+            previous_end: None,
+            changed_at: BTreeSet::new(),
+        })
+    }
+
+    pub(crate) fn resync(&mut self) {
+        self.previous_end = None;
+        self.changed_at.clear();
+    }
+
+    pub(crate) fn changed(&mut self, timestamps: Option<Vec<i64>>) {
+        let Some(previous_end) = self.previous_end else {
+            return;
+        };
+        if let Some(timestamps) = timestamps {
+            let start = previous_end - self.duration;
+            self.changed_at.extend(
+                timestamps
+                    .into_iter()
+                    .filter(|timestamp| *timestamp >= start),
+            );
+            if self.changed_at.len() <= MAX_PENDING_HISTORY_TIMESTAMPS {
+                return;
+            }
+        }
+        self.resync();
+    }
+
+    pub(crate) async fn frames(
+        &mut self,
+        pool: &Pool,
+        end: i64,
+    ) -> Result<VecDeque<web::Bytes>, Box<dyn std::error::Error>> {
+        let start = end - self.duration;
+        let bucket = self.granularity.seconds();
+        let (replace, spans) = self.query_spans(start, end, bucket);
+        let mut points = Vec::new();
+        if let [(from, to)] = spans.as_slice() {
+            let client = pool.get().await?;
+            self.append_points(&client, *from, *to, bucket, &mut points)
+                .await?;
+        } else if !spans.is_empty() {
+            let mut client = pool.get().await?;
+            let tx = client
+                .build_transaction()
+                .read_only(true)
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .start()
+                .await?;
+            for (from, to) in spans {
+                self.append_points(&tx, from, to, bucket, &mut points)
+                    .await?;
+            }
+            tx.commit().await?;
+        }
+        let first_bucket = floor_bucket(start, bucket);
+        let meta = ResourceHistoryMeta {
+            start_at: DateTime::from_timestamp(start, 0).ok_or("invalid history start")?,
+            end_at: DateTime::from_timestamp(end, 0).ok_or("invalid history end")?,
+            granularity: self.granularity.label(),
+            granularity_seconds: bucket,
+            timezone: crate::system_time::snapshot().document.timezone,
+            point_count: ((floor_bucket(end - 1, bucket) - first_bucket) / bucket + 1) as usize,
+        };
+        let frames = history_frames(&meta, first_bucket * 1_000, replace, points)?;
+        self.previous_end = Some(end);
+        self.changed_at.clear();
+        Ok(frames)
+    }
+
+    async fn append_points(
+        &self,
+        client: &impl deadpool_postgres::GenericClient,
+        from: i64,
+        to: i64,
+        bucket: i64,
+        points: &mut Vec<String>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.database {
+            for point in database_points(client, from, to, bucket).await? {
+                points.push(serde_json::to_string(&point)?);
+            }
+        } else {
+            for point in resource_points(client, from, to, bucket).await? {
+                points.push(serde_json::to_string(&point)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn query_spans(&self, start: i64, end: i64, bucket: i64) -> (bool, Vec<(i64, i64)>) {
+        let Some(previous_end) = self.previous_end.filter(|old| *old >= start && *old <= end)
+        else {
+            return (true, vec![(start, end)]);
+        };
+        let mut spans = Vec::new();
+        if end > previous_end {
+            // The oldest retained bucket can lose samples without leaving the window.
+            if start.rem_euclid(bucket) != 0 {
+                spans.push((start, (floor_bucket(start, bucket) + bucket).min(end)));
+            }
+            // Include the previous right-hand bucket, which may have been partial.
+            spans.push((floor_bucket(previous_end, bucket).max(start), end));
+        }
+        for timestamp in self.changed_at.range(start..end) {
+            let lower = floor_bucket(*timestamp, bucket);
+            spans.push((lower.max(start), (lower + bucket).min(end)));
+        }
+        spans.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::new();
+        for (from, to) in spans {
+            if let Some(last) = merged.last_mut().filter(|last| from <= last.1) {
+                last.1 = last.1.max(to);
+            } else {
+                merged.push((from, to));
+            }
+        }
+        if merged.len() > MAX_HISTORY_QUERY_SPANS || merged.as_slice() == [(start, end)] {
+            return (true, vec![(start, end)]);
+        }
+        (false, merged)
+    }
+}
+
+fn floor_bucket(timestamp: i64, bucket: i64) -> i64 {
+    timestamp.div_euclid(bucket) * bucket
+}
+
+fn history_frames(
+    meta: &ResourceHistoryMeta,
+    first_bucket_ms: i64,
+    replace: bool,
+    points: Vec<String>,
+) -> Result<VecDeque<web::Bytes>, &'static str> {
+    let meta = serde_json::to_string(meta).map_err(|_| "cannot serialize history metadata")?;
+    let mut frames = VecDeque::new();
+    let encode = |first, complete, batch| {
+        web::Bytes::from(format!(
+            "event: snapshot\ndata: {{\"first\":{first},\"complete\":{complete},\"replace\":{replace},\"first_bucket_ms\":{first_bucket_ms},\"meta\":{meta},\"points\":[{batch}]}}\n\n"
+        ))
+    };
+    let budget = HISTORY_FRAME_BYTES - meta.len() - 256;
+    let mut batch = String::new();
+    for point in points {
+        if point.len() > budget {
+            return Err("history point exceeds the SSE size limit");
+        }
+        if batch.len() + point.len() + 1 > budget {
+            frames.push_back(encode(frames.is_empty(), false, batch));
+            batch = String::new();
+        }
+        if !batch.is_empty() {
+            batch.push(',');
+        }
+        batch.push_str(&point);
+    }
+    frames.push_back(encode(frames.is_empty(), true, batch));
+    Ok(frames)
 }
 
 #[cfg(test)]

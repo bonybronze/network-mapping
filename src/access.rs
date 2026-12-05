@@ -266,6 +266,11 @@ impl Access {
 
     pub(crate) fn allows_route(&self, method: &Method, path: &str) -> bool {
         use Permission::*;
+        let path = if matches!(*method, Method::GET | Method::HEAD) {
+            crate::realtime::query_path(path).unwrap_or(path)
+        } else {
+            path
+        };
         if self.role == ADMIN {
             return true;
         }
@@ -526,6 +531,17 @@ pub(crate) async fn ensure_scan_authorized<C: GenericClient + Sync>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_streams_inherit_the_corresponding_read_policy() {
+        let reader = scoped(READ_ONLY, vec![Permission::ReadResults]);
+        let task = Uuid::new_v4();
+        assert!(reader.allows_route(&Method::GET, &format!("/api/task/{task}/events")));
+        assert!(!reader.allows_route(&Method::POST, &format!("/api/task/{task}/events")));
+        assert!(!reader.allows_route(&Method::GET, "/api/data-import/tasks/events"));
+        assert!(!reader.allows_route(&Method::GET, "/api/reports/events"));
+        assert!(!reader.allows_route(&Method::GET, "/api/task/invalid/events"));
+    }
 
     #[test]
     fn legacy_accounts_must_be_granted_explicit_permission_to_create_or_retry_scans() {

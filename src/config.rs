@@ -2912,6 +2912,11 @@ pub enum ServerCommand {
         #[command(subcommand)]
         command: crate::limits::LimitsCommand,
     },
+    /// 管理 SSE 连接上限（仅需 PostgreSQL）
+    Sse {
+        #[command(subcommand)]
+        command: crate::sse_settings::SseCommand,
+    },
     /// 本地情报管理（仅需 PostgreSQL，不启动 HTTP/Elasticsearch）
     Intel {
         #[command(subcommand)]
