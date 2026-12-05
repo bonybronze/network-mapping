@@ -174,7 +174,7 @@ pub async fn placement_preview(
         let cfg = routing::config(&client).await?;
         let mut nodes = routing::candidates(&client, &maxmind, &input.targets, family, &profile, &input.port, user.id, &resolvers, &required_services, &plan, &cfg).await?;
         if let Some(policy) = policy {
-            nodes.retain(|node| Uuid::parse_str(&node.scanner_id).is_ok_and(|id| policy.scanners.contains(&id)));
+            nodes.retain(|node| Uuid::parse_str(&node.scanner_id).is_ok_and(|id| policy.allows_scanner(&id)));
             // Shared-node load and historical measurements are operational data.
             let preferred = cfg.enabled.then(|| nodes.first().map(|n| n.scanner_id.clone())).flatten();
             return Ok(json!({"enabled":cfg.enabled,"target_geo":routing::target_geo(&input.targets,&maxmind),

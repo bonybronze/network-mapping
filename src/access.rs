@@ -19,6 +19,9 @@ pub(crate) const AUDITOR: i32 = 4;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Permission {
     ReadResults,
+    SearchAllData,
+    ReadAllAssets,
+    AccessAnalysis,
     CreateScan,
     CancelScan,
     RetryScan,
@@ -28,14 +31,37 @@ pub(crate) enum Permission {
 }
 
 impl Permission {
+    const ALL: [Self; 10] = [
+        Self::ReadResults,
+        Self::SearchAllData,
+        Self::ReadAllAssets,
+        Self::AccessAnalysis,
+        Self::CreateScan,
+        Self::CancelScan,
+        Self::RetryScan,
+        Self::ExportResults,
+        Self::ReadAudit,
+        Self::ExportAudit,
+    ];
+
     fn grantable_to(self, role: i32) -> bool {
         use Permission::*;
         match role {
             USER => matches!(
                 self,
-                ReadResults | CreateScan | CancelScan | RetryScan | ExportResults
+                ReadResults
+                    | SearchAllData
+                    | ReadAllAssets
+                    | AccessAnalysis
+                    | CreateScan
+                    | CancelScan
+                    | RetryScan
+                    | ExportResults
             ),
-            READ_ONLY => matches!(self, ReadResults | ExportResults),
+            READ_ONLY => matches!(
+                self,
+                ReadResults | SearchAllData | ReadAllAssets | AccessAnalysis | ExportResults
+            ),
             AUDITOR => matches!(self, ReadAudit | ExportAudit),
             _ => false,
         }
@@ -47,11 +73,13 @@ impl Permission {
 pub(crate) struct Policy {
     pub permissions: Vec<Permission>,
     pub expires_at: Option<DateTime<Utc>>,
+    // Target scope is unrestricted only when both target lists are empty.
     pub target_cidrs: Vec<IpNet>,
     pub domains: Vec<String>,
     pub scanners: Vec<Uuid>,
     pub profiles: Vec<String>,
     pub max_priority: u8,
+    // Zero disables the corresponding quota.
     pub max_targets: u32,
     pub max_ports: u16,
     pub port_ranges: Vec<String>,
@@ -61,6 +89,38 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    pub(crate) fn for_new_user(role: i32) -> Option<Self> {
+        if role == ADMIN {
+            return None;
+        }
+        Some(Self {
+            permissions: Permission::ALL
+                .into_iter()
+                .filter(|permission| {
+                    !matches!(
+                        permission,
+                        Permission::SearchAllData
+                            | Permission::ReadAllAssets
+                            | Permission::AccessAnalysis
+                    ) && permission.grantable_to(role)
+                })
+                .collect(),
+            max_priority: if role == USER { 4 } else { 0 },
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn allows_scanner(&self, id: &Uuid) -> bool {
+        self.scanners.is_empty() || self.scanners.contains(id)
+    }
+
+    pub(crate) fn allows_dispatch(&self, mode: &str, ids: &[Uuid]) -> bool {
+        if self.scanners.is_empty() {
+            return true;
+        }
+        mode == "selected" && !ids.is_empty() && ids.iter().all(|id| self.allows_scanner(id))
+    }
+
     fn normalize_profiles(&mut self) {
         for profile in &mut self.profiles {
             if let Some(canonical) = crate::scan_control::profiles::ip_profile_alias(profile) {
@@ -71,10 +131,10 @@ impl Policy {
         self.profiles.dedup();
     }
 
-    fn validate(&mut self, role: i32) -> Result<(), &'static str> {
+    pub(crate) fn validate(&mut self, role: i32) -> Result<(), &'static str> {
         use Permission::*;
         if !matches!(role, USER | READ_ONLY | AUDITOR)
-            || self.permissions.len() > 7
+            || self.permissions.len() > 10
             || self.permissions.iter().any(|p| !p.grantable_to(role))
         {
             return Err("角色或权限超出可授予范围");
@@ -117,20 +177,20 @@ impl Policy {
         }
         let scan = self.permissions.contains(&CreateScan);
         if scan
-            && (self.scanners.is_empty()
-                || self.profiles.is_empty()
-                || self.max_targets == 0
-                || self.max_targets > 65536
-                || self.max_ports == 0
-                || self.port_ranges.is_empty()
-                || !(1..=100).contains(&self.max_active_tasks)
-                || !(1..=10000).contains(&self.tasks_per_day)
-                || (self.target_cidrs.is_empty() && self.domains.is_empty()))
+            && (self.max_targets > 65536
+                || self.max_active_tasks > 100
+                || self.tasks_per_day > 10000)
         {
-            return Err("创建扫描需要指定节点、模式及目标范围");
+            return Err("扫描任务配额超出允许范围");
         }
         if self.permissions.contains(&RetryScan) && !scan {
             return Err("重试扫描需要创建扫描权限");
+        }
+        if self.permissions.contains(&SearchAllData) && !self.permissions.contains(&ReadResults) {
+            return Err("访问所有测绘数据需要读取结果权限");
+        }
+        if self.permissions.contains(&ReadAllAssets) && !self.permissions.contains(&ReadResults) {
+            return Err("访问所有资产详情需要读取结果权限");
         }
         if self.permissions.contains(&ExportResults) && !self.permissions.contains(&ReadResults) {
             return Err("导出结果需要读取结果权限");
@@ -138,8 +198,19 @@ impl Policy {
         if self.permissions.contains(&ExportAudit) && !self.permissions.contains(&ReadAudit) {
             return Err("导出审计需要读取审计权限");
         }
-        if self.permissions.contains(&ReadAudit) && self.audit_categories.is_empty() {
-            return Err("读取审计需要指定审计类别");
+        Ok(())
+    }
+
+    pub(crate) async fn validate_scanners<C: GenericClient + Sync>(
+        &self,
+        client: &C,
+    ) -> Result<(), UpdateError> {
+        if !self.scanners.is_empty() {
+            let ids: Vec<String> = self.scanners.iter().map(ToString::to_string).collect();
+            let found = client.query("SELECT scanner_id FROM scanner_info WHERE scanner_id=ANY($1) AND deleted_at IS NULL FOR SHARE", &[&ids]).await?;
+            if found.len() != ids.len() {
+                return Err(UpdateError::Invalid("授权节点不存在、已删除或重复"));
+            }
         }
         Ok(())
     }
@@ -167,9 +238,10 @@ impl Policy {
             .collect();
         let port_count = ports.split(',').try_fold(0_u32, |count, range| {
             let (start, end) = parse_port_range(range)?;
-            if !allowed
-                .iter()
-                .any(|(min, max)| *min <= start && end <= *max)
+            if !self.port_ranges.is_empty()
+                && !allowed
+                    .iter()
+                    .any(|(min, max)| *min <= start && end <= *max)
             {
                 return None;
             }
@@ -181,22 +253,24 @@ impl Policy {
                 net.contains(&mapped.network()) || mapped.contains(&net.network())
             }
             _ => false,
-        }) && count <= u128::from(self.max_targets)
-            && port_count.is_some_and(|count| count <= u32::from(self.max_ports))
+        }) && (self.max_targets == 0 || count <= u128::from(self.max_targets))
+            && port_count
+                .is_some_and(|count| self.max_ports == 0 || count <= u32::from(self.max_ports))
             && profile != "udp_passive"
             && priority <= self.max_priority
-            && self.profiles.iter().any(|p| p == profile)
-            && ips
-                .iter()
-                .all(|target| self.target_cidrs.iter().any(|scope| scope.contains(target)))
-            && domains.iter().all(|target| {
-                self.domains.iter().any(|scope| {
-                    target == scope
-                        || target
-                            .strip_suffix(scope)
-                            .is_some_and(|prefix| prefix.ends_with('.'))
-                })
-            })
+            && (self.profiles.is_empty() || self.profiles.iter().any(|p| p == profile))
+            && ((self.target_cidrs.is_empty() && self.domains.is_empty())
+                || (ips
+                    .iter()
+                    .all(|target| self.target_cidrs.iter().any(|scope| scope.contains(target)))
+                    && domains.iter().all(|target| {
+                        self.domains.iter().any(|scope| {
+                            target == scope
+                                || target
+                                    .strip_suffix(scope)
+                                    .is_some_and(|prefix| prefix.ends_with('.'))
+                        })
+                    })))
     }
 }
 
@@ -274,12 +348,30 @@ impl Access {
         if self.role == ADMIN {
             return true;
         }
+        if path == "/api/dashboard/overview" {
+            return false;
+        }
+        let read = matches!(*method, Method::GET | Method::HEAD);
+        if (read
+            && matches!(
+                path,
+                "/api/analysis/distribution"
+                    | "/api/analysis/discovery-heatmap"
+                    | "/api/analysis/statistics/catalog"
+            ))
+            || (*method == Method::POST
+                && matches!(
+                    path,
+                    "/api/analysis/statistics/query" | "/api/analysis/statistics/details"
+                ))
+        {
+            return self.allows(AccessAnalysis);
+        }
         if self.legacy_user() {
             return !(*method == Method::POST
                 && (matches!(path, "/api/task/create" | "/api/task/create-dns")
                     || resource_route(path, "/api/task/", "/retry")));
         }
-        let read = matches!(*method, Method::GET | Method::HEAD);
         if read
             && matches!(
                 path,
@@ -337,16 +429,13 @@ impl Access {
             if resource_route(path, "/api/task/", "/retry") {
                 return self.allows(RetryScan);
             }
-            return matches!(
-                path,
-                "/api/search/v2"
-                    | "/api/search/statistics"
-                    | "/api/analysis/statistics/query"
-                    | "/api/analysis/statistics/details"
-            ) && self.allows(ReadResults);
+            return matches!(path, "/api/search/v2" | "/api/search/statistics")
+                && self.allows(ReadResults);
         }
         read && ((path == "/api/scanner/list"
-            && (self.allows(ReadResults) || self.allows(CreateScan)))
+            && (self.allows(ReadResults)
+                || self.allows(CreateScan)
+                || self.allows(AccessAnalysis)))
             || (self.allows(ReadResults)
                 && (matches!(
                     path,
@@ -364,10 +453,6 @@ impl Access {
                         | "/api/search/service"
                         | "/api/search/banner"
                         | "/api/search/values"
-                        | "/api/dashboard/overview"
-                        | "/api/analysis/distribution"
-                        | "/api/analysis/discovery-heatmap"
-                        | "/api/analysis/statistics/catalog"
                 ) || resource_route(path, "/api/task/", "")
                     || resource_route(path, "/api/task/", "/dns-comparison"))))
     }
@@ -460,18 +545,7 @@ pub(crate) async fn update(
     }
     let id: i32 = row.get("id");
     let policy = serde_json::to_value(&update.policy)?;
-    if !update.policy.scanners.is_empty() {
-        let ids: Vec<String> = update
-            .policy
-            .scanners
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        let found = tx.query("SELECT scanner_id FROM scanner_info WHERE scanner_id=ANY($1) AND deleted_at IS NULL FOR SHARE", &[&ids]).await?;
-        if found.len() != ids.len() {
-            return Err(UpdateError::Invalid("授权节点不存在、已删除或重复"));
-        }
-    }
+    update.policy.validate_scanners(&tx).await?;
     let after = Access::from_row(&tx.query_one(
         "UPDATE users SET role=$2, access_policy=$3, access_version=access_version+1, update_at=NOW()
          WHERE id=$1 RETURNING role, access_version, access_policy",
@@ -501,6 +575,15 @@ pub(crate) async fn ensure_scan_authorized<C: GenericClient + Sync>(
     owner: i32,
     version: Option<i64>,
 ) -> Result<(), UpdateError> {
+    ensure_scan_batch_authorized(client, owner, version, 1).await
+}
+
+pub(crate) async fn ensure_scan_batch_authorized<C: GenericClient + Sync>(
+    client: &C,
+    owner: i32,
+    version: Option<i64>,
+    task_count: i64,
+) -> Result<(), UpdateError> {
     let row = client.query_opt(
         "SELECT access_policy FROM users WHERE id=$1 AND deleted_at IS NULL AND disabled_at IS NULL
          AND (role=0 AND $2::BIGINT IS NULL OR NOT limit_login AND (
@@ -512,6 +595,9 @@ pub(crate) async fn ensure_scan_authorized<C: GenericClient + Sync>(
     ).await?.ok_or(UpdateError::Forbidden)?;
     if let Some(value) = row.get::<_, Option<Value>>("access_policy") {
         let policy: Policy = serde_json::from_value(value)?;
+        if policy.max_active_tasks == 0 && policy.tasks_per_day == 0 {
+            return Ok(());
+        }
         let usage = client.query_one(
             "SELECT COUNT(*) FILTER (WHERE task_status IN ('pending','running')) AS active,
                 COUNT(*) FILTER (WHERE task_create_time >= (EXTRACT(EPOCH FROM NOW()-INTERVAL '24 hours')*1000)::BIGINT) AS daily
@@ -519,8 +605,12 @@ pub(crate) async fn ensure_scan_authorized<C: GenericClient + Sync>(
                 OR task_create_time >= (EXTRACT(EPOCH FROM NOW()-INTERVAL '24 hours')*1000)::BIGINT)",
             &[&owner],
         ).await?;
-        if usage.get::<_, i64>("active") >= i64::from(policy.max_active_tasks)
-            || usage.get::<_, i64>("daily") >= i64::from(policy.tasks_per_day)
+        if (policy.max_active_tasks > 0
+            && usage.get::<_, i64>("active").saturating_add(task_count)
+                > i64::from(policy.max_active_tasks))
+            || (policy.tasks_per_day > 0
+                && usage.get::<_, i64>("daily").saturating_add(task_count)
+                    > i64::from(policy.tasks_per_day))
         {
             return Err(UpdateError::Quota);
         }
@@ -531,6 +621,150 @@ pub(crate) async fn ensure_scan_authorized<C: GenericClient + Sync>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_users_receive_all_role_permissions_with_no_scan_limits() {
+        use Permission::*;
+        assert!(Policy::for_new_user(ADMIN).is_none());
+        for (role, expected) in [
+            (
+                USER,
+                vec![
+                    ReadResults,
+                    CreateScan,
+                    CancelScan,
+                    RetryScan,
+                    ExportResults,
+                ],
+            ),
+            (READ_ONLY, vec![ReadResults, ExportResults]),
+            (AUDITOR, vec![ReadAudit, ExportAudit]),
+        ] {
+            let mut policy = Policy::for_new_user(role).unwrap();
+            policy.validate(role).unwrap();
+            assert_eq!(policy.permissions, expected);
+            if role == USER {
+                assert!(policy.allows_dispatch("automatic", &[]));
+                assert!(policy.allows_dispatch("selected", &[Uuid::new_v4()]));
+                assert!(policy.allows_targets(
+                    &["192.0.2.0/24".parse().unwrap()],
+                    &[],
+                    "port_only",
+                    4,
+                    "1-65535"
+                ));
+                assert!(policy.allows_targets(
+                    &[],
+                    &["example.org".into()],
+                    "dns_records",
+                    4,
+                    "53"
+                ));
+                assert!(!policy.allows_targets(&[], &[], "port_only", 4, "0"));
+                assert_eq!((policy.max_active_tasks, policy.tasks_per_day), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn analysis_permission_only_opens_analysis_and_scoped_scanner_list() {
+        let routes = [
+            (Method::GET, "/api/analysis/distribution"),
+            (Method::GET, "/api/analysis/discovery-heatmap"),
+            (Method::GET, "/api/analysis/statistics/catalog"),
+            (Method::POST, "/api/analysis/statistics/query"),
+            (Method::POST, "/api/analysis/statistics/details"),
+        ];
+        for role in [USER, READ_ONLY] {
+            let analyst = scoped(role, vec![Permission::AccessAnalysis]);
+            let reader = scoped(role, vec![Permission::ReadResults]);
+            let mut policy = Policy {
+                permissions: vec![Permission::AccessAnalysis],
+                ..Policy::default()
+            };
+            assert!(policy.validate(role).is_ok());
+            for (method, path) in &routes {
+                assert!(analyst.allows_route(method, path));
+                assert!(!reader.allows_route(method, path));
+            }
+            assert!(analyst.allows_route(&Method::GET, "/api/scanner/list"));
+            for (method, path) in [
+                (Method::POST, "/api/search/v2"),
+                (Method::GET, "/api/task/all"),
+                (Method::POST, "/api/task/create"),
+                (Method::GET, "/api/dashboard/overview"),
+                (Method::GET, "/api/analysis/statistics/cache"),
+            ] {
+                assert!(!analyst.allows_route(&method, path));
+            }
+        }
+        let legacy = Access {
+            role: USER,
+            version: 0,
+            policy: None,
+        };
+        for (method, path) in &routes {
+            assert!(!legacy.allows_route(method, path));
+        }
+        assert!(
+            !scoped(AUDITOR, vec![Permission::AccessAnalysis]).allows(Permission::AccessAnalysis)
+        );
+    }
+
+    #[test]
+    fn global_asset_detail_grant_is_independent_and_requires_results_access() {
+        use Permission::*;
+        for role in [USER, READ_ONLY] {
+            let mut policy = Policy {
+                permissions: vec![ReadAllAssets],
+                ..Policy::default()
+            };
+            assert!(policy.validate(role).is_err());
+            policy.permissions.push(ReadResults);
+            assert!(policy.validate(role).is_ok());
+            let access = scoped(role, policy.permissions);
+            assert!(access.allows(ReadAllAssets));
+            assert!(!access.allows(SearchAllData));
+            assert!(!access.allows(ExportResults));
+            assert!(!access.allows_route(&Method::POST, "/api/task/create"));
+        }
+        assert!(!scoped(AUDITOR, vec![ReadAllAssets]).allows(ReadAllAssets));
+    }
+
+    #[test]
+    fn global_search_requires_explicit_grant_and_read_permission() {
+        use Permission::*;
+        for role in [USER, READ_ONLY] {
+            let mut policy = Policy {
+                permissions: vec![SearchAllData],
+                ..Policy::default()
+            };
+            assert!(policy.validate(role).is_err());
+            policy.permissions.push(ReadResults);
+            assert!(policy.validate(role).is_ok());
+            assert!(scoped(role, policy.permissions).allows(SearchAllData));
+            assert!(!scoped(role, vec![ReadResults]).allows(SearchAllData));
+        }
+        assert!(!scoped(AUDITOR, vec![SearchAllData]).allows(SearchAllData));
+    }
+
+    #[test]
+    fn dashboard_is_admin_only_including_legacy_users() {
+        let legacy = Access {
+            role: USER,
+            version: 0,
+            policy: None,
+        };
+        for access in [
+            legacy,
+            scoped(USER, vec![Permission::ReadResults]),
+            scoped(READ_ONLY, vec![Permission::ReadResults]),
+            scoped(AUDITOR, vec![Permission::ReadAudit]),
+        ] {
+            assert!(!access.allows_route(&Method::GET, "/api/dashboard/overview"));
+        }
+        assert!(scoped(ADMIN, vec![]).allows_route(&Method::GET, "/api/dashboard/overview"));
+    }
 
     #[test]
     fn resource_streams_inherit_the_corresponding_read_policy() {
@@ -783,6 +1017,27 @@ mod tests {
             .unwrap();
         let existing = load(&client, Target::Id(2)).await.unwrap();
         assert_eq!(existing.policy.unwrap().profiles, ["port_only"]);
+        ensure_scan_batch_authorized(&client, 2, Some(grant.version), 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            ensure_scan_batch_authorized(&client, 2, Some(grant.version), 2).await,
+            Err(UpdateError::Quota)
+        ));
+        let default_policy = serde_json::to_value(Policy::for_new_user(USER).unwrap()).unwrap();
+        client.execute(
+            "INSERT INTO users(id,username,password,role,access_policy) VALUES (4,'new-owner','unused',2,$1)",
+            &[&default_policy],
+        ).await.unwrap();
+        ensure_scan_authorized(&client, 4, Some(0)).await.unwrap();
+        let default_task_id = Uuid::now_v7().to_string();
+        client.execute("INSERT INTO scan_task(user_id,task_id,task_initiator,task_target,user_access_version) VALUES(4,$1,'new-owner',ARRAY['192.0.2.1'::INET],0)", &[&default_task_id]).await.unwrap();
+        let foreign_scanner = Uuid::now_v7().to_string();
+        client.execute("INSERT INTO scanner_info(scanner_id,name,create_user,is_enable,dispatch_scope,dispatch_owner_id) VALUES($1,'private',1,true,'dedicated',2)", &[&foreign_scanner]).await.unwrap();
+        for (candidate, allowed) in [(scanner.to_string(), true), (foreign_scanner, false)] {
+            let eligible: bool = client.query_one("SELECT api_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$2) FROM scan_task t WHERE task_id=$1", &[&default_task_id, &candidate]).await.unwrap().get(0);
+            assert_eq!(eligible, allowed);
+        }
         let task_id = Uuid::now_v7().to_string();
         client.execute("INSERT INTO scan_task(user_id,task_id,task_initiator,task_target,user_access_version) VALUES(2,$1,'owner',ARRAY['192.0.2.1'::INET],$2)", &[&task_id, &grant.version]).await.unwrap();
         for (candidate, allowed) in [(scanner, true), (Uuid::now_v7(), false)] {
@@ -816,14 +1071,58 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(pool.clone()))
+                .app_data(web::Data::new(crate::config::PasswordHashConfig {
+                    m: 1,
+                    t: 1,
+                    p: 1,
+                }))
                 .wrap(CsrfMiddleware)
                 .wrap(AuthMiddleware)
                 .wrap(crate::api_response::ApiErrorMiddleware)
                 .service(handlers::access::current)
+                .service(handlers::admin_user::create_user)
                 .service(handlers::access::verify)
                 .service(handlers::access::put_user_access),
         )
         .await;
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute("SELECT setval(pg_get_serial_sequence('users', 'id'), (SELECT MAX(id) FROM users));")
+            .await
+            .unwrap();
+        let create_request = |username, policy| {
+            test::TestRequest::post()
+                .uri("/api/admin/users")
+                .cookie(Cookie::new("session", "admin-session"))
+                .insert_header(("X-CSRF-Token", "test-csrf"))
+                .set_json(json!({
+                    "username": username,
+                    "password": "initial-password",
+                    "role": READ_ONLY,
+                    "policy": policy
+                }))
+                .to_request()
+        };
+        let rejected = test::call_service(
+            &app,
+            create_request("wizard-user", json!({"permissions": ["create_scan"]})),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let created = test::call_service(
+            &app,
+            create_request("wizard-user", json!({"permissions": ["read_results"]})),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = load(&client, Target::Username("wizard-user"))
+            .await
+            .unwrap();
+        assert_eq!(
+            created.policy.unwrap().permissions,
+            [Permission::ReadResults]
+        );
+        drop(client);
         let web_change = |session, csrf| {
             test::TestRequest::put()
             .uri("/api/admin/users/2/access")

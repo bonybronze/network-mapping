@@ -494,6 +494,9 @@ pub(crate) async fn dashboard_overview(
     pool: web::Data<Pool>,
     user: UserBaseI,
 ) -> impl Responder {
+    if user.role != crate::access::ADMIN {
+        return HttpResponse::Forbidden().finish();
+    }
     let connection = match pool.get().await {
         Ok(value) => value,
         Err(error) => {

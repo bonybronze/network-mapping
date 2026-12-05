@@ -284,7 +284,7 @@ pub(crate) async fn get_asset_favicon(
     {
         return bad_request("传输协议无效");
     }
-    let mut filters = current_scope_filters(&user);
+    let mut filters = current_scope_filters(&req, &user);
     filters.push(json!({"term": {"ip": ip}}));
     filters.push(json!({"term": {"port": i32::from(query.port)}}));
     if let Some(protocol) = &query.protocol {
@@ -369,8 +369,14 @@ pub(crate) async fn get_asset_favicon(
         .body(bytes)
 }
 
-fn current_scope_filters(user: &UserBaseI) -> Vec<Value> {
-    if user.role == 1 {
+fn can_read_all_assets(req: &HttpRequest, user: &UserBaseI) -> bool {
+    user.role == crate::access::ADMIN
+        || crate::access::Access::from_request(req)
+            .is_some_and(|access| access.allows(crate::access::Permission::ReadAllAssets))
+}
+
+fn current_scope_filters(req: &HttpRequest, user: &UserBaseI) -> Vec<Value> {
+    if can_read_all_assets(req, user) {
         vec![
             json!({"term": {"scope_type": "global"}}),
             json!({"term": {"scope_id": 0}}),
@@ -383,8 +389,8 @@ fn current_scope_filters(user: &UserBaseI) -> Vec<Value> {
     }
 }
 
-fn observation_access_filters(user: &UserBaseI) -> Vec<Value> {
-    if user.role == 1 {
+fn observation_access_filters(req: &HttpRequest, user: &UserBaseI) -> Vec<Value> {
+    if can_read_all_assets(req, user) {
         Vec::new()
     } else {
         vec![json!({"term": {"user_id": user.id}})]
@@ -451,7 +457,7 @@ async fn get_asset_summary_from_elasticsearch(
     ip: &str,
     user: &UserBaseI,
 ) -> HttpResponse {
-    let mut current_filters = current_scope_filters(user);
+    let mut current_filters = current_scope_filters(req, user);
     current_filters.push(json!({"term": {"ip": ip}}));
     let current = elasticsearch
         .scan_query(
@@ -459,7 +465,7 @@ async fn get_asset_summary_from_elasticsearch(
             &asset_summary_current_search_body(current_filters),
         )
         .await;
-    let mut observation_filters = observation_access_filters(user);
+    let mut observation_filters = observation_access_filters(req, user);
     observation_filters.push(json!({"term": {"ip_address": ip}}));
     let observations = elasticsearch
         .scan_query(
@@ -600,7 +606,7 @@ async fn get_asset_ports_from_elasticsearch(
     fingerprint: Option<&str>,
     user: &UserBaseI,
 ) -> HttpResponse {
-    let mut filters = current_scope_filters(user);
+    let mut filters = current_scope_filters(req, user);
     filters.push(json!({"term": {"ip": ip}}));
     if let Some(family) = fingerprint {
         filters.push(json!({"term": {"c2_fingerprint.matches.family": family}}));
@@ -808,7 +814,7 @@ async fn get_asset_history_from_elasticsearch(
     offset: i64,
     user: &UserBaseI,
 ) -> HttpResponse {
-    let mut filters = observation_access_filters(user);
+    let mut filters = observation_access_filters(req, user);
     filters.push(json!({"term": {"ip_address": ip}}));
     filters.push(json!({"term": {"port": port}}));
     if let Some(protocol) = protocol {
@@ -924,6 +930,71 @@ mod tests {
         asset_history_search_body, asset_summary_current_search_body, normalize_history_pagination,
         normalize_ip, normalize_port_pagination,
     };
+
+    #[test]
+    fn asset_scopes_require_the_independent_active_grant() {
+        use crate::access::{Access, Permission, Policy, READ_ONLY};
+        use actix_web::{HttpMessage, test::TestRequest};
+        let user = crate::admin::UserBaseI {
+            id: 42,
+            username: "reader".into(),
+            role: READ_ONLY,
+            email: None,
+            limit_login: false,
+            enable_2fa: false,
+        };
+        for (permissions, expired, global) in [
+            (vec![Permission::ReadResults], false, false),
+            (
+                vec![Permission::ReadResults, Permission::SearchAllData],
+                false,
+                false,
+            ),
+            (
+                vec![Permission::ReadResults, Permission::ReadAllAssets],
+                false,
+                true,
+            ),
+            (
+                vec![Permission::ReadResults, Permission::ReadAllAssets],
+                true,
+                false,
+            ),
+        ] {
+            let req = TestRequest::default().to_http_request();
+            let policy = Policy {
+                permissions,
+                expires_at: expired.then(|| chrono::Utc::now() - chrono::Duration::seconds(1)),
+                ..Policy::default()
+            };
+            req.extensions_mut().insert(Access {
+                role: READ_ONLY,
+                version: 1,
+                policy: Some(policy),
+            });
+            let current = super::current_scope_filters(&req, &user);
+            let history = super::observation_access_filters(&req, &user);
+            if global {
+                assert_eq!(
+                    current,
+                    vec![
+                        json!({"term": {"scope_type": "global"}}),
+                        json!({"term": {"scope_id": 0}})
+                    ]
+                );
+                assert!(history.is_empty());
+            } else {
+                assert_eq!(
+                    current,
+                    vec![
+                        json!({"term": {"scope_type": "user"}}),
+                        json!({"term": {"scope_id": 42}})
+                    ]
+                );
+                assert_eq!(history, vec![json!({"term": {"user_id": 42}})]);
+            }
+        }
+    }
 
     #[test]
     fn normalizes_asset_ip_addresses() {

@@ -102,7 +102,8 @@ fn audit_categories(
     let access = Access::from_request(req)
         .filter(|access| access.allows(permission))
         .ok_or(())?;
-    Ok(Some(access.policy.ok_or(())?.audit_categories))
+    let categories = access.policy.ok_or(())?.audit_categories;
+    Ok((!categories.is_empty()).then_some(categories))
 }
 
 fn audit_filter<'a>(
@@ -212,7 +213,7 @@ pub(crate) async fn list_audit_events(
     };
     let items: Vec<AuditEventResponse> = rows
         .into_iter()
-        .map(|row| event_from_row(row, categories.is_some()))
+        .map(|row| event_from_row(row, user.role != crate::access::ADMIN))
         .collect();
 
     let mut event = AuditEvent::user("audit", "audit.query", "success", &user);
@@ -275,8 +276,9 @@ pub(crate) async fn get_audit_event(
             return HttpResponse::InternalServerError().finish();
         }
     };
-    HttpResponse::Ok()
-        .json(json!({"success": true, "data": event_from_row(row, categories.is_some())}))
+    HttpResponse::Ok().json(
+        json!({"success": true, "data": event_from_row(row, user.role != crate::access::ADMIN)}),
+    )
 }
 
 fn csv_cell(value: &str) -> String {
@@ -332,7 +334,7 @@ pub(crate) async fn export_audit_events(
     let count = rows.len();
     let mut csv = String::from(AUDIT_EXPORT_HEADER);
     for row in rows {
-        let event = event_from_row(row, categories.is_some());
+        let event = event_from_row(row, user.role != crate::access::ADMIN);
         let values = [
             event.event_id.to_string(),
             event.occurred_at.to_rfc3339(),

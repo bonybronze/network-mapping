@@ -2284,13 +2284,9 @@ pub(crate) async fn create_task(
     let user_access_version = if let Some(access) = access.as_ref().filter(|a| a.role != 1) {
         if !access.allows(crate::access::Permission::CreateScan)
             || access.policy.as_ref().is_none_or(|policy| {
-                dispatch_mode != "selected"
-                    || create_data.scanner_ids.is_empty()
-                    || !crate::scan_control::target::check_port(&create_data.port)
-                    || !create_data
-                        .scanner_ids
-                        .iter()
-                        .all(|id| policy.scanners.contains(id))
+                !policy.allows_dispatch(&dispatch_mode, &create_data.scanner_ids)
+                    || (!create_data.port.is_empty()
+                        && !crate::scan_control::target::check_port(&create_data.port))
                     || !policy.allows_targets(
                         &task_info.ip,
                         &[],
@@ -2532,12 +2528,7 @@ async fn create_dns_task(
     let user_access_version = if let Some(access) = access.as_ref().filter(|a| a.role != 1) {
         if !access.allows(crate::access::Permission::CreateScan)
             || access.policy.as_ref().is_none_or(|policy| {
-                dispatch_mode != "selected"
-                    || input.scanner_ids.is_empty()
-                    || !input
-                        .scanner_ids
-                        .iter()
-                        .all(|id| policy.scanners.contains(id))
+                !policy.allows_dispatch(&dispatch_mode, &input.scanner_ids)
                     || requires_explicit_resolvers
                     || resolved_scan.follow_up_profile.is_some()
                     || !policy.allows_targets(

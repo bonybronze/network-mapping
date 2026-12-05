@@ -406,17 +406,28 @@ mod tests {
         )
         .await;
 
-        let request = actix_test::TestRequest::get().uri("/audit").to_request();
-        let response = actix_test::call_service(&app, request).await;
-
-        assert_eq!(response.status(), StatusCode::FOUND);
-        assert_eq!(
-            response
+        for path in [
+            "/audit",
+            "/task?page=2&status=done",
+            "/search.html?q=service%3Ahttps",
+        ] {
+            let request = actix_test::TestRequest::get().uri(path).to_request();
+            let response = actix_test::call_service(&app, request).await;
+            assert_eq!(response.status(), StatusCode::FOUND);
+            let location = response
                 .headers()
                 .get("location")
-                .and_then(|value| value.to_str().ok()),
-            Some("/login")
-        );
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let target = location.strip_prefix("/login?redirect=").unwrap();
+            assert_eq!(
+                percent_encoding::percent_decode_str(target)
+                    .decode_utf8()
+                    .unwrap(),
+                path
+            );
+        }
     }
 
     #[actix_web::test]

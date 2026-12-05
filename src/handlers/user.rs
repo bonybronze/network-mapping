@@ -1122,6 +1122,11 @@ async fn get_scanners_h(
                     access.as_ref().is_some_and(|access| {
                         access.legacy_user() || access.policy.as_ref().is_some_and(|p| {
                             Uuid::parse_str(&scanner.scanner_id).is_ok_and(|id| p.scanners.contains(&id))
+                                || (access.allows(crate::access::Permission::CreateScan)
+                                    && p.scanners.is_empty()
+                                    && (scanner.dispatch_scope == "shared"
+                                        || (scanner.dispatch_scope == "dedicated"
+                                            && scanner.dispatch_owner_id == Some(user.id))))
                         })
                     })
                 }).map(|scanner| json!({

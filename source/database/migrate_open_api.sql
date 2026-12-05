@@ -266,7 +266,7 @@ LANGUAGE SQL STABLE AS $function$
     ) AND (task.user_access_version IS NULL OR EXISTS (
         SELECT 1 FROM users owner WHERE owner.id=task.user_id
           AND owner.access_version=task.user_access_version
-          AND owner.access_policy->'scanners' ? scanner
+          AND (owner.access_policy->'scanners' = '[]'::JSONB OR owner.access_policy->'scanners' ? scanner)
     ));
 $function$;
 

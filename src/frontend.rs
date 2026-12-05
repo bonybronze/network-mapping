@@ -21,6 +21,7 @@ const SPA_ROUTES: &[&str] = &[
     "/analysis/statistics",
     "/analysis/performance",
     "/admin/users",
+    "/admin/users/create",
     "/admin/tags",
     "/admin/intel",
     "/llm",
@@ -653,9 +654,13 @@ mod tests {
 
         for path in [
             "/reports",
+            "/reports?page=2&status=ready",
             "/reports/019c0000-0000-4000-8000-000000000001",
             "/analysis/statistics",
             "/setting/runtime",
+            "/asset?ip=192.0.2.1",
+            "/asset.html?ip=192.0.2.1",
+            "/search.html?q=service%3Ahttps",
         ] {
             for method in [actix_web::http::Method::GET, actix_web::http::Method::HEAD] {
                 let request = actix_test::TestRequest::default()
@@ -665,7 +670,20 @@ mod tests {
                     .to_request();
                 let response = actix_test::call_service(&app, request).await;
                 assert_eq!(response.status(), StatusCode::FOUND, "{method} {path}");
-                assert_eq!(response.headers().get("Location").unwrap(), "/login");
+                let location = response
+                    .headers()
+                    .get("Location")
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                let target = location.strip_prefix("/login?redirect=").unwrap();
+                assert_eq!(
+                    percent_encoding::percent_decode_str(target)
+                        .decode_utf8()
+                        .unwrap(),
+                    path,
+                    "{method} {path}"
+                );
             }
         }
         fs::remove_dir_all(directory).expect("remove frontend fixture");

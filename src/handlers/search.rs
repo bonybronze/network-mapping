@@ -13,6 +13,16 @@ use crate::elasticsearch::{
 use crate::handlers::search_dsl::{ElasticsearchCompilation, parse_and_compile_elasticsearch};
 use crate::handlers::tags::AssetTag;
 
+fn search_scope_role(req: &HttpRequest, user: &UserBaseI) -> i32 {
+    if crate::access::Access::from_request(req)
+        .is_some_and(|access| access.allows(crate::access::Permission::SearchAllData))
+    {
+        crate::access::ADMIN
+    } else {
+        user.role
+    }
+}
+
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 100;
 const MAX_RESULT_WINDOW: i64 = 10_000;
@@ -214,12 +224,13 @@ pub async fn elasticsearch_status(
 
 #[get("/api/search/values")]
 pub(crate) async fn search_values(
+    req: HttpRequest,
     elasticsearch: web::Data<ElasticsearchService>,
     query: web::Query<SearchValuesQuery>,
     user: UserBaseI,
 ) -> impl Responder {
     let values = elasticsearch
-        .suggest_search_values(user.role, user.id, query.field)
+        .suggest_search_values(search_scope_role(&req, &user), user.id, query.field)
         .await;
     HttpResponse::Ok()
         .insert_header(("Cache-Control", "private, no-store"))
@@ -257,6 +268,7 @@ pub async fn search_v2(
         pool.get_ref(),
         elasticsearch.get_ref(),
         &user,
+        search_scope_role(&req, &user),
         "advanced",
         query.to_owned(),
         filter,
@@ -302,6 +314,7 @@ fn compile_search_filter(query: &str) -> Result<serde_json::Value, HttpResponse>
 
 #[post("/api/search/statistics")]
 pub(crate) async fn search_statistics(
+    req: HttpRequest,
     elasticsearch: web::Data<ElasticsearchService>,
     payload: web::Json<SearchStatisticsRequest>,
     user: UserBaseI,
@@ -314,7 +327,12 @@ pub(crate) async fn search_statistics(
     };
     let es_started = std::time::Instant::now();
     match elasticsearch
-        .search_statistics(user.role, user.id, filter, payload.group_by)
+        .search_statistics(
+            search_scope_role(&req, &user),
+            user.id,
+            filter,
+            payload.group_by,
+        )
         .await
     {
         Ok((statistics, es_took_ms)) => HttpResponse::Ok()
@@ -358,6 +376,7 @@ async fn respond_search_elasticsearch(
     pool: &Pool,
     elasticsearch: &ElasticsearchService,
     user: &UserBaseI,
+    scope_role: i32,
     query_type: &'static str,
     query: String,
     filter: serde_json::Value,
@@ -387,7 +406,7 @@ async fn respond_search_elasticsearch(
     };
     let es_started = std::time::Instant::now();
     match elasticsearch
-        .search(user.role, user.id, filter, limit, offset, sort)
+        .search(scope_role, user.id, filter, limit, offset, sort)
         .await
     {
         Ok(page) => {
@@ -740,6 +759,7 @@ fn merge_federation_items(
 
 #[get("/api/search/ip")]
 pub async fn search_ip(
+    req: HttpRequest,
     pool: web::Data<Pool>,
     elasticsearch: web::Data<ElasticsearchService>,
     federation: web::Data<crate::federation::search::FederationService>,
@@ -763,6 +783,7 @@ pub async fn search_ip(
         pool.get_ref(),
         elasticsearch.get_ref(),
         &user,
+        search_scope_role(&req, &user),
         "ip",
         q.to_owned(),
         serde_json::json!({"term": {"ip": q}}),
@@ -777,6 +798,7 @@ pub async fn search_ip(
 
 #[get("/api/search/network")]
 pub async fn search_network(
+    req: HttpRequest,
     pool: web::Data<Pool>,
     elasticsearch: web::Data<ElasticsearchService>,
     federation: web::Data<crate::federation::search::FederationService>,
@@ -801,6 +823,7 @@ pub async fn search_network(
         pool.get_ref(),
         elasticsearch.get_ref(),
         &user,
+        search_scope_role(&req, &user),
         "network",
         q.to_owned(),
         serde_json::json!({"term": {"ip": normalized_cidr}}),
@@ -1061,6 +1084,7 @@ mod tests {
 
 #[get("/api/search/port")]
 pub async fn search_port(
+    req: HttpRequest,
     pool: web::Data<Pool>,
     elasticsearch: web::Data<ElasticsearchService>,
     federation: web::Data<crate::federation::search::FederationService>,
@@ -1084,6 +1108,7 @@ pub async fn search_port(
         pool.get_ref(),
         elasticsearch.get_ref(),
         &user,
+        search_scope_role(&req, &user),
         "port",
         port.to_string(),
         serde_json::json!({"term": {"port": port}}),
@@ -1098,6 +1123,7 @@ pub async fn search_port(
 
 #[get("/api/search/service")]
 pub async fn search_service(
+    req: HttpRequest,
     pool: web::Data<Pool>,
     elasticsearch: web::Data<ElasticsearchService>,
     federation: web::Data<crate::federation::search::FederationService>,
@@ -1122,7 +1148,7 @@ pub async fn search_service(
         .replace('*', "\\*")
         .replace('?', "\\?");
     return respond_search_elasticsearch(
-            pool.get_ref(), elasticsearch.get_ref(), &user, "service", q.to_owned(),
+            pool.get_ref(), elasticsearch.get_ref(), &user, search_scope_role(&req, &user), "service", q.to_owned(),
             serde_json::json!({"wildcard": {"service": {"value": format!("*{escaped}*"), "case_insensitive": true}}}),
             (limit, offset), sort,
             None,
@@ -1133,6 +1159,7 @@ pub async fn search_service(
 
 #[get("/api/search/banner")]
 pub async fn search_banner(
+    req: HttpRequest,
     pool: web::Data<Pool>,
     elasticsearch: web::Data<ElasticsearchService>,
     federation: web::Data<crate::federation::search::FederationService>,
@@ -1157,7 +1184,7 @@ pub async fn search_banner(
         .replace('*', "\\*")
         .replace('?', "\\?");
     return respond_search_elasticsearch(
-            pool.get_ref(), elasticsearch.get_ref(), &user, "banner", q.to_owned(),
+            pool.get_ref(), elasticsearch.get_ref(), &user, search_scope_role(&req, &user), "banner", q.to_owned(),
             serde_json::json!({"wildcard": {"banner": {"value": format!("*{escaped}*"), "case_insensitive": true}}}),
             (limit, offset), sort,
             None,

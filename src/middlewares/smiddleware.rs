@@ -60,8 +60,14 @@ pub struct AuthMiddlewareService<S> {
 
 fn unauthorized_response(req: &actix_web::HttpRequest, frontend_page: bool) -> HttpResponse {
     if frontend_page {
+        let target = req
+            .uri()
+            .path_and_query()
+            .map_or("/", |value| value.as_str());
+        let redirect =
+            percent_encoding::utf8_percent_encode(target, percent_encoding::NON_ALPHANUMERIC);
         HttpResponse::Found()
-            .insert_header((header::LOCATION, "/login"))
+            .insert_header((header::LOCATION, format!("/login?redirect={redirect}")))
             .finish()
     } else {
         error_response(

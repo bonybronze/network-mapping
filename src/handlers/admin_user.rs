@@ -8,6 +8,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tracing::error;
 
+use crate::access::{Policy, UpdateError};
 use crate::admin::UserBaseI;
 use crate::audit::{AuditContext, AuditEvent, write as write_audit};
 use crate::client_ip::display_ip;
@@ -73,6 +74,7 @@ pub struct CreateUserRequest {
     email: Option<String>,
     password: String,
     role: i32,
+    policy: Option<Policy>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -390,6 +392,18 @@ pub async fn create_user(
         Ok(value) => value,
         Err(value) => return error_response("CreateManagedUserValidationError", value),
     };
+    let mut policy = body
+        .policy
+        .clone()
+        .or_else(|| Policy::for_new_user(body.role));
+    if let Some(policy) = &mut policy
+        && let Err(message) = policy.validate(body.role)
+    {
+        return error_response(
+            "CreateManagedUserPolicyError",
+            ManagementError::BadRequest(message),
+        );
+    }
     let password_hash =
         match generate_hash_password(&body.password, password_config.get_ref().clone()) {
             Ok(value) => value,
@@ -413,11 +427,30 @@ pub async fn create_user(
         Ok(value) => value,
         Err(error_value) => return error_response("CreateManagedUserTxError", error_value.into()),
     };
+    if let Some(policy) = &policy
+        && let Err(error) = policy.validate_scanners(&transaction).await
+    {
+        let error = match error {
+            UpdateError::Invalid(message) => ManagementError::BadRequest(message),
+            UpdateError::Database(error) => ManagementError::Database(error),
+            error => ManagementError::Other(error.to_string()),
+        };
+        return error_response("CreateManagedUserScannersError", error);
+    }
+    let policy = match serde_json::to_value(policy) {
+        Ok(value) => value,
+        Err(error) => {
+            return error_response(
+                "CreateManagedUserPolicyError",
+                ManagementError::Other(error.to_string()),
+            );
+        }
+    };
     let inserted = transaction
         .query_one(
             "INSERT INTO users (username, password, role, email, limit_login, login_error_count, access_policy) \
-             VALUES ($1, $2, $3, $4, FALSE, 0, '{}'::JSONB) RETURNING id;",
-            &[&username, &password_hash, &body.role, &email],
+             VALUES ($1, $2, $3, $4, FALSE, 0, $5) RETURNING id;",
+            &[&username, &password_hash, &body.role, &email, &policy],
         )
         .await;
     let user_id = match inserted {
@@ -433,7 +466,8 @@ pub async fn create_user(
     let mut event = AuditEvent::user("user_security", "user.create", "success", &user)
         .resource("user", user_id.to_string());
     event.response_status = Some(201);
-    event.changes = Some(json!({"username": username, "email": email, "role": body.role}));
+    event.changes =
+        Some(json!({"username": username, "email": email, "role": body.role, "policy": policy}));
     if let Err(error_value) =
         write_audit(&transaction, &AuditContext::from_request(&req), &event).await
     {
@@ -763,6 +797,7 @@ mod tests {
             email: Some("alice@example.com".to_owned()),
             password: "correct horse battery staple".to_owned(),
             role: 2,
+            policy: None,
         };
         assert!(validate_create_request(&valid).is_ok());
 

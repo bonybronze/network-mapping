@@ -392,7 +392,6 @@ impl<'a> STask<'a> {
     ) -> Result<CreatedTasks, Box<dyn std::error::Error>> {
         let mut p = pool.get().await?;
         let client = p.transaction().await?;
-        crate::access::ensure_scan_authorized(&client, user_id, user_access_version).await?;
         let t_id = self
             .task_id
             .map(|task_id| task_id.to_string())
@@ -411,6 +410,13 @@ impl<'a> STask<'a> {
         } else {
             vec![self.ip.clone()]
         };
+        crate::access::ensure_scan_batch_authorized(
+            &client,
+            user_id,
+            user_access_version,
+            i64::try_from(groups.len())?,
+        )
+        .await?;
         let group_id = (groups.len() > 1).then(Uuid::now_v7);
         let mut task_ids = Vec::new();
         for (index, group) in groups.iter().enumerate() {
