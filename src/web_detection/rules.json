@@ -1810,5 +1810,235 @@
     "pattern": "(?i)/graphiql(?:\\.min)?\\.js$",
     "confidence": "medium",
     "usage": "referenced_resource"
+  },
+  {
+    "id": "mediawiki-generator",
+    "technology": "mediawiki",
+    "name": "MediaWiki",
+    "category": "cms",
+    "source": "selector",
+    "selector": "meta[name=\"generator\" i]",
+    "attribute": "content",
+    "pattern": "(?i)^MediaWiki(?: ([0-9]{1,4}(?:\\.[0-9]{1,4}){1,3}(?:[+-][A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?))?$",
+    "version_group": 1,
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "discourse-generator",
+    "technology": "discourse",
+    "name": "Discourse",
+    "category": "application",
+    "source": "selector",
+    "selector": "meta[name=\"generator\" i]",
+    "attribute": "content",
+    "pattern": "(?i)^Discourse(?: ([0-9]{1,4}(?:\\.[0-9]{1,4}){1,3}(?:[.+-][A-Za-z0-9]+(?:[.+-][A-Za-z0-9]+)*)?))?(?:$| - https://github\\.com/discourse/discourse version [0-9a-f]+$)",
+    "version_group": 1,
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "moodle",
+    "technology": "moodle",
+    "name": "Moodle",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "selector",
+        "selector": "form#login[action$=\"/login/index.php\"] input[type=\"hidden\"][name=\"logintoken\"]",
+        "pattern": "^$"
+      }
+    ],
+    "any": [
+      {
+        "source": "resource",
+        "selector": "link[rel=\"stylesheet\"][href]",
+        "attribute": "href",
+        "pattern": "/theme/styles\\.php(?:/|$)"
+      },
+      {
+        "source": "cookie_name",
+        "pattern": "^MoodleSession$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "keycloak",
+    "technology": "keycloak",
+    "name": "Keycloak",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "selector",
+        "selector": "form#kc-form-login[method=\"post\" i][action]",
+        "pattern": "^$"
+      },
+      {
+        "source": "resource",
+        "selector": "script[src]",
+        "attribute": "src",
+        "pattern": "/resources/[A-Za-z0-9_-]+/login/[A-Za-z0-9_.-]+/js/passwordVisibility\\.js$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "phoenix-liveview",
+    "technology": "phoenix-liveview",
+    "name": "Phoenix LiveView",
+    "category": "frontend_framework",
+    "source": "composite",
+    "all": [
+      {
+        "source": "selector",
+        "selector": "[data-phx-main]:not([data-phx-main=\"false\"])[data-phx-session]:not([data-phx-session=\"\"])[data-phx-static]:not([data-phx-static=\"\"])",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "blazor-startup-script",
+    "technology": "blazor",
+    "name": "Blazor",
+    "category": "frontend_framework",
+    "source": "resource",
+    "selector": "script[src]",
+    "attribute": "src",
+    "pattern": "/_framework/blazor\\.(?:web|server|webassembly)(?:\\.[a-z0-9]{8,32})?\\.js$",
+    "confidence": "medium",
+    "usage": "referenced_resource"
+  },
+  {
+    "id": "haproxy-stats",
+    "technology": "haproxy-stats",
+    "name": "HAProxy Stats",
+    "category": "web_server",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Statistics Report for HAProxy\\b"
+      },
+      {
+        "source": "selector",
+        "selector": "table.lgd td.active_up",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "traefik-dashboard",
+    "technology": "traefik-dashboard",
+    "name": "Traefik Dashboard",
+    "category": "web_server",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Traefik Proxy$"
+      },
+      {
+        "source": "selector",
+        "selector": "meta[name=\"description\" i]",
+        "attribute": "content",
+        "pattern": "^Traefik Proxy$"
+      },
+      {
+        "source": "selector",
+        "selector": "meta[name=\"theme-color\" i]",
+        "attribute": "content",
+        "pattern": "(?i)^#ddee6d$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "shiny",
+    "technology": "shiny",
+    "name": "Shiny",
+    "category": "frontend_framework",
+    "source": "composite",
+    "all": [
+      {
+        "source": "resource",
+        "selector": "script[src]",
+        "attribute": "src",
+        "pattern": "/(?:shared|shiny-javascript-[0-9.]+)/shiny(?:\\.min)?\\.js$"
+      },
+      {
+        "source": "selector",
+        "selector": ".shiny-input-container, .shiny-text-output, .shiny-plot-output",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "jupyterhub",
+    "technology": "jupyterhub",
+    "name": "JupyterHub",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "selector",
+        "selector": "meta[name=\"description\" i]",
+        "attribute": "content",
+        "pattern": "^JupyterHub$"
+      },
+      {
+        "source": "selector",
+        "selector": "#jupyterhub-logo img",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "fastapi",
+    "technology": "fastapi",
+    "name": "FastAPI",
+    "category": "backend_framework",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^FastAPI - Swagger UI$"
+      },
+      {
+        "source": "selector",
+        "selector": "div#swagger-ui",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "link[rel=\"shortcut icon\" i][href=\"https://fastapi.tiangolo.com/img/favicon.png\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "medium",
+    "usage": "response_marker"
+  },
+  {
+    "id": "spring-boot-actuator-discovery",
+    "technology": "spring-boot-actuator",
+    "name": "Spring Boot Actuator",
+    "category": "application",
+    "source": "actuator_links",
+    "pattern": "^Spring Boot Actuator discovery$",
+    "confidence": "high",
+    "usage": "response_marker"
   }
 ]

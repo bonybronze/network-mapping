@@ -801,5 +801,152 @@
     "expected": {
       "graphiql": null
     }
+  },
+  {
+    "id": "mediawiki",
+    "headers": {},
+    "body": "<meta name=\"generator\" content=\"MediaWiki 1.43.3\">",
+    "expected": {
+      "mediawiki": "1.43.3"
+    }
+  },
+  {
+    "id": "discourse",
+    "headers": {},
+    "body": "<meta name=\"generator\" content=\"Discourse 3.5.0.beta8-dev - https://github.com/discourse/discourse version deadbef\">",
+    "expected": {
+      "discourse": "3.5.0.beta8-dev"
+    }
+  },
+  {
+    "id": "moodle",
+    "headers": {},
+    "body": "<link rel=\"stylesheet\" href=\"/learn/theme/styles.php/boost/1/all\"><form id=\"login\" action=\"/learn/login/index.php\"><input type=\"hidden\" name=\"logintoken\" value=\"PRIVATE\"></form>",
+    "expected": {
+      "moodle": null
+    }
+  },
+  {
+    "id": "moodle-cookie",
+    "headers": {
+      "set-cookie": [
+        "MoodleSession=PRIVATE; Path=/; HttpOnly"
+      ]
+    },
+    "body": "<form id=\"login\" action=\"/learn/login/index.php\"><input type=\"hidden\" name=\"logintoken\" value=\"PRIVATE\"></form>",
+    "expected": {
+      "moodle": null
+    }
+  },
+  {
+    "id": "keycloak",
+    "headers": {},
+    "body": "<script type=\"module\" src=\"/auth/resources/example/login/keycloak/js/passwordVisibility.js\"></script><form id=\"kc-form-login\" method=\"post\" action=\"/auth/realms/PRIVATE/login-actions/authenticate?session_code=PRIVATE\"></form>",
+    "expected": {
+      "keycloak": null
+    }
+  },
+  {
+    "id": "phoenix-liveview",
+    "headers": {},
+    "body": "<div id=\"root\" data-phx-main data-phx-session=\"PRIVATE\" data-phx-static=\"PRIVATE\"></div>",
+    "expected": {
+      "phoenix-liveview": null
+    }
+  },
+  {
+    "id": "blazor",
+    "headers": {},
+    "body": "<script src=\"_framework/blazor.web.js?key=PRIVATE\"></script>",
+    "expected": {
+      "blazor": null
+    }
+  },
+  {
+    "id": "blazor-fingerprinted",
+    "headers": {},
+    "body": "<script src=\"/myapp/_framework/blazor.webassembly.abc12def34.js\"></script>",
+    "expected": {
+      "blazor": null
+    }
+  },
+  {
+    "id": "haproxy-stats",
+    "headers": {},
+    "body": "<title>Statistics Report for HAProxy on PRIVATE</title><table class=\"lgd\"><tr><td class=\"active_up\">active UP</td></tr></table>",
+    "expected": {
+      "haproxy-stats": null
+    }
+  },
+  {
+    "id": "traefik-dashboard",
+    "headers": {},
+    "body": "<meta name=\"description\" content=\"Traefik Proxy\"><meta name=\"theme-color\" content=\"#ddee6d\"><title>Traefik Proxy</title><div id=\"root\"></div>",
+    "expected": {
+      "traefik-dashboard": null
+    }
+  },
+  {
+    "id": "shiny",
+    "headers": {},
+    "body": "<script src=\"shared/shiny.min.js\"></script><div class=\"shiny-input-container\"></div>",
+    "expected": {
+      "shiny": null
+    }
+  },
+  {
+    "id": "shiny-packaged",
+    "headers": {},
+    "body": "<script src=\"shiny-javascript-1.11.1/shiny.js\"></script><div class=\"shiny-text-output\"></div>",
+    "expected": {
+      "shiny": null
+    }
+  },
+  {
+    "id": "jupyterhub",
+    "headers": {},
+    "body": "<meta name=\"description\" content=\"JupyterHub\"><span id=\"jupyterhub-logo\"><img src=\"/hub/static/images/jupyterhub.svg\" alt=\"JupyterHub logo\"></span>",
+    "expected": {
+      "jupyterhub": null
+    }
+  },
+  {
+    "id": "fastapi",
+    "headers": {},
+    "body": "<title>FastAPI - Swagger UI</title><link rel=\"shortcut icon\" href=\"https://fastapi.tiangolo.com/img/favicon.png\"><div id=\"swagger-ui\"></div><script src=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>",
+    "expected": {
+      "fastapi": null,
+      "swagger-ui": "5"
+    }
+  },
+  {
+    "id": "opensearch",
+    "headers": {
+      "content-type": "application/json; charset=UTF-8"
+    },
+    "body": "{\"name\":\"PRIVATE\",\"cluster_uuid\":\"PRIVATE\",\"version\":{\"distribution\":\"opensearch\",\"number\":\"3.3.0\",\"lucene_version\":\"10.3.1\",\"build_hash\":\"0123456789abcdef\"},\"tagline\":\"The OpenSearch Project: https://opensearch.org/\"}",
+    "expected": {
+      "opensearch": "3.3.0"
+    }
+  },
+  {
+    "id": "spring-boot-actuator",
+    "headers": {
+      "content-type": "application/vnd.spring-boot.actuator.v3+json"
+    },
+    "body": "{\"_links\":{\"self\":{\"href\":\"https://PRIVATE.example/actuator\",\"templated\":false},\"health\":{\"href\":\"https://PRIVATE.example/actuator/health\",\"templated\":false}}}",
+    "expected": {
+      "spring-boot-actuator": null
+    }
+  },
+  {
+    "id": "actuator-v2-custom-path",
+    "headers": {
+      "content-type": "application/vnd.spring-boot.actuator.v2+json"
+    },
+    "body": "{\"_links\":{\"self\":{\"href\":\"http://PRIVATE.example:8081/manage/\",\"templated\":false},\"metrics\":{\"href\":\"http://PRIVATE.example:8081/manage/metrics\",\"templated\":false}}}",
+    "expected": {
+      "spring-boot-actuator": null
+    }
   }
 ]

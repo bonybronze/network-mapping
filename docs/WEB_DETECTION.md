@@ -4,9 +4,13 @@
 
 ## 识别在哪里执行
 
-扫描器负责采集，服务端负责识别。当前版本复用 zgrab2 已上传的 HTTP/HTTPS 响应，
-不增加目标请求、不执行网页脚本，也不改变扫描计划或结果协议。需要开启服务识别，
-仅端口任务没有新的 HTTP 证据。规则更新后可以重新处理历史证据，无需重新访问目标。
+开启服务识别后，扫描器上传服务响应。服务端异步读取其中的 `http`、`https` 和 `doh`
+响应证据，应用内置规则，并把组件、明确版本、置信等级和证据写入端点索引的 `web` 字段。
+仅端口任务不会产生新的 HTTP 证据。规则更新可直接重算已保存的证据，无需重新访问目标。
+
+扫描器的网页内容富化是独立采集阶段，可以额外请求 favicon、同源 JS 和落地页。它上传的
+`web_assets` 用于网页资产展示和 `icon_md5`、`js_name`、`js_md5` 等检索字段。
+技术栈规则从已保存的服务响应提取特征，资源规则匹配 HTML 引用的路径。
 
 首版的识别对象是 **IP 端点的 HTTP 响应视角**（`inference_scope=ip_endpoint`）。
 现有扫描器未完整传递域名 Host/SNI；同一 IP 上不同域名可能使用不同应用。
@@ -14,13 +18,13 @@
 
 ## 查看结果
 
-搜索结果、任务详情端口表和资产详情端口表提供“Web 技术栈”。展开后可查看组件、版本、
-置信等级、证据类型、规则 ID、字段路径、原始观察引用及证据时间。
+搜索结果、任务详情端口表和资产详情端口表的「技术栈」列展示组件摘要。展开资产详情的端口行，
+可在「技术栈」区查看版本、置信等级、证据类型、规则 ID、字段路径、原始观察引用及证据时间。
 搜索页导出当前页 CSV 时同时导出技术栈、识别状态、证据时间、过期标记和规则版本。
 
 控制台在技术名称前展示本地 SVG，搜索、资产详情及任务详情共用相同组件。品牌或家族
 图标与通用服务符号的范围、来源和许可见
-[Web 技术标签图标](https://github.com/wshijiang/network-mapping-vue/blob/feat/web-technology-detection/docs/WEB_TECHNOLOGY_ICONS.md)。
+[Web 技术标签图标](https://github.com/wshijiang/network-mapping-vue/blob/main/docs/WEB_TECHNOLOGY_ICONS.md)。
 图标不参与服务端识别，不改变 `tech` 搜索语义；通用 S3 使用存储符号，不表示 AWS 产品身份。
 
 | 状态 | 含义 |
@@ -37,13 +41,13 @@
 
 ## 覆盖范围与边界
 
-当前内置 137 条规则，覆盖 101 种技术。完整类别、组件 ID、MinIO/S3 区分及分批状态见
+当前内置 149 条规则，覆盖 113 种技术。完整类别、组件 ID、MinIO/S3 区分及分批状态见
 [技术栈目录](WEB_TECHNOLOGY_CATALOG.md)。规则清单以 [rules.json](../src/web_detection/rules.json) 为准；
 列表不代表每个产品在所有部署下都可被识别。
 
 识别来源包括白名单响应头、Cookie **名称**、HTML generator、页面标题、HTML class 标记、明确 DOM 标记及脚本/样式资源路径；通用 S3 和 Git 服务还校验限定的协议响应结构。
 MinIO 产品身份、S3 兼容性、GitLab 产品与 Git smart HTTP 服务分别判断，详见[技术目录](WEB_TECHNOLOGY_CATALOG.md)。
-普通正文中提及产品名称、注释、未知协议内容、资源 URL 的主机名及查询参数不参与技术匹配。
+普通正文中提及产品名称、注释和未知协议内容不参与技术匹配。资源规则仅检查 URL 路径。FastAPI 默认文档页另使用固定官方图标的 HTML 属性作为组合标记。
 版本仅来自明确的版本捕获；缺少版本返回 `null`，存在多个版本时 `version_conflict=true`，
 不选择其中一个作为确定版本。不同框架可以共存。
 
@@ -57,7 +61,8 @@ MinIO 产品身份、S3 兼容性、GitLab 产品与 Git smart HTTP 服务分别
 tech = elasticsearch
 tech = "elasticsearch@8.19.0"
 tech = opensearch
-tech = "opensearch@3.2.0"
+tech = "opensearch@3.3.0"
+tech = spring-boot-actuator
 tech = nginx
 tech = minio
 tech = s3
@@ -85,11 +90,14 @@ has_endpoint(port = 8443 AND tech = nextjs)
 添加 `web` mapping；历史成功执行会分批入队，正常服务不向 PostgreSQL 写扫描事实。
 不需要升级扫描器。原始 observation、上传回执和 checksum 保持不变。
 
-当前版本尚未实现域名虚拟主机建模、额外 JS/CSS/favicon 下载、Nuclei 独立技术结果或浏览器
-运行时识别；分阶段演进见 [开发与维护](WEB_DETECTION_DEVELOPMENT.md)。
+当前结果仍使用 IP 端点视角。关于证据解析、规则组合和历史回填，见 [开发与维护](WEB_DETECTION_DEVELOPMENT.md)。
 
 ## Elasticsearch 与 OpenSearch REST
 
-两种产品位于「Web 技术栈」的数据库类别，应用协议仍显示 HTTP 或 HTTPS。Elasticsearch 的产品响应头可以确认产品，完整的根 JSON 可提供版本。OpenSearch 需要完整的 HTTP 200 JSON 根响应，其中发行标识、产品说明、版本字段和构建哈希一致。与 Elasticsearch 产品头冲突时保留未确认结果。证据只保留固定产品标记和版本，规则修订 8 会按已有 Web 技术栈回填链路重新处理已保存的响应。
+两种产品位于「Web 技术栈」的数据库类别，应用协议仍显示 HTTP 或 HTTPS。Elasticsearch 的产品响应头可以确认产品，完整的根 JSON 可提供版本。OpenSearch 需要完整的 HTTP 200 JSON 根响应，其中发行标识、产品说明、版本字段和构建哈希一致。与 Elasticsearch 产品头冲突时保留未确认结果。证据只保留固定产品标记和版本，规则升级会按已有 Web 技术栈回填链路重新处理已保存的响应。
 
 Elasticsearch Transport 是用于节点间通信的独立 TCP 协议。现有观察中的端口、通用 TLS 以及 REST JSON 都不足以确认 Transport。TLS 端点按已有协议证据展示。[OpenSearch 集群信息 API](https://docs.opensearch.org/latest/api-reference/cluster-api/info/) · [Elasticsearch 网络接口](https://www.elastic.co/docs/reference/elasticsearch/configuration-reference/networking-settings)
+
+## Spring Boot Actuator
+
+Spring Boot Actuator 根据专用 v2 或 v3 媒体类型和管理端点发现响应识别。该响应包含 `self` 和至少一个同源的 `health`、`info` 或 `metrics` 子链接。`tech = spring-boot-actuator` 查询的是这类已观察到的响应。证据不保存链接，媒体类型的版本也不作为 Spring Boot 软件版本。

@@ -1876,7 +1876,7 @@ mod web_tests {
     #[test]
     fn technology_version_is_correlated_and_negation_is_outside_nested() {
         let ElasticsearchCompilation::Supported(q) =
-            parse_and_compile_elasticsearch("tech = \"jquery@3.7.1\"").unwrap()
+            parse_and_compile_elasticsearch("tech = \"opensearch@3.3.0\"").unwrap()
         else {
             panic!("unsupported")
         };
@@ -1884,6 +1884,12 @@ mod web_tests {
         assert!(text.contains("nested"));
         assert!(text.contains("web.technologies.id"));
         assert!(text.contains("web.technologies.version"));
+        assert!(text.contains("\"opensearch\""));
+        assert!(text.contains("\"3.3.0\""));
+        assert!(matches!(
+            parse_and_compile_elasticsearch("tech = spring-boot-actuator"),
+            Ok(ElasticsearchCompilation::Supported(_))
+        ));
         let ElasticsearchCompilation::Supported(q) =
             parse_and_compile_elasticsearch("tech != \"jquery@3.7.1\"").unwrap()
         else {

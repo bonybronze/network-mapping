@@ -21,6 +21,11 @@
 - **OpenSearch REST 技术栈** Web 规则修订 8 从已有 HTTP/HTTPS 响应识别 OpenSearch，支持 `tech = opensearch` 和版本查询。[识别与历史回填](WEB_DETECTION.md#elasticsearch-与-opensearch-rest)
 
 - **NTP 与 STUN UDP 任务** 创建和预览允许显式选择 `ntp`、`stun`，按节点声明的协议和探测预算调度。[任务示例与升级顺序](SERVICE_PROTOCOLS.md#udp-主动任务)
+
+- **技术栈规则修订 9** 新增 Spring Boot Actuator、MediaWiki、Discourse、Moodle、Keycloak、Phoenix LiveView、Blazor、HAProxy Stats、Traefik Dashboard、Shiny、JupyterHub 和 FastAPI 默认文档页识别。内置目录现有 149 条规则、113 种技术，升级后分批重算历史服务响应。[识别目录与查询](WEB_TECHNOLOGY_CATALOG.md#本次新增技术)
+
+- **技术栈使用说明** 补充服务端异步识别、历史证据回填、网页资产检索和端口证据入口的当前行为。[技术栈识别](WEB_DETECTION.md)
+
 - **SSE 状态一致性** 维护任务计数在执行实例的运行状态或维护保留状态变化时推送更新，覆盖父任务汇总未变化的场景。规则管理查询在返回前加载对应已发布规则，跨实例仅更新新数据的发布也会立即显示当前加载版本；版本与摘要未变化时继续使用轻量查询。[部署说明](DEPLOYMENT.md#资源状态实时更新sse)
 
 - **补齐控制台 SSE** 仪表盘资源直接接收现有采样器快照；仪表盘概览、资源/数据库趋势、扫描器状态/诊断/延迟、备份、维护、统计缓存、产品规则进度、Syslog、情报作业、通知投递/飞书绑定、开放平台和当前用户权限/时间设置均提供对应资源的事件接口。数据库变更提交后通知；扫描器时效和外部备份由有订阅时的共享采样器检测变化。维护状态查询直接读取已提交状态，避免多实例事件早于本地缓存刷新。[使用与部署](DEPLOYMENT.md#资源状态实时更新sse)

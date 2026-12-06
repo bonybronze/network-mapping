@@ -501,6 +501,161 @@ fn identify(headers: Value, body: &str) -> WebInference {
 }
 
 #[test]
+fn expanded_catalog_rejects_ambiguous_html_markers() {
+    for (technology, body) in [
+        (
+            "mediawiki",
+            r#"<meta name="generator" content="MediaWiki-compatible 1.43.3">"#,
+        ),
+        (
+            "discourse",
+            r#"<meta name="generator" content="Discourse plugin 3.5.0">"#,
+        ),
+        (
+            "moodle",
+            r#"<form id="login" action="/login/index.php"><input type="hidden" name="logintoken"></form>"#,
+        ),
+        (
+            "keycloak",
+            r#"<script src="/generic/passwordVisibility.js"></script><form id="kc-form-login" method="post" action="/login"></form>"#,
+        ),
+        (
+            "phoenix-liveview",
+            r#"<div data-phx-main="true" data-phx-session=""></div>"#,
+        ),
+        (
+            "blazor",
+            r#"<script src="/generic.js?src=/_framework/blazor.web.js"></script>"#,
+        ),
+        (
+            "haproxy-stats",
+            "<title>Statistics Report for HAProxy</title>",
+        ),
+        (
+            "traefik-dashboard",
+            r#"<title>Traefik Proxy</title><meta name="description" content="Traefik Proxy">"#,
+        ),
+        (
+            "shiny",
+            r#"<script src="/shared/shiny.min.js"></script><div class="generic-input"></div>"#,
+        ),
+        (
+            "jupyterhub",
+            r#"<meta name="description" content="JupyterLab"><div id="jupyterhub-logo"><img src="/logo.png"></div>"#,
+        ),
+        (
+            "fastapi",
+            r#"<title>FastAPI - Swagger UI</title><div id="swagger-ui"></div><link rel="shortcut icon" href="https://example.invalid/img/favicon.png">"#,
+        ),
+    ] {
+        let web = identify(json!({}), body);
+        assert!(
+            !web.technologies.iter().any(|tech| tech.id == technology),
+            "{technology}"
+        );
+    }
+}
+
+#[test]
+fn catalog_http_conditions_remain_response_scoped() {
+    let web = infer(
+        Some("https"),
+        None,
+        Some(&json!({"schema_version": 2, "evidence": [
+            {"module": "http", "result": {"response": {"headers": {}, "body":
+                r#"<script src="/auth/resources/build/login/keycloak/js/passwordVisibility.js"></script>"#}}},
+            {"module": "https", "result": {"response": {"headers": {}, "body":
+                r#"<form id="kc-form-login" method="post" action="/login"></form>"#}}}
+        ]})),
+        443,
+        1000,
+        None,
+    );
+    assert!(web.technologies.is_empty());
+}
+
+#[test]
+fn new_json_rules_require_unambiguous_complete_protocol_evidence() {
+    let fixtures: Vec<TechnologyFixture> =
+        serde_json::from_str(include_str!("fixtures.json")).unwrap();
+    for id in ["opensearch", "spring-boot-actuator"] {
+        let fixture = fixtures.iter().find(|item| item.id == id).unwrap();
+        for headers in [
+            json!({"content-type": "text/html"}),
+            json!({"content-type": [fixture.headers["content-type"], "text/html"]}),
+        ] {
+            assert!(
+                identify(headers, &fixture.body).technologies.is_empty(),
+                "{id}"
+            );
+        }
+        assert!(
+            identify(
+                fixture.headers.clone(),
+                &fixture.body[..fixture.body.len() - 1]
+            )
+            .technologies
+            .is_empty()
+        );
+        let web = infer(
+            Some("https"),
+            None,
+            Some(
+                &json!({"schema_version": 2, "evidence": [{"module": "https", "result":
+                {"response": {"headers": fixture.headers, "body": fixture.body, "status_code": 200, "body_truncated": true}}}]}),
+            ),
+            443,
+            1000,
+            None,
+        );
+        assert!(web.technologies.is_empty(), "{id}");
+        assert_eq!(web.status, "partial");
+    }
+
+    let opensearch = fixtures
+        .iter()
+        .find(|item| item.id == "opensearch")
+        .unwrap();
+    let web = identify(
+        json!({"content-type": "application/json", "x-elastic-product":"Elasticsearch"}),
+        &opensearch.body,
+    );
+    assert!(web.technologies.is_empty());
+    assert!(
+        identify(
+            opensearch.headers.clone(),
+            &opensearch.body.replace(
+                "\"distribution\":",
+                "\"distribution\":\"elasticsearch\",\"distribution\":"
+            )
+        )
+        .technologies
+        .is_empty()
+    );
+
+    let actuator = fixtures
+        .iter()
+        .find(|item| item.id == "spring-boot-actuator")
+        .unwrap();
+    for body in [
+        actuator.body.replace(
+            "PRIVATE.example/actuator/health",
+            "other.example/actuator/health",
+        ),
+        actuator
+            .body
+            .replace("/actuator/health", "/actuator-other/health"),
+        r#"{"status":"UP"}"#.into(),
+    ] {
+        assert!(
+            identify(actuator.headers.clone(), &body)
+                .technologies
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn identifies_layers_versions_and_references_without_cookie_values() {
     let web = identify(
         json!({"Server":["nginx/1.26.2"],"X-Powered-By":"Express","Set-Cookie":["laravel_session=PRIVATE; Path=/; HttpOnly"]}),

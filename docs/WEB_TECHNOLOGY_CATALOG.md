@@ -4,7 +4,7 @@
 
 ## 当前支持目录
 
-当前内置 **137 条规则、101 种技术**，规则版本 `2026-12-04.8`。以下名称是识别对象，命中取决于保留的具体响应。
+当前内置 **149 条规则、113 种技术**，规则版本 `2026-12-06.9`。以下目录由既有技术和本次新增技术组成，命中取决于保留的具体响应。
 
 | 组件 ID | 技术 | 类别 | 证据类型 |
 | --- | --- | --- | --- |
@@ -110,7 +110,30 @@
 | `zabbix` | Zabbix | `application` | 专用 Cookie 名称 |
 | `zimbra` | Zimbra | `application` | 专用 Cookie 名称 |
 
-## 本轮分批交付
+## 本次新增技术
+
+| 组件 ID | 技术 | 类别 | 证据 |
+| --- | --- | --- | --- |
+| `spring-boot-actuator` | Spring Boot Actuator | `application` | 专用媒体类型与管理端点发现链接 |
+| `mediawiki` | MediaWiki | `cms` | 产品 generator 声明 |
+| `discourse` | Discourse | `application` | 产品 generator 声明 |
+| `moodle` | Moodle | `application` | 登录表单标记与主题资源或专用 Cookie 名称 |
+| `keycloak` | Keycloak | `application` | 登录表单标记与登录主题的专用脚本路径 |
+| `phoenix-liveview` | Phoenix LiveView | `frontend_framework` | 同一个 DOM 元素的 LiveView 主视图、会话和静态标记 |
+| `blazor` | Blazor | `frontend_framework` | 页面引用的 `_framework` 启动脚本路径 |
+| `haproxy-stats` | HAProxy Stats | `web_server` | 专用统计页标题与状态表标记 |
+| `traefik-dashboard` | Traefik Dashboard | `web_server` | 默认仪表板的标题、描述和主题色组合 |
+| `shiny` | Shiny | `frontend_framework` | Shiny 脚本路径与页面绑定标记 |
+| `jupyterhub` | JupyterHub | `application` | 默认页面描述与 JupyterHub 标志的 DOM 标记 |
+| `fastapi` | FastAPI | `backend_framework` | 默认 Swagger 文档页的标题、容器和固定官方图标引用 |
+
+自定义主题或文档配置可能省略默认标记。HAProxy 和 Traefik 的结果只覆盖各自的管理页面，Spring Boot Actuator 只覆盖已保存的发现响应，FastAPI 只覆盖满足上述条件的默认文档页。Web 技术栈继续复用已有服务观察。
+
+新规则的回归样本根据公开实现构造。搜索服务和管理端点的响应结构来自 OpenSearch 和 Spring Boot。[OpenSearch 根响应](https://github.com/opensearch-project/OpenSearch/blob/main/server/src/main/java/org/opensearch/action/main/MainResponse.java) · [Actuator 发现链接](https://github.com/spring-projects/spring-boot/blob/v3.5.0/spring-boot-project/spring-boot-actuator/src/main/java/org/springframework/boot/actuate/endpoint/web/EndpointLinksResolver.java)
+
+页面特征来自各产品的模板或生成器。[MediaWiki](https://github.com/wikimedia/mediawiki/blob/master/includes/Output/OutputPage.php) · [Discourse](https://github.com/discourse/discourse/blob/main/app/views/layouts/_head.html.erb) · [Moodle](https://github.com/moodle/moodle/blob/MOODLE_405_STABLE/lib/templates/loginform.mustache) · [Keycloak](https://github.com/keycloak/keycloak/blob/main/themes/src/main/resources/theme/base/login/template.ftl) · [Phoenix LiveView](https://github.com/phoenixframework/phoenix_live_view/blob/main/lib/phoenix_live_view/static.ex) · [Blazor](https://github.com/dotnet/AspNetCore.Docs/blob/main/aspnetcore/blazor/project-structure.md) · [HAProxy](https://github.com/haproxy/haproxy/blob/master/src/stats-html.c) · [Traefik](https://github.com/traefik/traefik/blob/master/webui/index.html) · [Shiny](https://github.com/rstudio/shiny/blob/main/R/shinyui.R) · [JupyterHub](https://github.com/jupyterhub/jupyterhub/blob/main/share/jupyterhub/templates/page.html) · [FastAPI](https://github.com/fastapi/fastapi/blob/master/fastapi/openapi/docs.py)
+
+## 历史批次
 
 | 批次 | 新增范围 | 累计技术数 |
 | --- | --- | --- |

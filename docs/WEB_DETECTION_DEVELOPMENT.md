@@ -29,6 +29,8 @@ HTML 使用 scraper 解析 DOM，不把页面正文当作产品名称词典。
 | `title` | title 的有界文本，不能选择任意页面正文 |
 | `s3_xml` | XML 媒体类型下已验证的 S3 结构标记 |
 | `elasticsearch_json` | 完整 JSON 根响应的产品、tagline、版本、Lucene 版本和构建哈希；仅输出固定标记与版本 |
+| `opensearch_json` | 完整 JSON 根响应的 OpenSearch 分发标记、tagline、版本、Lucene 版本和构建哈希；仅输出固定标记与版本 |
+| `actuator_links` | Actuator 专用 v2/v3 媒体类型下的完整发现响应；仅输出固定标记 |
 | `git_advertisement` | 媒体类型与 pkt-line 一致的 Git 广告标记 |
 
 `source=composite` 使用 `all`、`any`、`not` 数组。all 全部满足，非空 any 至少一项满足，

@@ -2,8 +2,53 @@
 use quick_xml::NsReader;
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
+use serde::Deserialize;
 
 const S3_NAMESPACE: &[u8] = b"http://s3.amazonaws.com/doc/2006-03-01/";
+
+pub(super) fn actuator_links_feature(body: &str) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct Discovery {
+        #[serde(rename = "_links")]
+        links: Links,
+    }
+
+    #[derive(Deserialize)]
+    struct Links {
+        #[serde(rename = "self")]
+        discovery: Link,
+        health: Option<Link>,
+        info: Option<Link>,
+        metrics: Option<Link>,
+    }
+
+    #[derive(Deserialize)]
+    struct Link {
+        href: String,
+        templated: bool,
+    }
+
+    let links = serde_json::from_str::<Discovery>(body).ok()?.links;
+    let base = reqwest::Url::parse(&links.discovery.href).ok()?;
+    if links.discovery.templated || !matches!(base.scheme(), "http" | "https") {
+        return None;
+    }
+    let prefix = format!("{}/", base.path().trim_end_matches('/'));
+    [links.health, links.info, links.metrics]
+        .into_iter()
+        .flatten()
+        .any(|link| {
+            !link.templated
+                && reqwest::Url::parse(&link.href).is_ok_and(|url| {
+                    url.origin() == base.origin()
+                        && url
+                            .path()
+                            .strip_prefix(&prefix)
+                            .is_some_and(|path| !path.is_empty())
+                })
+        })
+        .then_some("Spring Boot Actuator discovery")
+}
 
 pub(super) fn s3_xml_feature(body: &str) -> Option<String> {
     let mut reader = NsReader::from_str(body);

@@ -477,6 +477,9 @@ mod tests {
             c.batch_execute("UPDATE scan_task_execution SET execution_status='succeeded' WHERE id=1;
                 INSERT INTO scan_result_batch(execution_id,upload_id,batch_index,is_final,observation_count) VALUES(1,'upload',0,true,0);
                 INSERT INTO scan_projection_outbox(execution_id) VALUES(1);").await.unwrap();
+            let prior_revision = RULESET_REVISION - 1;
+            c.execute("INSERT INTO web_detection_outbox(execution_id,ruleset_revision,processed_at) VALUES(1,$1,NOW())", &[&prior_revision]).await.unwrap();
+            c.execute("INSERT INTO web_detection_backfill(ruleset_revision,last_execution_id) VALUES($1,1)", &[&prior_revision]).await.unwrap();
         }
         service.enqueue_web_backfill(&pool).await.unwrap();
         service.enqueue_web_backfill(&pool).await.unwrap();
@@ -508,7 +511,10 @@ mod tests {
         let connection = pool.get().await.unwrap();
         assert_eq!(
             connection
-                .query_one("SELECT COUNT(*) FROM web_detection_outbox", &[])
+                .query_one(
+                    "SELECT COUNT(*) FROM web_detection_outbox WHERE ruleset_revision=$1",
+                    &[&RULESET_REVISION]
+                )
                 .await
                 .unwrap()
                 .get::<_, i64>(0),
@@ -516,7 +522,7 @@ mod tests {
         );
         assert_eq!(
             connection
-                .query_one("SELECT last_execution_id FROM web_detection_backfill", &[])
+                .query_one("SELECT last_execution_id FROM web_detection_backfill WHERE ruleset_revision=$1", &[&RULESET_REVISION])
                 .await
                 .unwrap()
                 .get::<_, i32>(0),
