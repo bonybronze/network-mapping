@@ -1,6 +1,6 @@
 # 服务协议识别与部署
 
-本次扩展覆盖 DNS（TCP/UDP）、DoH、DoT、VNC，以及 Modbus TCP、EtherNet/IP、经典 S7comm、OPC UA、MQTT/MQTTS 和 BACnet/IP。端口用于选择探测目标，确认依赖协议响应或明确标记的被动证据；不会仅凭端口推断厂商、产品或漏洞。
+本页列出可定向盘点的 TCP/UDP 服务及其证据。端口用于选择探测目标，确认依赖协议响应或明确标记的历史被动证据。
 
 ## 支持矩阵
 
@@ -8,6 +8,20 @@
 | --- | --- | --- |
 | `dns` | TCP/53 | 根 SOA、RD=0；长度分帧、随机事务与原始问题匹配，合法拒绝也可确认协议 |
 | `dns_udp` → `service=dns` | UDP/53 | 独立 UDP 任务；连接式来源过滤及相同 DNS 校验 |
+| `ntp` | UDP/123 | 显式选用；关联基本 NTP 响应，记录协议版本、层级和 Kiss-o’-Death 状态 |
+| `stun` | UDP/3478 | 显式选用；关联 Binding 响应，记录结果类别和响应码 |
+| `snmp` | UDP/161 | 默认候选；无凭据 SNMPv3 USM 引擎发现，记录匹配的报告类型，不保留引擎 ID |
+| `coap` | UDP/5683 | 默认候选；确认明文 CoAP ACK 携带的应用响应，记录响应码 |
+| `rpcbind` / `rpcbind_udp` | TCP/111 / UDP/111 | 两种传输的默认候选；确认 RPCbind v4 的 NULL 应答，均记录 `service=rpcbind` |
+| `sql_browser` | UDP/1434 | 默认候选；SSRP 单播响应只保留实例数，不连接返回的端口 |
+| `http3` | UDP/443 | 默认候选，支持自定义端口。验证 QUIC 握手的证书，记录协商的 ALPN `h3` |
+| `quic` | UDP/853（DoQ） | 默认候选。完成证书验证并协商 `doq` 后确认 QUIC 握手 |
+| `dtls` | UDP/5684 等 | 默认候选。完成 DTLS 1.2 握手和证书验证 |
+| `tftp` | UDP/69 | 默认候选。关联随机文件名请求的错误应答，支持服务端切换 UDP 源端口 |
+| `mssql` | TCP/1433 | 默认候选；TDS PRELOGIN 协商记录加密模式，登录和 TLS-first 连接不在本项范围内 |
+| `elasticsearch_transport` | TCP/9300 等 | 默认候选。明文或验证证书的 TLS，按请求 ID 校验两种原生 Transport 握手。结果为 Elasticsearch 兼容 Transport |
+| `ldap` / `ldaps` | TCP/389 / TLS 636 | 默认候选；关联匿名 Root DSE 搜索结果，记录结果码 |
+| `amqp` / `amqps` | TCP/5672 / TLS 5671 | 默认候选；确认 AMQP 0-9-1 的 `Connection.Start` |
 | `dot` | TCP/853 + TLS | 验证证书后进行 DNS 分帧和请求关联 |
 | `doh` | TCP/443 + HTTPS | 默认 POST `/dns-query`，校验 200、媒体类型及 DNS 正文；关闭重定向、代理继承和自动重试 |
 | `vnc` | TCP/5900 等 | 只接收合法 RFB 003.003 / 003.007 / 003.008 问候，不认证或进入桌面 |
@@ -21,13 +35,27 @@
 | `enip_io` | IPv4 UDP/2222 等 | 被动接收 CPF Sequenced Address + Connected Data，校验连接标识与长度；只识别帧格式，不证明会话有效或端口开放 |
 | `opcua_pubsub` | IPv4 UDP/4840 等 | 被动接收 UADP v1 DataSet NetworkMessage，要求 Publisher/WriterGroup/Payload 标头及结构完整的 Variant keyframe。支持有界标量；加密/签名、分块、RawData、DataValue、数组、增量帧和复杂 Variant 暂不确认 |
 
-所有已实现 TCP 服务均纳入自动识别候选，包括工业协议；用户无需预先选择服务名称。端口只决定探测顺序，确认仍依赖合法响应。MQTT 原已有协议名称，本次替换为可验证版本、认证拒绝及 TLS 的原生握手。EtherNet/IP 不等同于罗克韦尔产品；OPC UA UDP 是 UADP PubSub，与 TCP HEL 识别独立。
+默认 TCP 候选包括工业协议。LDAP、LDAPS、AMQP、AMQPS、TDS 和 RPCbind 可在资产盘点时显式选择。端口只决定探测目标或顺序，确认依赖合法响应。MQTT 原生握手可识别协议版本、认证拒绝及 TLS。EtherNet/IP 表示协议，OPC UA UDP 的 UADP PubSub 与 TCP HEL 识别独立。
 
 ## TCP 任务
 
-`POST /api/task/create` 和 `/api/task/placement-preview` 支持 `service_probe_options`。TCP 使用既有 `service_inventory` / `vulnerability_scan`，plan v1；默认省略或留空 `required_services`，自动识别全部已实现协议。旧 API 非空 `required_services` 仍可限制探测范围，创建页不再要求选择协议。必需阶段执行完整即可完成任务，不要求所有目标识别成功。
+`POST /api/task/create` 和 `/api/task/placement-preview` 支持 `service_probe_options`。TCP 使用 plan v1，省略或留空 `required_services` 时执行默认自动识别。指定 LDAP、LDAPS、AMQP、AMQPS、TDS 或 RPCbind 时使用 `service_inventory`，填写 1 至 32 个明确的 TCP 端口。必需阶段执行完整即可完成任务，个别端点可能缺少确认所需的响应。
 
-节点默认采用 adaptive：按端口线索执行应用握手及 Banner/TLS/HTTP(S)，再用剩余预算回退；工业 TCP 502/44818/102/4840、DNS/DoT、VNC、MQTT/MQTTS 均有端口映射。HTTPS 常用端口会尝试 DoH；非标准端口发现 HTTPS 后，预算允许时细分 DoH，合法完整 RFB 问候可直接确认 VNC。standard 保留端口优先探测（HTTPS 同时确认 DoH），exhaustive 尝试所有支持的 TCP 模块，包括工业协议。非标准端口覆盖受策略、预算和期限限制，不保证每个端点都执行全部握手。
+```json
+{
+  "ip": "192.0.2.10", "port": "636", "level": 1,
+  "scan_profile": "service_inventory", "required_services": ["ldaps"],
+  "service_probe_options": {"server_name": "directory.example"}
+}
+```
+
+节点必须声明所选协议和足够的探测预算。先升级服务端，再配套升级扫描节点和 IPC 3 Worker，最后升级控制台。显式盘点只执行所选协议的应用层确认。明文 LDAP 返回合法拒绝时仍可确认协议；LDAPS 和 AMQPS 需先完成证书校验。AMQP 范围为 0-9-1。
+
+节点默认采用 `adaptive`。首轮依据端口线索执行应用握手及 Banner/TLS/HTTP(S)，之后每轮向每个待确认端点发送一个剩余候选，确认具体服务后停止，并保留 HTTPS 的 DoH 细分。默认预算为 38，单次探测超时为 10 秒。达到任务阶段期限后，已确认的结果仍可上传，受影响的端点显示「识别未完成」。`standard` 使用端口映射，`exhaustive` 批量尝试全部自动候选。
+
+先升级服务端，再升级扫描节点和配套 Worker。服务端按节点上报的最大探针数，将系统默认配置的预算提高到 37 或 38。管理员保存过的配置按对应修订执行，可在控制台修改预算和目标超时。
+
+Elasticsearch 兼容 Transport 可在任意任务 TCP 端口参与自动回退。定向任务使用 `required_services: ["elasticsearch_transport"]`。可设置 `server_name` 和 `tls_ca_pem` 验证 TLS，任务未配置客户端证书时，需要双向 TLS 的服务可能无法确认。该识别只发起 Transport 握手，版本字段表示线协议版本。
 
 ```json
 {
@@ -43,7 +71,9 @@ TLS 的 `server_name` 仅控制 Host/SNI 与证书名校验，实际连接固定
 
 ## UDP 主动任务
 
-UDP 使用 plan v2，结果仍为上传协议 3；与 TCP 分开创建任务，当前不支持同一任务混合 TCP/UDP 或自动域名后续任务。服务端启动初始化更新任务 profile 约束；升级部署须同步程序随附的数据库初始化 SQL。`udp_inventory` 自动识别其支持的全部协议，无需手动勾选；服务端将规范化的默认集合写入 plan，预览、创建、调度与恢复共用此集合。默认 DNS、EtherNet/IP、BACnet/IP；经典 BACnet/IP 仅适用于 IPv4。旧 API 非空列表仍可限制范围。最多 256 个单播目标地址、最多 32 个明确端口，不使用隐式全端口扫描。
+UDP 使用 plan v2 和上传协议 3，与 TCP 分开创建任务。服务端启动初始化更新任务 profile 约束，升级部署须同步程序随附的数据库初始化 SQL。`udp_inventory` 默认选择 DNS、EtherNet/IP、BACnet/IP、SNMPv3、CoAP、RPCbind v4、SQL Browser、HTTP/3、QUIC、DTLS 和 TFTP。经典 BACnet/IP 仅适用于 IPv4。控制台可调整协议勾选，通过 API 则使用 `required_services` 传入所需协议。预览、创建、调度与恢复共用保存的协议列表。目标限 256 个单播地址和 32 个明确端口。
+
+配套更新的扫描节点在每个 IP 与 UDP 端口上按协议列表顺序探测。收到首个有效且匹配的响应后记录该服务，跳过该端点的剩余协议。当前协议未确认时继续尝试下一适用协议。控制台按列表显示顺序提交，API 中 `required_services` 的顺序就是探测优先级。
 
 ```json
 {
@@ -52,7 +82,28 @@ UDP 使用 plan v2，结果仍为上传协议 3；与 TCP 分开创建任务，�
 }
 ```
 
-主动任务串行执行，受阶段累计期限、每目标超时、取消及速率限制；上限为节点配置与 5 次/秒中较小值，每请求最多接收 32 个不匹配报文，每报文最多 8192 字节。一个目标/端口完成后保存 ACK 检查点；恢复从下一端点继续。无有效响应不生成开放/关闭观察，也不产生伪造的成功服务。
+仅识别 NTP 时，指定 `required_services` 和目标 UDP 端口。识别 STUN 可将协议改为 `stun`，常用端口为 `3478`。
+
+```json
+{
+  "ip": "192.0.2.123", "port": "123", "level": 1,
+  "scan_profile": "udp_inventory", "required_services": ["ntp"]
+}
+```
+
+HTTP/3、QUIC、DTLS 和 TFTP 同样支持任务内的自定义 UDP 端口。证书签给域名时，使用 `server_name` 配置 TLS 服务名，可用 `tls_ca_pem` 追加公开 CA。QUIC 仅记录 `h3` 或 `doq` 的证书验证握手，DTLS 仅确认通过证书验证的 DTLS 1.2。TFTP 只关联同一目标 IP 返回的错误应答，不继续传输。
+
+```json
+{
+  "ip": "192.0.2.80", "port": "8443", "level": 1,
+  "scan_profile": "udp_inventory",
+  "service_probe_options": {"server_name": "web.example"}
+}
+```
+
+部署顺序为服务端、扫描节点和配套 IPC 3 Worker、控制台。新建默认 UDP 任务要求节点上报全部 11 个默认协议，并允许每端点至少 11 次探测。已有任务继续使用各自保存的列表。各协议可单独选择以缩小任务范围。新增协议沿用原有上传和存储格式。
+
+主动任务串行执行，受阶段累计期限、每目标超时、取消及速率限制。探测次数上限为节点配置与 5 次/秒中较小值。基于单个 UDP 请求的探针最多接收 32 个不匹配报文，每报文最多 8192 字节。HTTP/3 每次探测最多发送 32 个 QUIC 数据报。一个目标/端口完成后保存 ACK 检查点，恢复从下一端点继续。无有效响应时，端点保持未确认。
 
 早期的 `udp_passive` 被动接收模式（EtherNet/IP I/O、OPC UA UADP）已随扫描模式收敛下线：创建接口拒绝该 profile，`service_probe_options` 不再接受 `passive_*` 字段，节点不再声明 `opcua_pubsub` / `enip_io` 协议能力。数据库 profile 约束与心跳能力校验仍容忍这些历史取值，保证存量任务行与滚动升级期间的旧节点心跳不受影响；历史被动结果（`source=passive_udp`）只读展示，不参与新任务。
 
@@ -62,7 +113,7 @@ UDP 使用 plan v2，结果仍为上传协议 3；与 TCP 分开创建任务，�
 
 Worker IPC 升为 **3**。升级时先暂停分配并排空旧 generation 的任务和检查点，再配套升级 Agent、Worker 与完整 IPC 3 模块包。不得混用旧 Worker 或通过删除状态库绕过预检。plan v1 与上传协议 3 保持兼容，新增 UDP 任务要求 plan v2；SQLite schema 不变。
 
-前端沿用现有 daisyUI 的表单、badge 和 details；任务创建默认自动识别，移除协议勾选，TLS/SNI、DoH 路径、Unit ID、TSAP 与 MQTT 版本集中在可折叠的高级参数内。显示协议证据、MQTT 认证拒绝及被动来源，动态字符串按文本转义。资产历史按 IP/端口/传输协议过滤，表格键区分 TCP/UDP。
+前端沿用现有 daisyUI 的表单、徽标和详情展开方式。TCP 任务默认自动识别，TLS/SNI、DoH 路径、Unit ID、TSAP 与 MQTT 版本集中在可折叠的高级参数内。UDP 任务可勾选所需的协议。显示协议证据、MQTT 认证拒绝及历史被动来源，动态字符串按文本转义。资产历史按 IP、端口及传输协议过滤。
 
 ## 存储升级与回滚
 

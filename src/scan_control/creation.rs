@@ -9,11 +9,50 @@ use uuid::Uuid;
 use super::target::{TargetIP, check_port, parsing_target};
 use crate::{admin, audit};
 
+pub(crate) const UDP_RANGE_PLAN_VERSION: u16 = 4;
+
 /// Default task port set when the caller leaves ports empty: the low 11000
 /// ports plus well-known service ports above that range.
 pub const DEFAULT_SCAN_PORTS: &str = "1-11000,11211,20000,27017,47808,11210,11300,11371,12174,13720,13721,16379,16992,16993,17185,19071,26379,27018,27019,28015,29015,34962-34964,37777,44818,50000,50090,51413,51820,60010,60030,61613,61616,62078,64738";
 /// Historical full-port default; existing tasks keep it and stay reusable.
 pub const LEGACY_FULL_SCAN_PORTS: &str = "1-65535";
+pub(crate) const UDP_INVENTORY_SERVICES: [&str; 13] = [
+    "dns_udp",
+    "enip_udp",
+    "bacnet",
+    "ntp",
+    "stun",
+    "snmp",
+    "coap",
+    "rpcbind_udp",
+    "sql_browser",
+    "http3",
+    "quic",
+    "dtls",
+    "tftp",
+];
+pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 7] = [
+    "ldap",
+    "ldaps",
+    "amqp",
+    "amqps",
+    "mssql",
+    "rpcbind",
+    "elasticsearch_transport",
+];
+const DEFAULT_UDP_SERVICES: [&str; 11] = [
+    "dns_udp",
+    "enip_udp",
+    "bacnet",
+    "snmp",
+    "coap",
+    "rpcbind_udp",
+    "sql_browser",
+    "http3",
+    "quic",
+    "dtls",
+    "tftp",
+];
 
 /// Expands a comma-separated port expression (`80,443,8000-8010`) into a set.
 /// Returns `None` for malformed segments so callers can fail closed.
@@ -70,11 +109,120 @@ pub struct CreateTask {
     #[serde(default)]
     pub required_services: Vec<String>,
     #[serde(default)]
+    pub inventory: Option<TransportInventory>,
+    #[serde(default)]
     pub service_probe_options: ServiceProbeOptions,
     /// Per-task override of the web content enrichment switch (favicon / JS /
     /// landing body). None keeps the scanner runtime configuration default.
     #[serde(default)]
     pub web_content_enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportInventory {
+    #[serde(default)]
+    pub tcp_services: Vec<String>,
+    pub udp: Option<UdpInventory>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdpInventory {
+    pub ports: String,
+    pub services: Vec<String>,
+    #[serde(default = "skip_open_tcp")]
+    pub skip_open_tcp: bool,
+}
+
+fn skip_open_tcp() -> bool {
+    true
+}
+
+const TCP_PROBES: [&str; 38] = [
+    "modbus",
+    "enip",
+    "s7",
+    "opcua",
+    "dns",
+    "vnc",
+    "dot",
+    "doh",
+    "banner",
+    "tls",
+    "http",
+    "https",
+    "ssh",
+    "ftp",
+    "telnet",
+    "smtp",
+    "pop3",
+    "imap",
+    "redis",
+    "mysql",
+    "postgres",
+    "mongodb",
+    "mqtt",
+    "mqtts",
+    "smb",
+    "rdp",
+    "memcached",
+    "smtps",
+    "ftps",
+    "pop3s",
+    "imaps",
+    "mssql",
+    "rpcbind",
+    "ldap",
+    "ldaps",
+    "amqp",
+    "amqps",
+    "elasticsearch_transport",
+];
+
+impl TransportInventory {
+    pub fn build_plan(
+        &self,
+        profile: &str,
+        required_services: &[String],
+        options: &ServiceProbeOptions,
+        targets: &[String],
+    ) -> Result<Value, &'static str> {
+        if profile != "service_inventory"
+            || !required_services.is_empty()
+            || (self.tcp_services.is_empty() && self.udp.is_none())
+            || self.tcp_services.len() > TCP_PROBES.len()
+            || self
+                .tcp_services
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != self.tcp_services.len()
+            || self
+                .tcp_services
+                .iter()
+                .any(|name| !TCP_PROBES.contains(&name.as_str()))
+        {
+            return Err("invalid transport inventory");
+        }
+        let mut plan = build_service_scan_plan_with_options(profile, &[], options)?;
+        plan["version"] = serde_json::json!(3);
+        plan["tcp_services"] = serde_json::json!(self.tcp_services);
+        if let Some(udp) = &self.udp {
+            validate_udp_targets("udp_inventory", targets, &udp.ports)?;
+            if udp.services.is_empty() {
+                return Err("select at least one UDP service");
+            }
+            let udp_plan = build_service_scan_plan("udp_inventory", &udp.services)?;
+            plan["version"] = serde_json::json!(UDP_RANGE_PLAN_VERSION);
+            plan["required_services"] = udp_plan["required_services"].clone();
+            plan["udp_inventory"] = serde_json::json!({
+                "ports": udp.ports,
+                "skip_open_tcp": udp.skip_open_tcp,
+            });
+        }
+        Ok(plan)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -133,14 +281,30 @@ pub fn build_service_scan_plan_with_options(
     options.validate()?;
     let automatic_tcp =
         services.is_empty() && matches!(profile, "service_inventory" | "vulnerability_scan");
-    if profile == "udp_inventory" && *options != ServiceProbeOptions::default() {
-        return Err("UDP inventory does not accept TCP probe options");
+    let udp_tls = profile == "udp_inventory"
+        && (services.is_empty()
+            || services
+                .iter()
+                .any(|service| matches!(service.as_str(), "http3" | "quic" | "dtls")));
+    if profile == "udp_inventory" {
+        let mut remaining = options.clone();
+        if udp_tls {
+            remaining.server_name = None;
+            remaining.tls_ca_pem = None;
+        }
+        if remaining != ServiceProbeOptions::default() {
+            return Err("UDP inventory accepts TLS options for HTTP/3, QUIC and DTLS");
+        }
     }
     if (options.server_name.is_some() || options.tls_ca_pem.is_some())
         && !automatic_tcp
-        && !services
-            .iter()
-            .any(|s| matches!(s.as_str(), "dot" | "doh" | "mqtts"))
+        && !udp_tls
+        && !services.iter().any(|s| {
+            matches!(
+                s.as_str(),
+                "dot" | "doh" | "mqtts" | "ldaps" | "amqps" | "elasticsearch_transport"
+            )
+        })
     {
         return Err("TLS options require an encrypted protocol");
     }
@@ -208,7 +372,7 @@ pub fn build_scan_plan(profile: &str) -> Result<Value, &'static str> {
         _ => return Err("unsupported scan profile"),
     };
     Ok(serde_json::json!({
-        "version": if profile == "udp_inventory" {2} else {1},
+        "version": if profile == "udp_inventory" {UDP_RANGE_PLAN_VERSION} else {1},
         "profile": profile,
         "stages": stages,
     }))
@@ -218,16 +382,10 @@ pub fn build_scan_plan(profile: &str) -> Result<Value, &'static str> {
 /// automatic protocol set so dispatch, recovery and workers share requirements.
 pub fn build_service_scan_plan(profile: &str, services: &[String]) -> Result<Value, &'static str> {
     if profile == "udp_inventory" {
-        let defaults = vec!["dns_udp".into(), "enip_udp".into(), "bacnet".into()];
-        let services = if services.is_empty() {
-            &defaults
-        } else {
-            services
-        };
-        if services.len() > 3
+        if services.len() > UDP_INVENTORY_SERVICES.len()
             || services
                 .iter()
-                .any(|s| !matches!(s.as_str(), "dns_udp" | "enip_udp" | "bacnet"))
+                .any(|service| !UDP_INVENTORY_SERVICES.contains(&service.as_str()))
             || services
                 .iter()
                 .collect::<std::collections::HashSet<_>>()
@@ -237,12 +395,16 @@ pub fn build_service_scan_plan(profile: &str, services: &[String]) -> Result<Val
             return Err("unsupported UDP service protocols");
         }
         let mut plan = build_scan_plan(profile)?;
-        plan["required_services"] = serde_json::json!(services);
+        plan["required_services"] = if services.is_empty() {
+            serde_json::json!(DEFAULT_UDP_SERVICES)
+        } else {
+            serde_json::json!(services)
+        };
         return Ok(plan);
     }
-    if services.len() > 10
+    if services.len() > 10 + TCP_INVENTORY_ONLY_SERVICES.len()
         || services.iter().any(|s| {
-            !matches!(
+            !(matches!(
                 s.as_str(),
                 "dns"
                     | "vnc"
@@ -254,7 +416,8 @@ pub fn build_service_scan_plan(profile: &str, services: &[String]) -> Result<Val
                     | "opcua"
                     | "mqtt"
                     | "mqtts"
-            )
+            ) || (profile == "service_inventory"
+                && TCP_INVENTORY_ONLY_SERVICES.contains(&s.as_str())))
         })
         || services
             .iter()
@@ -277,9 +440,66 @@ pub fn build_service_scan_plan(profile: &str, services: &[String]) -> Result<Val
     Ok(plan)
 }
 
+pub(crate) fn validate_tcp_inventory_ports(
+    services: &[String],
+    ports: &str,
+) -> Result<(), &'static str> {
+    if services
+        .iter()
+        .any(|service| TCP_INVENTORY_ONLY_SERVICES.contains(&service.as_str()))
+        && !expand_port_set(ports).is_some_and(|ports| (1..=32).contains(&ports.len()))
+    {
+        return Err("explicit TCP inventory requires 1 to 32 explicit ports");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod service_plan_tests {
     use super::*;
+
+    #[test]
+    fn mixed_service_inventory_keeps_udp_ports_and_tcp_filter_separate() {
+        let input: TransportInventory = serde_json::from_value(serde_json::json!({
+            "tcp_services": ["ssh"],
+            "udp": {"ports": "53,443", "services": ["dns_udp", "http3"]}
+        }))
+        .unwrap();
+        let targets = ["192.0.2.1".to_owned()];
+        let build = |profile, targets: &[String]| {
+            input.build_plan(profile, &[], &Default::default(), targets)
+        };
+        let plan = build("service_inventory", &targets).unwrap();
+        assert_eq!(plan["version"], UDP_RANGE_PLAN_VERSION);
+        assert_eq!(plan["tcp_services"], serde_json::json!(["ssh"]));
+        assert_eq!(
+            plan["required_services"],
+            serde_json::json!(["dns_udp", "http3"])
+        );
+        assert_eq!(plan["udp_inventory"]["ports"], "53,443");
+        assert_eq!(plan["udp_inventory"]["skip_open_tcp"], true);
+        assert!(build("service_inventory", &["192.0.0.0/16".into()]).is_ok());
+        assert!(build("vulnerability_scan", &targets).is_err());
+    }
+
+    #[test]
+    fn extended_tcp_inventory_requires_selected_protocols_and_explicit_ports() {
+        let services = TCP_INVENTORY_ONLY_SERVICES.map(String::from);
+        let options = ServiceProbeOptions {
+            server_name: Some("internal.example".into()),
+            ..Default::default()
+        };
+        let plan = build_service_scan_plan_with_options("service_inventory", &services, &options)
+            .expect("explicit inventory plan");
+        assert_eq!(plan["required_services"], serde_json::json!(services));
+        assert_eq!(plan["stages"].as_array().unwrap().len(), 2);
+        assert!(build_service_scan_plan("vulnerability_scan", &services).is_err());
+        assert!(build_service_scan_plan("udp_inventory", &services).is_err());
+        assert!(validate_tcp_inventory_ports(&services, "111,389,636,1433,5671-5672").is_ok());
+        for ports in ["", "1-11000", "0"] {
+            assert!(validate_tcp_inventory_ports(&services, ports).is_err());
+        }
+    }
     #[test]
     fn explicit_service_requirements_are_bounded_and_need_a_service_stage() {
         let plan =
@@ -458,45 +678,32 @@ pub fn validate_udp_targets(
     if profile != "udp_inventory" {
         return Ok(());
     }
-    let mut count = 0u128;
-    for target in targets {
-        let net: IpNet = target
-            .parse()
-            .or_else(|_| target.parse::<std::net::IpAddr>().map(Into::into))
-            .map_err(|_| "invalid UDP IP target")?;
-        let bits = match net {
-            IpNet::V4(n) => 32 - n.prefix_len(),
-            IpNet::V6(n) => 128 - n.prefix_len(),
-        };
-        count = count.saturating_add(1u128.checked_shl(bits as u32).unwrap_or(u128::MAX));
-        if count > 256 || net.addr().is_multicast() || net.addr().is_unspecified() {
-            return Err("UDP inventory supports at most 256 unicast addresses");
-        }
-    }
-    let mut selected = std::collections::HashSet::new();
-    for part in ports.split(',') {
-        let mut pair = part.trim().split('-');
-        let first: u16 = pair
-            .next()
-            .unwrap_or("")
-            .parse()
-            .map_err(|_| "explicit UDP ports required")?;
-        let last: u16 = pair
-            .next()
-            .map(str::parse)
-            .transpose()
-            .map_err(|_| "invalid UDP range")?
-            .unwrap_or(first);
-        if first == 0 || last < first || last - first > 31 || pair.next().is_some() {
-            return Err("UDP inventory supports at most 32 explicit ports");
-        }
-        selected.extend(first..=last);
-        if selected.len() > 32 {
-            return Err("UDP inventory supports at most 32 explicit ports");
-        }
-    }
-    if count == 0 || selected.is_empty() {
+    if targets.is_empty() {
         return Err("empty UDP targets");
+    }
+    for target in targets {
+        let net = crate::scan_control::target::parse_ip_or_cidr(target)
+            .map_err(|_| "invalid UDP IP target")?;
+        let last = match net {
+            IpNet::V4(net) if net.prefix_len() < 31 => {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::from_bits(net.broadcast().to_bits() - 1))
+            }
+            _ => net.broadcast(),
+        };
+        let unicast = |ip: std::net::IpAddr| {
+            let ip = ip.to_canonical();
+            !ip.is_multicast() && !ip.is_unspecified() && ip != std::net::Ipv4Addr::BROADCAST
+        };
+        if !unicast(net.addr()) || !unicast(last) {
+            return Err("UDP targets must be unicast");
+        }
+    }
+    if !crate::scan_control::target::check_port(ports)
+        || !ports
+            .split(',')
+            .all(|range| crate::access::parse_port_range(range).is_some())
+    {
+        return Err("explicit UDP ports required");
     }
     Ok(())
 }
@@ -529,7 +736,7 @@ mod protocol_options_tests {
         let plan = build_service_scan_plan("udp_inventory", &[]).unwrap();
         assert_eq!(
             plan["required_services"],
-            serde_json::json!(["dns_udp", "enip_udp", "bacnet"])
+            serde_json::json!(DEFAULT_UDP_SERVICES)
         );
         // The retired passive profile must no longer produce a plan.
         assert!(build_service_scan_plan("udp_passive", &[]).is_err());
@@ -597,23 +804,46 @@ mod protocol_options_tests {
         );
     }
     #[test]
-    fn udp_inventory_supports_automatic_protocols_and_remains_version_two_and_bounded() {
-        let plan = build_service_scan_plan_with_options(
-            "udp_inventory",
-            &["dns_udp".into(), "enip_udp".into()],
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(plan["version"], 2);
+    fn udp_inventory_supports_automatic_protocols_and_normal_scan_ranges() {
+        let services = UDP_INVENTORY_SERVICES.map(String::from);
+        let plan =
+            build_service_scan_plan_with_options("udp_inventory", &services, &Default::default())
+                .unwrap();
+        assert_eq!(plan["version"], UDP_RANGE_PLAN_VERSION);
         assert_eq!(plan["stages"].as_array().unwrap().len(), 1);
-        assert!(build_service_scan_plan("udp_inventory", &[]).is_ok());
+        assert_eq!(plan["required_services"], serde_json::json!(services));
+        assert_eq!(
+            build_service_scan_plan("udp_inventory", &[]).unwrap()["required_services"],
+            serde_json::json!([
+                "dns_udp",
+                "enip_udp",
+                "bacnet",
+                "snmp",
+                "coap",
+                "rpcbind_udp",
+                "sql_browser",
+                "http3",
+                "quic",
+                "dtls",
+                "tftp"
+            ])
+        );
         assert!(build_service_scan_plan("udp_inventory", &["dns".into()]).is_err());
-        assert!(build_service_scan_plan("service_inventory", &["dns_udp".into()]).is_err());
+        for profile in ["service_inventory", "vulnerability_scan"] {
+            for service in UDP_INVENTORY_SERVICES {
+                assert!(build_service_scan_plan(profile, &[service.into()]).is_err());
+            }
+        }
         assert!(
             validate_udp_targets("udp_inventory", &["192.0.2.1".into()], "53,44818,47808").is_ok()
         );
-        assert!(validate_udp_targets("udp_inventory", &["10.0.0.0/16".into()], "53").is_err());
-        assert!(validate_udp_targets("udp_inventory", &["192.0.2.1".into()], "1-65535").is_err());
+        assert!(validate_udp_targets("udp_inventory", &["10.0.0.0/16".into()], "53").is_ok());
+        assert!(
+            validate_udp_targets("udp_inventory", &["::ffff:224.0.0.1".into()], "123").is_err()
+        );
+        assert!(validate_udp_targets("udp_inventory", &["192.0.2.1".into()], "1-65535").is_ok());
+        assert!(validate_udp_targets("udp_inventory", &["192.0.2.1".into()], "53, 443").is_err());
+        assert!(validate_udp_targets("udp_inventory", &["192.0.2.1".into()], "53-1").is_err());
         let options = ServiceProbeOptions {
             modbus_unit_id: Some(7),
             ..Default::default()
@@ -622,6 +852,25 @@ mod protocol_options_tests {
         // passive profile/protocols are rejected everywhere.
         assert!(
             build_service_scan_plan_with_options("udp_inventory", &["dns_udp".into()], &options)
+                .is_err()
+        );
+        assert!(build_service_scan_plan_with_options("udp_inventory", &[], &options).is_err());
+        let tls = ServiceProbeOptions {
+            server_name: Some("web.example".into()),
+            ..Default::default()
+        };
+        for services in [
+            vec![],
+            vec!["http3".into()],
+            vec!["quic".into()],
+            vec!["dtls".into()],
+        ] {
+            let plan =
+                build_service_scan_plan_with_options("udp_inventory", &services, &tls).unwrap();
+            assert_eq!(plan["service_probe_options"]["server_name"], "web.example");
+        }
+        assert!(
+            build_service_scan_plan_with_options("udp_inventory", &["dns_udp".into()], &tls)
                 .is_err()
         );
         assert!(build_scan_plan("udp_passive").is_err());

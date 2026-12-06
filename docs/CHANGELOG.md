@@ -4,6 +4,21 @@
 
 ## 未发布
 
+- **扩展传输协议任务** UDP 默认协议增加 `quic`、`dtls`、`tftp`。服务端支持 Elasticsearch 兼容 Transport 定向盘点，为支持 38 个候选的节点更新系统默认探测预算。[部署说明](SERVICE_PROTOCOLS.md)
+
+- **HTTP/3 UDP 任务** 默认候选加入 `http3`，预览与调度检查节点能力。包含 HTTP/3 的 UDP 任务可配置 TLS 服务名和公开 CA。[任务说明](SERVICE_PROTOCOLS.md#udp-主动任务)
+
+- **服务识别默认配置** TCP 自动候选预算和配置上限更新为 37，单次探测默认 10 秒。未被管理员修改的既有默认配置按节点能力更新并写入配置历史。[使用与升级](SERVICE_PROTOCOLS.md#tcp-任务)
+
+- **扩展服务盘点** 创建、预览及调度纳入新增 UDP 默认候选 SNMPv3、CoAP、RPCbind v4 与 SQL Browser，并支持 TCP 盘点中的 TDS 和 RPCbind。[协议矩阵](SERVICE_PROTOCOLS.md#支持矩阵)
+
+- **UDP 任务使用说明** 补充协议顺序及首个匹配的行为。升级配套扫描节点后，每个 UDP 端点确认首个服务即结束该端点的探测。[任务说明](SERVICE_PROTOCOLS.md#udp-主动任务)
+
+- **LDAP 与 AMQP 资产盘点** 预览和创建支持显式选择 LDAP、LDAPS、AMQP 和 AMQPS，并按节点能力、明确 TCP 端口和探测预算调度。[任务示例](SERVICE_PROTOCOLS.md#tcp-任务)
+
+- **OpenSearch REST 技术栈** Web 规则修订 8 从已有 HTTP/HTTPS 响应识别 OpenSearch，支持 `tech = opensearch` 和版本查询。[识别与历史回填](WEB_DETECTION.md#elasticsearch-与-opensearch-rest)
+
+- **NTP 与 STUN UDP 任务** 创建和预览允许显式选择 `ntp`、`stun`，按节点声明的协议和探测预算调度。[任务示例与升级顺序](SERVICE_PROTOCOLS.md#udp-主动任务)
 - **SSE 状态一致性** 维护任务计数在执行实例的运行状态或维护保留状态变化时推送更新，覆盖父任务汇总未变化的场景。规则管理查询在返回前加载对应已发布规则，跨实例仅更新新数据的发布也会立即显示当前加载版本；版本与摘要未变化时继续使用轻量查询。[部署说明](DEPLOYMENT.md#资源状态实时更新sse)
 
 - **补齐控制台 SSE** 仪表盘资源直接接收现有采样器快照；仪表盘概览、资源/数据库趋势、扫描器状态/诊断/延迟、备份、维护、统计缓存、产品规则进度、Syslog、情报作业、通知投递/飞书绑定、开放平台和当前用户权限/时间设置均提供对应资源的事件接口。数据库变更提交后通知；扫描器时效和外部备份由有订阅时的共享采样器检测变化。维护状态查询直接读取已提交状态，避免多实例事件早于本地缓存刷新。[使用与部署](DEPLOYMENT.md#资源状态实时更新sse)

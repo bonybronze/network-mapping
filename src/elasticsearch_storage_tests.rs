@@ -1988,6 +1988,13 @@ fn failed_service_probe_does_not_advance_successful_service_clock() {
     let projection = endpoint_projection_document(&context, &failed, 2000);
     assert_eq!(projection["observed_at_ms"], 2000);
     assert!(projection["service_observed_at_ms"].is_null());
+    let mut incomplete = failed.clone();
+    incomplete["service"] = json!("tls");
+    incomplete["data"]["service_detection_status"] = json!("incomplete");
+    let projection = endpoint_projection_document(&context, &incomplete, 2000);
+    assert!(projection["service_observed_at_ms"].is_null());
+    assert!(projection["product_identification"].is_null());
+    assert_eq!(projection["data"]["service_detection_status"], "incomplete");
     let mut successful = failed;
     successful["service"] = json!("http");
     assert_eq!(

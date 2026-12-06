@@ -37,7 +37,7 @@
 
 ## 覆盖范围与边界
 
-当前内置 136 条规则，覆盖 100 种技术。完整类别、组件 ID、MinIO/S3 区分及分批状态见
+当前内置 137 条规则，覆盖 101 种技术。完整类别、组件 ID、MinIO/S3 区分及分批状态见
 [技术栈目录](WEB_TECHNOLOGY_CATALOG.md)。规则清单以 [rules.json](../src/web_detection/rules.json) 为准；
 列表不代表每个产品在所有部署下都可被识别。
 
@@ -56,6 +56,8 @@ MinIO 产品身份、S3 兼容性、GitLab 产品与 Git smart HTTP 服务分别
 ```text
 tech = elasticsearch
 tech = "elasticsearch@8.19.0"
+tech = opensearch
+tech = "opensearch@3.2.0"
 tech = nginx
 tech = minio
 tech = s3
@@ -86,6 +88,8 @@ has_endpoint(port = 8443 AND tech = nextjs)
 当前版本尚未实现域名虚拟主机建模、额外 JS/CSS/favicon 下载、Nuclei 独立技术结果或浏览器
 运行时识别；分阶段演进见 [开发与维护](WEB_DETECTION_DEVELOPMENT.md)。
 
-## Elasticsearch REST
+## Elasticsearch 与 OpenSearch REST
 
-新增数据库类别，复用 HTTP/HTTPS 证据，服务标签继续保持 http/https。产品响应头与结构化根 JSON 分别提供产品及版本线索；明确 OpenSearch、普通产品文字和端口号不能产生 Elasticsearch 结论。认证响应仅有产品头时版本为空；截断不补全版本。原生 TCP/TLS Transport 与 UDP 尚未开放，见[分批计划](SERVICE_DETECTION_ROADMAP.md)。
+两种产品位于「Web 技术栈」的数据库类别，应用协议仍显示 HTTP 或 HTTPS。Elasticsearch 的产品响应头可以确认产品，完整的根 JSON 可提供版本。OpenSearch 需要完整的 HTTP 200 JSON 根响应，其中发行标识、产品说明、版本字段和构建哈希一致。与 Elasticsearch 产品头冲突时保留未确认结果。证据只保留固定产品标记和版本，规则修订 8 会按已有 Web 技术栈回填链路重新处理已保存的响应。
+
+Elasticsearch Transport 是用于节点间通信的独立 TCP 协议。现有观察中的端口、通用 TLS 以及 REST JSON 都不足以确认 Transport。TLS 端点按已有协议证据展示。[OpenSearch 集群信息 API](https://docs.opensearch.org/latest/api-reference/cluster-api/info/) · [Elasticsearch 网络接口](https://www.elastic.co/docs/reference/elasticsearch/configuration-reference/networking-settings)

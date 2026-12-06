@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-pub(crate) const RULESET_REVISION: i64 = 7;
-pub(crate) const RULESET_VERSION: &str = "2026-11-16.7";
+pub(crate) const RULESET_REVISION: i64 = 8;
+pub(crate) const RULESET_VERSION: &str = "2026-12-04.8";
 const MAX_BODY: usize = 256 * 1024;
 const MAX_FEATURES: usize = 512;
 const MAX_TEXT: usize = 4096;
@@ -147,6 +147,7 @@ fn compile_condition(condition: Condition, usage: &str) -> Result<CompiledCondit
             | "s3_xml"
             | "git_advertisement"
             | "elasticsearch_json"
+            | "opensearch_json"
     ) {
         return Err("unsupported condition source".into());
     }
@@ -267,7 +268,7 @@ fn compile_rules(input: &str) -> Result<Vec<CompiledRule>, String> {
             if rule.exclusions.iter().any(|condition| {
                 matches!(
                     condition.source.as_str(),
-                    "s3_xml" | "git_advertisement" | "elasticsearch_json"
+                    "s3_xml" | "git_advertisement" | "elasticsearch_json" | "opensearch_json"
                 )
             }) {
                 return Err("protocol parse failure cannot prove a negative condition".into());
@@ -401,6 +402,7 @@ struct ResponseView<'a> {
     s3_xml: Option<String>,
     git_advertisement: Option<&'static str>,
     elasticsearch_json: Option<String>,
+    opensearch_json: Option<String>,
     explicitly_opensearch: bool,
     complete: bool,
 }
@@ -500,24 +502,51 @@ impl<'a> ResponseView<'a> {
             body.and_then(|body| protocol::git_advertisement_feature(&content_types, body));
         let json_type = media_types.len() == 1
             && media_types.first().is_some_and(|t| {
-                t == "application/json" || t == "application/vnd.elasticsearch+json"
+                matches!(
+                    t.as_str(),
+                    "application/json"
+                        | "application/vnd.elasticsearch+json"
+                        | "application/vnd.opensearch+json"
+                )
             });
-        let elasticsearch_json = if json_type && complete {
+        let search_engine = if json_type && complete {
             body.and_then(elasticsearch::root_feature)
         } else {
             None
         };
-        let explicitly_opensearch = body.is_some_and(elasticsearch::explicitly_opensearch)
-            || headers.iter().any(|h| {
-                h.name == "x-elastic-product"
-                    && h.values.iter().any(|v| v.trim() != "Elasticsearch")
-            });
+        let elastic_product_headers = headers
+            .iter()
+            .filter(|h| h.name == "x-elastic-product")
+            .flat_map(|h| h.values.iter().copied());
+        let conflicting_elastic_header = elastic_product_headers
+            .clone()
+            .any(|v| v.trim() != "Elasticsearch");
+        let explicitly_opensearch =
+            body.is_some_and(elasticsearch::explicitly_opensearch) || conflicting_elastic_header;
+        let (elasticsearch_json, opensearch_json) = match search_engine {
+            Some(elasticsearch::RootFeature::Elasticsearch(value))
+                if !media_types.contains("application/vnd.opensearch+json") =>
+            {
+                (Some(value), None)
+            }
+            Some(elasticsearch::RootFeature::OpenSearch(value))
+                if response.get("status_code").and_then(Value::as_u64) == Some(200)
+                    && !media_types.contains("application/vnd.elasticsearch+json")
+                    && !elastic_product_headers
+                        .clone()
+                        .any(|v| v.trim() != "OpenSearch") =>
+            {
+                (None, Some(value))
+            }
+            _ => (None, None),
+        };
         Self {
             headers,
             html: body.map(Html::parse_document),
             s3_xml,
             git_advertisement,
             elasticsearch_json,
+            opensearch_json,
             explicitly_opensearch,
             complete,
         }
@@ -670,10 +699,11 @@ fn find_matches(compiled: &CompiledCondition, view: &ResponseView<'_>, prefix: &
                 }
             }
         }
-        "s3_xml" | "git_advertisement" | "elasticsearch_json" => {
+        "s3_xml" | "git_advertisement" | "elasticsearch_json" | "opensearch_json" => {
             let feature = match condition.source.as_str() {
                 "s3_xml" => view.s3_xml.as_deref(),
                 "elasticsearch_json" => view.elasticsearch_json.as_deref(),
+                "opensearch_json" => view.opensearch_json.as_deref(),
                 _ => view.git_advertisement,
             };
             if let Some(feature) = feature {

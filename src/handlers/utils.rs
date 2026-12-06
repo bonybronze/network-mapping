@@ -895,13 +895,20 @@ async fn save_trusted_proxy_settings_h(
 #[get("/api/config/scan")]
 async fn get_scan_settings_h(
     pool: web::Data<deadpool_postgres::Pool>,
+    runtime: web::Data<RuntimeSettings>,
     _user_base_i: UserBaseI,
 ) -> impl Responder {
     match get_scan_settings_from_database(pool.get_ref()).await {
-        Ok(settings) => HttpResponse::Ok().json(json!({
-            "success": true,
-            "data": settings
-        })),
+        Ok(settings) => {
+            let default_scan_ports = runtime.automatic_target.get().await.value.common_ports;
+            HttpResponse::Ok().json(json!({
+                "success": true,
+                "data": {
+                    "defaultScanProfile": settings.default_scan_profile,
+                    "defaultScanPorts": default_scan_ports
+                }
+            }))
+        }
         Err(error_value) => {
             error!(
                 event = "GetScanSettingsError",

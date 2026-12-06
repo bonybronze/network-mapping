@@ -80,13 +80,21 @@ pub(super) fn validate_endpoint_scope(
     plan: &Value,
     observations: &[NormalizedObservation],
 ) -> Result<(), SaveScannerResultsError> {
-    let ports = port_expression
-        .split(',')
-        .map(crate::access::parse_port_range)
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| {
-            SaveScannerResultsError::InvalidUpload("invalid stored task ports".into())
-        })?;
+    let parse_ports = |expression: &str| {
+        expression
+            .split(',')
+            .map(crate::access::parse_port_range)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                SaveScannerResultsError::InvalidUpload("invalid stored task ports".into())
+            })
+    };
+    let ports = parse_ports(port_expression)?;
+    let udp_ports = plan
+        .get("udp_inventory")
+        .and_then(|udp| udp["ports"].as_str())
+        .map(parse_ports)
+        .transpose()?;
     let has_stage = |stage: &str| {
         plan.get("stages")
             .and_then(Value::as_array)
@@ -99,7 +107,8 @@ pub(super) fn validate_endpoint_scope(
                 source: source_error,
             },
         )?;
-        let expected_protocol = if profile == "udp_inventory" {
+        let mixed_udp = observation.protocol.as_deref() == Some("udp") && udp_ports.is_some();
+        let expected_protocol = if profile == "udp_inventory" || mixed_udp {
             "udp"
         } else {
             "tcp"
@@ -110,8 +119,13 @@ pub(super) fn validate_endpoint_scope(
             "vulnerability" => has_stage("vulnerability_detection"),
             _ => false,
         };
+        let allowed_ports = if mixed_udp {
+            udp_ports.as_ref().unwrap_or(&ports)
+        } else {
+            &ports
+        };
         if !networks.iter().any(|target| target.contains(&network))
-            || !ports
+            || !allowed_ports
                 .iter()
                 .any(|&(first, last)| (first..=last).contains(&observation.port))
             || (observation.kind != "vulnerability"
@@ -120,6 +134,7 @@ pub(super) fn validate_endpoint_scope(
                     .as_deref()
                     .is_some_and(|p| p != expected_protocol && p != "unknown"))
             || !allowed_kind
+            || (mixed_udp && observation.kind != "service")
         {
             return Err(SaveScannerResultsError::InvalidUpload(
                 "endpoint observation is outside the assigned task scope".into(),
@@ -470,6 +485,34 @@ mod sanitize_nul_tests {
         .unwrap();
 
         assert!(normalize_upload_observations(&upload).is_err());
+    }
+
+    #[test]
+    fn mixed_inventory_accepts_udp_service_only_on_assigned_udp_ports() {
+        let upload: ScannerResultUpload = serde_json::from_value(serde_json::json!({
+            "protocol_version": 2,
+            "scanner_id": "00000000-0000-0000-0000-000000000001",
+            "task_id": "00000000-0000-0000-0000-000000000002",
+            "observations": [{
+                "kind": "service", "ip": "192.0.2.1", "port": 53, "protocol": "udp",
+                "service": "dns", "source": "fixture"
+            }]
+        }))
+        .unwrap();
+        let mut observations = normalize_upload_observations(&upload).unwrap();
+        let targets = ["192.0.2.1/32".parse().unwrap()];
+        let plan = serde_json::json!({
+            "version": 3, "udp_inventory": {"ports":"53"},
+            "stages": [{"type":"port_discovery"}, {"type":"service_detection"}]
+        });
+        let validate = |observations: &[super::NormalizedObservation]| {
+            super::validate_endpoint_scope(&targets, "80", "service_inventory", &plan, observations)
+        };
+        assert!(validate(&observations).is_ok());
+        observations[0].port = 80;
+        assert!(validate(&observations).is_err());
+        observations[0].protocol = Some("tcp".into());
+        assert!(validate(&observations).is_ok());
     }
 
     #[test]

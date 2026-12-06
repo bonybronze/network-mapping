@@ -81,6 +81,76 @@ fn elasticsearch_rejects_unrelated_json_opensearch_and_conflicting_product_heade
 }
 
 #[test]
+fn opensearch_replays_only_complete_nonconflicting_http_evidence() {
+    let body = json!({
+        "name": "PRIVATE",
+        "cluster_name": "PRIVATE",
+        "version": {
+            "distribution": "opensearch",
+            "number": "3.2.0",
+            "lucene_version": "9.10.0",
+            "build_hash": "abc123def456"
+        },
+        "tagline": "The OpenSearch Project: https://opensearch.org/"
+    });
+    let inspect = |module: &str, status: u16, headers: Value, body: &Value, truncated: bool| {
+        infer(
+            Some(module),
+            None,
+            Some(
+                &json!({"schema_version":2,"evidence":[{"module":module,"result":{
+                    "response":{"headers":headers,"status_code":status,
+                        "body":body.to_string(),"body_truncated":truncated}
+                }}]}),
+            ),
+            9200,
+            1000,
+            Some("index/observation"),
+        )
+    };
+    let json_header = json!({"content-type": "application/json"});
+    for module in ["http", "https"] {
+        let web = inspect(module, 200, json_header.clone(), &body, false);
+        let [tech] = web.technologies.as_slice() else {
+            panic!("expected one OpenSearch identification");
+        };
+        assert_eq!(tech.id, "opensearch");
+        assert_eq!(tech.version.as_deref(), Some("3.2.0"));
+        assert_eq!(
+            tech.evidence[0].observation_ref.as_deref(),
+            Some("index/observation")
+        );
+        assert!(!serde_json::to_string(&web).unwrap().contains("PRIVATE"));
+    }
+    for (module, status, headers, truncated) in [
+        ("tls", 200, json_header.clone(), false),
+        ("https", 401, json_header.clone(), false),
+        ("https", 200, json_header.clone(), true),
+        ("https", 200, json!({"content-type":"text/html"}), false),
+        (
+            "https",
+            200,
+            json!({"content-type":"application/json",
+            "x-elastic-product":"Elasticsearch"}),
+            false,
+        ),
+    ] {
+        assert!(
+            inspect(module, status, headers, &body, truncated)
+                .technologies
+                .is_empty()
+        );
+    }
+    let mut derivative = body;
+    derivative["version"]["distribution"] = json!("fork");
+    assert!(
+        inspect("https", 200, json_header, &derivative, false)
+            .technologies
+            .is_empty()
+    );
+}
+
+#[test]
 fn elasticsearch_auth_headers_do_not_guess_versions_and_truncation_is_explicit() {
     for status in [401, 403] {
         let web = infer(
@@ -422,7 +492,7 @@ fn identify(headers: Value, body: &str) -> WebInference {
         Some("https"),
         None,
         Some(
-            &json!({"schema_version":2,"evidence":[{"module":"https","result":{"response":{"headers":headers,"body":body}}}]}),
+            &json!({"schema_version":2,"evidence":[{"module":"https","result":{"response":{"headers":headers,"body":body,"status_code":200}}}]}),
         ),
         8443,
         1000,

@@ -28,6 +28,8 @@ pub struct PlacementRequest {
     #[serde(default)]
     required_services: Vec<String>,
     #[serde(default)]
+    inventory: Option<crate::scan_control::creation::TransportInventory>,
+    #[serde(default)]
     service_probe_options: crate::scan_control::creation::ServiceProbeOptions,
 }
 fn default_ports() -> String {
@@ -52,15 +54,29 @@ pub async fn placement_preview(
     let profile = crate::scan_control::profiles::ip_profile_alias(&profile)
         .map(str::to_owned)
         .unwrap_or(profile);
-    let plan = crate::scan_control::creation::build_service_scan_plan_with_options(
-        &profile,
-        &input.required_services,
-        &input.service_probe_options,
-    );
+    let plan = if let Some(inventory) = &input.inventory {
+        inventory.build_plan(
+            &profile,
+            &input.required_services,
+            &input.service_probe_options,
+            &input.targets,
+        )
+    } else {
+        crate::scan_control::creation::build_service_scan_plan_with_options(
+            &profile,
+            &input.required_services,
+            &input.service_probe_options,
+        )
+    };
     if input.targets.is_empty()
         || input.targets.len() > 100
         || input.targets.iter().any(|t| t.len() > 253)
         || plan.is_err()
+        || crate::scan_control::creation::validate_tcp_inventory_ports(
+            &input.required_services,
+            &input.port,
+        )
+        .is_err()
         || crate::scan_control::creation::validate_udp_targets(
             &profile,
             &input.targets,
@@ -159,6 +175,13 @@ pub async fn placement_preview(
                     &input.port
                 },
             )
+            || input
+                .inventory
+                .as_ref()
+                .and_then(|inventory| inventory.udp.as_ref())
+                .is_some_and(|udp| {
+                    !policy.allows_targets(&ips, &[], "udp_inventory", 0, &udp.ports)
+                })
             || resolvers.as_array().is_some_and(|r| !r.is_empty())
         {
             return HttpResponse::Forbidden().finish();

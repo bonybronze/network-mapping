@@ -1140,7 +1140,7 @@ impl MaxMindConfig {
     }
 }
 
-pub const DEFAULT_COMMON_SCAN_PORTS: &str = "21,22,23,25,53,80,110,135,139,143,443,445,465,587,993,995,1433,1521,2049,2375,2376,3000,3306,3389,5432,5900,6379,8080,8443,9200,11211,27017";
+pub const DEFAULT_COMMON_SCAN_PORTS: &str = crate::scan_control::creation::DEFAULT_SCAN_PORTS;
 
 #[derive(Debug, Deserialize, Clone, Serialize)]
 #[serde(default, from = "SearchGenerationDocument")]

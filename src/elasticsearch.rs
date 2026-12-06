@@ -4650,9 +4650,14 @@ fn endpoint_projection_document(
         .unwrap_or(Value::Null);
     let port = observation.get("port").cloned().unwrap_or(Value::Null);
     let kind = observation.get("kind").cloned().unwrap_or(Value::Null);
+    let incomplete = observation
+        .pointer("/data/service_detection_status")
+        .and_then(Value::as_str)
+        == Some("incomplete");
     // Failed/unidentified probes remain immutable observations, but do not
     // advance the successful-service clock or erase the last useful evidence.
     let is_service = kind.as_str() == Some("service")
+        && !incomplete
         && [
             "service",
             "banner",
@@ -4694,7 +4699,7 @@ fn endpoint_projection_document(
     // time (favicon MD5 from stored bytes), so every projection path — live
     // ingest, migration and offline rebuild — produces the same fields.
     let web_assets = crate::web_assets::extract(observation.get("data"));
-    let (product_detection, c2) = if kind == "service" {
+    let (product_detection, c2) = if kind == "service" && !incomplete {
         let data = observation.get("data");
         let assessment = crate::service_fingerprint::assess(
             data,

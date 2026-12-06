@@ -4,7 +4,7 @@
 
 ## 当前支持目录
 
-当前内置 **136 条规则、100 种技术**，规则版本 `2026-11-16.7`。以下名称是识别对象，命中取决于保留的具体响应。
+当前内置 **137 条规则、101 种技术**，规则版本 `2026-12-04.8`。以下名称是识别对象，命中取决于保留的具体响应。
 
 | 组件 ID | 技术 | 类别 | 证据类型 |
 | --- | --- | --- | --- |
@@ -32,6 +32,7 @@
 | `drupal` | Drupal | `cms` | HTML 标记或资源路径 |
 | `echarts` | ECharts | `javascript_library` | HTML 标记或资源路径 |
 | `elasticsearch` | Elasticsearch | `database` | 产品响应头、结构化根 JSON |
+| `opensearch` | OpenSearch | `database` | 完整 HTTP 200 结构化根 JSON |
 | `element-plus` | Element Plus | `ui_library` | HTML 标记或资源路径 |
 | `envoy` | Envoy | `web_server` | 指定响应头 |
 | `express` | Express | `backend_framework` | 指定响应头 |

@@ -420,6 +420,8 @@ pub struct ScannerScanCapabilities {
     service_protocols: Vec<String>,
     #[serde(default)]
     max_service_probes: u16,
+    #[serde(default)]
+    max_supported_service_probes: u16,
 }
 
 impl Default for ScannerScanCapabilities {
@@ -431,18 +433,24 @@ impl Default for ScannerScanCapabilities {
             explicit_dns_resolvers: false,
             service_protocols: vec![],
             max_service_probes: 0,
+            max_supported_service_probes: 0,
         }
     }
 }
 
 impl ScannerScanCapabilities {
     fn validate(&self) -> Result<(), &'static str> {
-        if self.max_service_probes > 32
-            || self.service_protocols.len() > 15
+        use crate::scan_control::creation::{TCP_INVENTORY_ONLY_SERVICES, UDP_INVENTORY_SERVICES};
+
+        if usize::from(self.max_service_probes) > crate::scanner_config::MAX_SERVICE_PROBES
+            || self.service_protocols.len()
+                > 12 + UDP_INVENTORY_SERVICES.len() + TCP_INVENTORY_ONLY_SERVICES.len()
             || self.service_protocols.iter().any(|s| {
-                !matches!(
-                    s.as_str(),
-                    "dns"
+                !UDP_INVENTORY_SERVICES.contains(&s.as_str())
+                    && !TCP_INVENTORY_ONLY_SERVICES.contains(&s.as_str())
+                    && !matches!(
+                        s.as_str(),
+                        "dns"
                         | "vnc"
                         | "dot"
                         | "doh"
@@ -452,15 +460,12 @@ impl ScannerScanCapabilities {
                         | "opcua"
                         | "mqtt"
                         | "mqtts"
-                        | "dns_udp"
-                        | "enip_udp"
-                        | "bacnet"
                         // Retired passive-UDP values stay tolerated so old
                         // scanners keep heartbeating during rolling upgrades;
                         // the server never creates tasks using them anymore.
                         | "opcua_pubsub"
                         | "enip_io"
-                )
+                    )
             })
         {
             return Err("unsupported service protocols");
@@ -725,7 +730,7 @@ async fn load_execution_results_from_elasticsearch(
         let mut body = json!({
             "size": 1000,
             "query": {"term": {"execution_id": execution_id}},
-            "sort": [{"ip": "asc"}, {"port": "asc"}]
+            "sort": [{"ip": "asc"}, {"port": "asc"}, {"protocol": "asc"}]
         });
         if let Some(value) = search_after.clone() {
             body.as_object_mut()
@@ -2235,11 +2240,26 @@ pub(crate) async fn create_task(
             "message": "DNS scan profiles require the domain task endpoint"
         }));
     }
-    let mut scan_plan = match crate::scan_control::creation::build_service_scan_plan_with_options(
-        &scan_profile,
-        &create_data.required_services,
-        &create_data.service_probe_options,
-    ) {
+    let targets = task_info
+        .ip
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let plan = if let Some(inventory) = &create_data.inventory {
+        inventory.build_plan(
+            &scan_profile,
+            &create_data.required_services,
+            &create_data.service_probe_options,
+            &targets,
+        )
+    } else {
+        crate::scan_control::creation::build_service_scan_plan_with_options(
+            &scan_profile,
+            &create_data.required_services,
+            &create_data.service_probe_options,
+        )
+    };
+    let mut scan_plan = match plan {
         Ok(plan) => plan,
         Err(message) => {
             return HttpResponse::BadRequest()
@@ -2249,13 +2269,16 @@ pub(crate) async fn create_task(
     if let Some(enabled) = create_data.web_content_enabled {
         scan_plan["web_content"] = serde_json::json!({"enabled": enabled});
     }
+    if let Err(message) = crate::scan_control::creation::validate_tcp_inventory_ports(
+        &create_data.required_services,
+        &create_data.port,
+    ) {
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"success": false, "message": message}));
+    }
     if let Err(message) = crate::scan_control::creation::validate_udp_targets(
         &scan_profile,
-        &task_info
-            .ip
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
+        &targets,
         &create_data.port,
     ) {
         return HttpResponse::BadRequest()
@@ -2287,6 +2310,19 @@ pub(crate) async fn create_task(
                 !policy.allows_dispatch(&dispatch_mode, &create_data.scanner_ids)
                     || (!create_data.port.is_empty()
                         && !crate::scan_control::target::check_port(&create_data.port))
+                    || create_data
+                        .inventory
+                        .as_ref()
+                        .and_then(|inventory| inventory.udp.as_ref())
+                        .is_some_and(|udp| {
+                            !policy.allows_targets(
+                                &task_info.ip,
+                                &[],
+                                "udp_inventory",
+                                create_data.level as u8,
+                                &udp.ports,
+                            )
+                        })
                     || !policy.allows_targets(
                         &task_info.ip,
                         &[],
@@ -3413,16 +3449,42 @@ mod tests {
     #[test]
     fn scan_capabilities_are_allowlisted() {
         let valid = ScannerScanCapabilities {
-            plan_versions: vec![1],
+            plan_versions: vec![1, 2],
             profiles: vec![
                 "legacy".into(),
                 "port_only".into(),
                 "vulnerability_scan".into(),
+                "udp_inventory".into(),
             ],
             stages: vec!["port_discovery".into(), "vulnerability_detection".into()],
             explicit_dns_resolvers: false,
-            service_protocols: vec![],
-            max_service_probes: 0,
+            service_protocols: [
+                "dns_udp",
+                "enip_udp",
+                "bacnet",
+                "ntp",
+                "stun",
+                "enip_io",
+                "ldap",
+                "ldaps",
+                "amqp",
+                "amqps",
+                "snmp",
+                "coap",
+                "rpcbind_udp",
+                "sql_browser",
+                "http3",
+                "quic",
+                "dtls",
+                "tftp",
+                "elasticsearch_transport",
+                "mssql",
+                "rpcbind",
+            ]
+            .map(String::from)
+            .to_vec(),
+            max_service_probes: 5,
+            max_supported_service_probes: 38,
         };
         assert!(valid.validate().is_ok());
 
@@ -3433,6 +3495,7 @@ mod tests {
             explicit_dns_resolvers: false,
             service_protocols: vec![],
             max_service_probes: 0,
+            max_supported_service_probes: 0,
         };
         assert!(invalid.validate().is_err());
     }

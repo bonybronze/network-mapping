@@ -24,6 +24,9 @@ pub fn default_service_runtime() -> u64 {
     1800
 }
 
+pub(crate) const MAX_SERVICE_PROBES: usize = 38;
+const PREVIOUS_SERVICE_PROBE_BUDGET: i32 = 37;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScannerRuntimeConfig {
     pub masscan: MasscanRuntimeConfig,
@@ -220,12 +223,12 @@ impl Default for ScannerRuntimeConfig {
                 max_runtime_seconds: default_service_runtime(),
                 enabled: true,
                 strategy: "adaptive".into(),
-                max_probes_per_endpoint: 8,
+                max_probes_per_endpoint: MAX_SERVICE_PROBES,
                 confidence_threshold: 80,
                 senders: 200,
                 server_rate_limit: 20,
                 connect_timeout_seconds: 5,
-                target_timeout_seconds: 15,
+                target_timeout_seconds: 10,
                 max_result_bytes: 65_536,
                 web_content: WebContentRuntimeConfig::default(),
                 jarm: JarmRuntimeConfig::default(),
@@ -288,7 +291,7 @@ impl ScannerRuntimeConfig {
             "service_detection.max_probes_per_endpoint",
             self.service_detection.max_probes_per_endpoint,
             1,
-            32,
+            MAX_SERVICE_PROBES,
         )?;
         check_range(
             "service_detection.confidence_threshold",
@@ -439,7 +442,10 @@ pub fn required_stage_engine_gate(scanner_alias: &str, plan_expr: &str) -> Strin
         )
     };
     format!(
-        "AND NOT EXISTS ( \
+        "AND (COALESCE(({plan_expr})::jsonb->>'version','1') NOT IN ('3','4') \
+         OR COALESCE({scanner_alias}.scan_capabilities->'plan_versions','[]'::jsonb) \
+            @> jsonb_build_array(({plan_expr})::jsonb->'version')) \
+         AND NOT EXISTS ( \
          SELECT 1 FROM jsonb_array_elements(COALESCE(({plan_expr})::jsonb->'stages','[]'::jsonb)) AS nm_required_stage \
          WHERE COALESCE((nm_required_stage->>'required')::BOOLEAN, FALSE) AND ( \
          (nm_required_stage->>'type' = 'vulnerability_detection' AND NOT {nuclei}) \
@@ -460,12 +466,18 @@ where
 {
     let document = serde_json::to_value(ScannerRuntimeConfig::default())
         .expect("default scanner configuration must serialize");
+    let supported_budget = MAX_SERVICE_PROBES as i32;
     client
         .execute(
             "INSERT INTO scanner_runtime_configuration (scanner_id, document) \
-         SELECT scanner_id, $2 FROM scanner_info WHERE scanner_id = $1 AND deleted_at IS NULL \
+         SELECT scanner_id, jsonb_set($2::jsonb, '{service_detection,max_probes_per_endpoint}', \
+                    to_jsonb(CASE \
+                        WHEN COALESCE((scan_capabilities->>'max_supported_service_probes')::int, 0) >= $3 THEN $3::int \
+                        WHEN COALESCE((scan_capabilities->>'max_supported_service_probes')::int, 0) >= $4 THEN $4::int \
+                        ELSE 8 END)) \
+         FROM scanner_info WHERE scanner_id = $1 AND deleted_at IS NULL \
          ON CONFLICT (scanner_id) DO NOTHING;",
-            &[&scanner_id, &document],
+            &[&scanner_id, &document, &supported_budget, &PREVIOUS_SERVICE_PROBE_BUDGET],
         )
         .await?;
     client.execute(
@@ -500,6 +512,38 @@ where
             &[&scanner_id],
         )
         .await?;
+    client.execute(
+        "WITH budgets AS (
+             SELECT c.scanner_id, c.revision,
+                    CASE
+                        WHEN COALESCE((s.scan_capabilities->>'max_supported_service_probes')::int, 0) >= $2 THEN $2::int
+                        WHEN COALESCE((s.scan_capabilities->>'max_supported_service_probes')::int, 0) >= $3 THEN $3::int
+                        ELSE 8 END AS supported_budget,
+                    (c.document #>> '{service_detection,max_probes_per_endpoint}')::int AS current_budget,
+                    c.document #> '{service_detection,target_timeout_seconds}' = '15'::jsonb AS shorten_timeout
+             FROM scanner_runtime_configuration c
+             JOIN scanner_info s USING (scanner_id)
+             JOIN scanner_runtime_configuration_revision r USING (scanner_id, revision)
+             WHERE c.scanner_id = $1 AND c.updated_by_user_id IS NULL AND r.changed_by_user_id IS NULL
+               AND r.document = c.document
+               AND r.change_reason IN ('initial defaults', 'enable JARM for initial defaults', 'update service detection defaults')
+         ), defaults AS (
+             SELECT *, current_budget IN (8, $3) AND current_budget < supported_budget AS raise_budget FROM budgets
+         ), upgraded AS (
+             UPDATE scanner_runtime_configuration c SET
+               document = jsonb_set(jsonb_set(c.document, '{service_detection,max_probes_per_endpoint}',
+                 CASE WHEN d.raise_budget THEN to_jsonb(d.supported_budget) ELSE c.document #> '{service_detection,max_probes_per_endpoint}' END),
+                 '{service_detection,target_timeout_seconds}',
+                 CASE WHEN d.shorten_timeout THEN '10'::jsonb ELSE c.document #> '{service_detection,target_timeout_seconds}' END),
+               revision = c.revision + 1, updated_at = NOW()
+             FROM defaults d WHERE c.scanner_id = d.scanner_id AND c.revision = d.revision
+               AND (d.raise_budget OR d.shorten_timeout)
+             RETURNING c.scanner_id, c.revision, c.schema_version, c.document
+         ) INSERT INTO scanner_runtime_configuration_revision
+           (scanner_id, revision, schema_version, document, change_reason)
+         SELECT scanner_id, revision, schema_version, document, 'update service detection defaults' FROM upgraded;",
+        &[&scanner_id, &supported_budget, &PREVIOUS_SERVICE_PROBE_BUDGET],
+    ).await?;
     Ok(())
 }
 
@@ -829,7 +873,7 @@ mod tests {
     #[test]
     fn rejects_excessive_probe_budget() {
         let mut config = ScannerRuntimeConfig::default();
-        config.service_detection.max_probes_per_endpoint = 33;
+        config.service_detection.max_probes_per_endpoint = super::MAX_SERVICE_PROBES + 1;
         assert!(config.validate().is_err());
     }
 }
@@ -854,7 +898,7 @@ mod jarm_tests {
         let client = pool.get().await.unwrap();
         client
             .batch_execute(
-                "CREATE TEMP TABLE scanner_info (scanner_id text PRIMARY KEY, deleted_at timestamptz);
+                "CREATE TEMP TABLE scanner_info (scanner_id text PRIMARY KEY, deleted_at timestamptz, scan_capabilities jsonb DEFAULT '{}');
                  CREATE TEMP TABLE scanner_runtime_configuration (
                      scanner_id text PRIMARY KEY, document jsonb NOT NULL, revision bigint DEFAULT 1,
                      schema_version int DEFAULT 1, updated_by_user_id int, updated_at timestamptz DEFAULT NOW()
@@ -863,7 +907,7 @@ mod jarm_tests {
                      scanner_id text, document jsonb NOT NULL, revision bigint, schema_version int,
                      changed_by_user_id int, change_reason text, PRIMARY KEY(scanner_id, revision)
                  );
-                 INSERT INTO scanner_info(scanner_id) VALUES ('initial'), ('opted-out'), ('new');",
+                 INSERT INTO scanner_info(scanner_id) VALUES ('initial'), ('opted-out'), ('new'), ('fallback');",
             )
             .await
             .unwrap();
@@ -915,6 +959,43 @@ mod jarm_tests {
         let fresh = load_configuration(&client, "new").await.unwrap().unwrap();
         assert!(fresh.document.service_detection.jarm.enabled);
         assert_eq!(fresh.revision, 1);
+        assert_eq!(fresh.document.service_detection.max_probes_per_endpoint, 8);
+        assert_eq!(fresh.document.service_detection.target_timeout_seconds, 10);
+
+        let mut previous = serde_json::to_value(ScannerRuntimeConfig::default()).unwrap();
+        previous["service_detection"]["max_probes_per_endpoint"] = json!(8);
+        previous["service_detection"]["target_timeout_seconds"] = json!(15);
+        client.execute("INSERT INTO scanner_runtime_configuration(scanner_id, document) VALUES ('fallback', $1)", &[&previous]).await.unwrap();
+        let legacy = load_configuration(&client, "fallback")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.document.service_detection.max_probes_per_endpoint, 8);
+        assert_eq!(legacy.document.service_detection.target_timeout_seconds, 10);
+        client
+            .execute(
+                "UPDATE scanner_info SET scan_capabilities = $1 WHERE scanner_id = 'fallback'",
+                &[&json!({"max_supported_service_probes":MAX_SERVICE_PROBES})],
+            )
+            .await
+            .unwrap();
+        let upgraded = load_configuration(&client, "fallback")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            upgraded.document.service_detection.max_probes_per_endpoint,
+            MAX_SERVICE_PROBES
+        );
+        assert_eq!(
+            upgraded.document.service_detection.target_timeout_seconds,
+            10
+        );
+        let observed = load_configuration(&client, "fallback")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.revision, upgraded.revision);
     }
 
     #[test]
