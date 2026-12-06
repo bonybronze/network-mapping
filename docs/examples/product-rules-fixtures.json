@@ -3728,5 +3728,210 @@
       "status": "success",
       "sample_id": "deimosc2"
     }
+  },
+  {
+    "name": "pupy-reported-leaf",
+    "expected_rule_ids": [
+      "pupy_observed_leaf"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "E47DB5EF2A23A156856B5EA3B156A32FC8B26FB1A5C496F62E74C8CA8BF4B924"
+                  }
+                },
+                "chain": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_status": "suspected"
+  },
+  {
+    "name": "pupy-nearby-digest",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "e47db5ef2a23a156856b5ea3b156a32fc8b26fb1a5c496f62e74c8ca8bf4b925",
+                    "subject_dn": "CN=example.invalid",
+                    "issuer_dn": "CN=Example CA",
+                    "signature": {
+                      "self_signed": false,
+                      "signature_algorithm": {
+                        "name": "SHA256-RSA"
+                      }
+                    }
+                  }
+                },
+                "chain": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_status": "not_matched"
+  },
+  {
+    "name": "pupy-hash-in-chain-only",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                    "subject_dn": "CN=example.invalid",
+                    "issuer_dn": "CN=Example CA",
+                    "signature": {
+                      "self_signed": false,
+                      "signature_algorithm": {
+                        "name": "SHA256-RSA"
+                      }
+                    }
+                  }
+                },
+                "chain": [
+                  {
+                    "parsed": {
+                      "fingerprint_sha256": "e47db5ef2a23a156856b5ea3b156a32fc8b26fb1a5c496f62e74c8ca8bf4b924"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expected_status": "not_matched"
+  },
+  {
+    "name": "withsecure-c3-public-web-controller-build",
+    "expected_rule_ids": [
+      "withsecure_c3_management_html"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html; charset=utf-8"
+                ]
+              },
+              "body": "<html><head><title>c3</title></head><body><noscript><strong>We're sorry but c3 doesn't work properly without JavaScript enabled. Please enable it to continue.</strong></noscript><div id=app></div><script src=/js/app.d2696140.js></script></body></html>"
+            }
+          }
+        }
+      ]
+    },
+    "expected_status": "suspected"
+  },
+  {
+    "name": "withsecure-c3-ordinary-spa-with-same-title",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html; charset=utf-8"
+                ]
+              },
+              "body": "<html><head><title>c3</title></head><body><noscript><strong>We're sorry but c3 doesn't work properly without JavaScript enabled. Please enable it to continue.</strong></noscript><div id=app></div><script src=/js/app.unrelated.js></script></body></html>"
+            }
+          }
+        }
+      ]
+    },
+    "expected_status": "not_matched"
+  },
+  {
+    "name": "withsecure-c3-truncated-response",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html; charset=utf-8"
+                ]
+              },
+              "body": "<html><head><title>c3</title></head><body><noscript><strong>We're sorry but c3 doesn't work properly without JavaScript enabled. Please enable it to continue.</strong></noscript><div id=app></div><script src=/js/app.d2696140.js></script></body></html>",
+              "body_truncated": true
+            }
+          }
+        }
+      ]
+    },
+    "expected_coverage": "partial"
+  },
+  {
+    "name": "withsecure-c3-cross-origin-base",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html; charset=utf-8"
+                ]
+              },
+              "body": "<html><head><base href=\"https://other.invalid/\"><title>c3</title></head><body><noscript><strong>We're sorry but c3 doesn't work properly without JavaScript enabled. Please enable it to continue.</strong></noscript><div id=app></div><script src=/js/app.d2696140.js></script></body></html>"
+            }
+          }
+        }
+      ]
+    },
+    "expected_status": "not_matched"
   }
 ]

@@ -66,10 +66,12 @@
 
 ## 本次扩充的内置规则
 
-规则包修订仍为 **11**。默认包包含 21 条证书／HTTP 条件规则、14 条 JARM 参考规则和 5 条受控专用判定配置；其中 Sliver mTLS 要求同 SNI 证书与 JARM。已存投影通过规则包 SHA-256 识别内容变化，存量搜索结果按原观察重建。
+规则包修订为 **12**。默认包包含 23 条证书／HTTP 条件规则、14 条 JARM 参考规则和 5 条受控专用判定配置。其中 Sliver mTLS 要求同 SNI 证书与 JARM。已经使用数据库发布规则包的实例可合并、发布新版规则，并按需处理历史观察。
 
 | 产品 ID | 规则 ID | 适用证据 |
 | --- | --- | --- |
+| `pupy` | `pupy_observed_leaf` | Infoblox 研究确认的历史 Pupy RAT TLS 叶证书 SHA-256 |
+| `withsecure_c3` | `withsecure_c3_management_html` | 已发布的 C3 Web Controller 页面构建。标题、脚本禁用提示、挂载节点及构建入口来自同一份完整 HTML |
 | `poshc2` | `poshc2_default_leaf` | 默认自签名叶证书，两侧 DN 含上游的完整字段组合 |
 | `caldera` | `caldera_legacy_management_html` | 4.x 默认标题、Logo 和表单结构 |
 | `caldera` | `caldera_magma_management_html` | 5.x Magma 标题、挂载节点、同源图标和模块脚本路径 |
@@ -84,6 +86,8 @@
 | `sliver` | `sliver_mtls_listener_profile` | 公开 mTLS JARM 与同 SNI 下的空颁发者、ECDSA、两年或三年有效期等叶证书模板 |
 
 Caldera 以同一个产品 ID 展示两个版本的界面。Covenant 模板所用的单个 `<base href="/">` 保持同源，其他 `base[href]` 使页面退出匹配。Brute Ratel 和 Merlin 规则只覆盖特定历史叶证书。产品候选用于核实端口上的部署证据。
+
+Pupy 的匹配范围限于公开样本中的叶证书。WithSecure C3 的匹配范围限于对应页面构建，改版后可能需要补充样本。规则使用已有 TLS 或 HTTP 观察，保留可回放的样本及其近似反例。[回放样本](examples/product-rules-fixtures.json)
 
 ## 导出、校验和启用
 
@@ -141,7 +145,7 @@ file = "product-rules.json"
 
 Web 可直接新增 JARM，或导入合并后的完整包，校验、保存并发布即可。默认历史样本同样允许编辑、停用和下载。`origin` 为 `builtin` 或 `custom`，决定参考线索的展示标签；`overlap` 可保存研究中的指纹重合数，`evidence_id` 可保留既有佐证证据 ID。修改这些字段不会把 JARM 单独提升为 C2 归属结论。
 
-版本 1 旧包首次导入时自动升级为版本 2，补齐默认历史 JARM 和专用判定器；原 `rules` 和自定义 JARM 保留。版本 2 是完整包，缺失或空的列表不会自动补回默认规则。默认包仍为内容修订 11，统一加载的判定器修订提升为 7，存量结果按摘要和判定器修订识别过期。
+版本 1 旧包首次导入时自动升级为版本 2，补齐默认历史 JARM 和专用判定器；原 `rules` 和自定义 JARM 保留。版本 2 是完整包，缺失或空的列表不会自动补回默认规则。内置包内容修订为 12，判定器修订为 7。存量结果按摘要和判定器修订识别过期。
 
 ## 字段和条件
 

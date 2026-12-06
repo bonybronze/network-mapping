@@ -4,6 +4,8 @@
 
 ## 未发布
 
+- **C2 产品规则 v12** 新增 Pupy RAT 历史叶证书和 WithSecure C3 Web Controller 管理页。内置目录现有 24 个 C2 产品候选，沿用既有观察和「疑似」状态。[使用范围与升级](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则)
+
 - **扩展传输协议任务** UDP 默认协议增加 `quic`、`dtls`、`tftp`。服务端支持 Elasticsearch 兼容 Transport 定向盘点，为支持 38 个候选的节点更新系统默认探测预算。[部署说明](SERVICE_PROTOCOLS.md)
 
 - **HTTP/3 UDP 任务** 默认候选加入 `http3`，预览与调度检查节点能力。包含 HTTP/3 的 UDP 任务可配置 TLS 服务名和公开 CA。[任务说明](SERVICE_PROTOCOLS.md#udp-主动任务)

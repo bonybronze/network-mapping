@@ -205,6 +205,8 @@ nginx 和 Apache HTTP Server 分别通过 `tech = nginx` 和 `tech = apache` 查
 
 ### 当前支持与判断范围
 
+内置规则覆盖 **24 个 C2 产品候选 ID**。AsyncRAT 与 DcRAT 共享一个候选 ID，JARM 参考线索独立展示。
+
 | 产品 ID | 展示名称 | 依据与结果 |
 | --- | --- | --- |
 | `cobalt_strike` | Cobalt Strike / Team Server | 叶证书 SHA-256 符合公开记录的默认证书；`suspected` |
@@ -220,6 +222,8 @@ nginx 和 Apache HTTP Server 分别通过 `tech = nginx` 和 `tech = apache` 查
 | `supershell` | Supershell / Web UI | 同源落地页路径与标题，或直接登录页的标题、表单和专用资源；`suspected` |
 | `mythic` | Mythic / Web UI | 管理页标题、挂载节点、manifest 与构建脚本路径组合。`suspected`，`basis=http_management_fingerprint` |
 | `empire` | Empire / Starkiller | 管理页标题、挂载节点、模块脚本与 Starkiller 专属 `noscript` 提示组合。`suspected`，`basis=http_management_fingerprint` |
+| `pupy` | Pupy RAT | 匹配公开研究中的历史 TLS 叶证书，`suspected`。 |
+| `withsecure_c3` | WithSecure C3 / Web UI | 匹配上游发布的一种 Web Controller 页面构建，`suspected`。 |
 
 本次新增的 PoshC2、Caldera、HookBot、AdaptixC2、DeimosC2、Brute Ratel C4、Covenant、NimPlant 和 Merlin 证据条件列在[内置规则清单](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则)。
 
@@ -321,7 +325,7 @@ EXISTS(product)
 
 证据路径相对于该次服务观察，实际数组下标随观察排列变化。原始数据已清理时，详情仍可展示保存的规则依据。
 
-内置产品规则版本为 **11**。产品规则 v6 将 Sliver、Mythic 和 Empire 条件移入可独立加载的 JSON 规则包。v7 将输出收窄为 C2 候选，v8 增加 XMRig 服务声明，v9 增加四类 RAT 证书候选，v10 增加 Fennec RAT 和 CHAOS RAT，v11 增加 AsyncRAT 证书样本和 Supershell。本次在 v11 内扩充了 12 条证书、管理页和组合规则，规则包 SHA-256 随内容变化。统一规则库的判定器修订为 **7**。[新增规则与命中条件](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则)统一规则包使用格式 2，并兼容导入格式 1；管理员可在 Web 编辑和发布，包括历史 JARM 样本。结果按服务观察时间更新，旧观察或旧规则产生的结果标记为 `stale`。[规则格式、校验与回放](SERVICE_PRODUCT_RULES.md)
+内置产品规则版本为 **12**，新增 Pupy RAT 历史叶证书与 WithSecure C3 Web Controller 管理页。判定器修订为 **7**。统一规则包使用格式 2，并兼容导入格式 1。管理员可在 Web 校验、发布规则，并按需从已有观察更新存量搜索结果。旧观察或旧规则产生的结果标记为 `stale`。[新增规则与命中条件](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则) · [规则格式、校验与回放](SERVICE_PRODUCT_RULES.md)
 
 先升级服务端，再升级控制台。新版服务端立即在搜索与详情中过滤已退役的普通产品 ID。详情在原始数据确属该次服务观察时可即时重算。要从 Elasticsearch 的存量文档中清除旧条目，并统一更新产品状态和规则版本，按 [存储升级与回滚](#存储升级与回滚) 重建端点投影。重建使用原始观察，保留证据时间，无需重新探测。优先使用新索引模式，保留原索引以便回滚。
 

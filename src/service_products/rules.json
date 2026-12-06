@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "ruleset_revision": 11,
+  "ruleset_revision": 12,
   "rules": [
     {
       "id": "sliver_multiplayer_certificate",
@@ -683,6 +683,69 @@
       "references": [
         "https://github.com/Ne0nd0g/merlin/blob/v0.6.4/pkg/servers/http2/http2.go#L121"
       ]
+    },
+    {
+      "id": "pupy_observed_leaf",
+      "product": {
+        "id": "pupy",
+        "name": "Pupy RAT"
+      },
+      "source": "tls_leaf",
+      "basis": "historical_certificate_heuristic",
+      "match": {
+        "all": [
+          {
+            "field": "fingerprint_sha256",
+            "op": "eq",
+            "value": "e47db5ef2a23a156856b5ea3b156a32fc8b26fb1a5c496f62e74c8ca8bf4b924"
+          }
+        ]
+      },
+      "references": [
+        "https://blogs.infoblox.com/threat-intelligence/dog-hunt-finding-decoy-dog-toolkit-via-anomalous-dns-traffic/"
+      ]
+    },
+    {
+      "id": "withsecure_c3_management_html",
+      "product": {
+        "id": "withsecure_c3",
+        "name": "WithSecure C3",
+        "component": "Web UI"
+      },
+      "source": "http_management_page",
+      "basis": "http_management_fingerprint",
+      "match": {
+        "all": [
+          {
+            "field": "title",
+            "op": "eq",
+            "value": "c3"
+          },
+          {
+            "field": "element_text",
+            "op": "contains",
+            "selector": "body > noscript",
+            "value": "We're sorry but c3 doesn't work properly without JavaScript enabled. Please enable it to continue.",
+            "evidence_key": "javascript_warning"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body > div#app",
+            "evidence_key": "mount"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body > script[src=\"/js/app.d2696140.js\"]",
+            "evidence_key": "compiled_entrypoint"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/ReversecLabs/C3/blob/3add6eee3f503792cd58cac73b3f485a567c5353/Src/WebController/Backend/wwwroot/index.html"
+      ],
+      "prefilter": "c3"
     }
   ],
   "native_rules": [
