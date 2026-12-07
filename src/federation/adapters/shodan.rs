@@ -93,14 +93,23 @@ impl FederationAdapter for Shodan {
                 prompt: None,
             });
         }
-        let response = client
-            .get(format!("{BASE}/shodan/host/search"))
-            .query(&[
-                ("key", api_key),
-                ("query", request.query.text.as_str()),
-                ("page", &(request.page.index + 1).to_string()),
-                ("minify", "true"),
-            ])
+        let mut request_builder = client.get(format!("{BASE}/shodan/host/search")).query(&[
+            ("key", api_key),
+            ("query", request.query.text.as_str()),
+            ("page", &(request.page.index + 1).to_string()),
+            (
+                "minify",
+                if request.field_override.is_some() {
+                    "false"
+                } else {
+                    "true"
+                },
+            ),
+        ]);
+        if let Some(fields) = &request.field_override {
+            request_builder = request_builder.query(&[("fields", fields.join(","))]);
+        }
+        let response = request_builder
             .send()
             .await
             .map_err(|e| transport_error(&e))?;

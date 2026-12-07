@@ -895,18 +895,71 @@ fn dns_test_observation(name: &str) -> DnsObservation {
 }
 
 #[tokio::test]
+async fn dns_enum_batches_wait_for_current_records_to_be_searchable() {
+    let fixture = EsFixture::start();
+    let service = fixture.service();
+    let mut context = dns_test_context();
+    context.is_final = false;
+    let mut observation = dns_test_observation("hit.example");
+    observation.response_code = "NOERROR".into();
+    observation.answers.push(crate::dns::DnsAnswer {
+        record_type: "A".into(),
+        value: "192.0.2.1".into(),
+        ttl: 60,
+        priority: None,
+        weight: None,
+        port: None,
+    });
+
+    service
+        .persist_dns_observations(
+            &context,
+            "default",
+            &[observation],
+            DnsWriteMode::Fresh,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|request| {
+                request.contains("/_bulk?wait_for_active_shards=")
+                    && request.contains("&refresh=wait_for")
+            })
+    );
+}
+
+#[tokio::test]
 async fn dns_retry_reconciles_through_data_stream_across_rollover() {
     let fixture = EsFixture::start();
     let service = fixture.service();
     let context = dns_test_context();
     let observations = vec![dns_test_observation("example.com")];
     let first = service
-        .persist_dns_observations(&context, "default", &observations, DnsWriteMode::Fresh)
+        .persist_dns_observations(
+            &context,
+            "default",
+            &observations,
+            DnsWriteMode::Fresh,
+            false,
+        )
         .await
         .unwrap();
     fixture.state.lock().unwrap().dns_generation = 1;
     let retried = service
-        .persist_dns_observations(&context, "default", &observations, DnsWriteMode::Reconcile)
+        .persist_dns_observations(
+            &context,
+            "default",
+            &observations,
+            DnsWriteMode::Reconcile,
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(first, retried);
@@ -957,7 +1010,13 @@ async fn dns_retry_only_writes_missing_documents_after_rollover() {
         dns_test_observation("www.example.com"),
     ];
     service
-        .persist_dns_observations(&context, "default", &observations, DnsWriteMode::Fresh)
+        .persist_dns_observations(
+            &context,
+            "default",
+            &observations,
+            DnsWriteMode::Fresh,
+            false,
+        )
         .await
         .unwrap();
     {
@@ -973,7 +1032,13 @@ async fn dns_retry_only_writes_missing_documents_after_rollover() {
     }
 
     let references = service
-        .persist_dns_observations(&context, "default", &observations, DnsWriteMode::Reconcile)
+        .persist_dns_observations(
+            &context,
+            "default",
+            &observations,
+            DnsWriteMode::Reconcile,
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1002,7 +1067,13 @@ async fn dns_reconciliation_rejects_duplicate_id_across_backing_indices() {
     let context = dns_test_context();
     let observations = vec![dns_test_observation("example.com")];
     service
-        .persist_dns_observations(&context, "default", &observations, DnsWriteMode::Fresh)
+        .persist_dns_observations(
+            &context,
+            "default",
+            &observations,
+            DnsWriteMode::Fresh,
+            false,
+        )
         .await
         .unwrap();
     {
@@ -1017,7 +1088,13 @@ async fn dns_reconciliation_rejects_duplicate_id_across_backing_indices() {
     }
 
     let error = service
-        .persist_dns_observations(&context, "default", &observations, DnsWriteMode::Reconcile)
+        .persist_dns_observations(
+            &context,
+            "default",
+            &observations,
+            DnsWriteMode::Reconcile,
+            false,
+        )
         .await
         .unwrap_err();
     assert!(error.contains("跨 backing index 重复"));
@@ -1235,11 +1312,23 @@ async fn live_elasticsearch_accepts_fresh_and_reconciled_dns_writes() {
     let observations = vec![dns_test_observation("live-test.example")];
 
     let first = service
-        .persist_dns_observations(&context, "default", &observations, DnsWriteMode::Fresh)
+        .persist_dns_observations(
+            &context,
+            "default",
+            &observations,
+            DnsWriteMode::Fresh,
+            false,
+        )
         .await;
     let recovered = if first.is_ok() {
         service
-            .persist_dns_observations(&context, "default", &observations, DnsWriteMode::Reconcile)
+            .persist_dns_observations(
+                &context,
+                "default",
+                &observations,
+                DnsWriteMode::Reconcile,
+                false,
+            )
             .await
     } else {
         Err("fresh write failed".to_owned())

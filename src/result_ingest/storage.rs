@@ -223,7 +223,9 @@ async fn validate_task_observations(
     let targets: Vec<String> = task.get("targets");
     let kind: &str = task.get("task_kind");
     let legacy_dns = matches!(profile, "dns_ports" | "dns_full");
-    if !dns.is_empty() && (kind != "dns" || !legacy_dns && profile != "dns_records") {
+    if !dns.is_empty()
+        && (kind != "dns" || !legacy_dns && !matches!(profile, "dns_records" | "dns_enum"))
+    {
         return Err(SaveScannerResultsError::InvalidUpload(
             "task does not accept DNS observations".into(),
         ));
@@ -231,7 +233,7 @@ async fn validate_task_observations(
     let mut dns_observations = Vec::new();
     for item in dns {
         if let ScannerObservation::Dns { observation } = item {
-            super::validation::validate_dns_question(&domains, observation)?;
+            super::validation::validate_dns_question(&domains, profile, observation)?;
             dns_observations.push(observation);
         }
     }
@@ -349,7 +351,12 @@ async fn save_scanner_results_inner(
             )
             .await
             .map_err(scanner_result_database_error)?
-            .is_some_and(|row| row.get::<_, String>("scan_profile") == "dns_records");
+            .is_some_and(|row| {
+                matches!(
+                    row.get::<_, String>("scan_profile").as_str(),
+                    "dns_records" | "dns_enum"
+                )
+            });
         drop(client);
         if dns_only {
             return save_dns_scanner_results(

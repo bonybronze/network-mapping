@@ -63,6 +63,9 @@ pub(crate) async fn execute(
                 .await
                 .map_err(|error| -> Box<dyn std::error::Error> { error })
         }
+        ServerCommand::DomainScope { command } => crate::domain_scope::cli::execute(command, pool)
+            .await
+            .map_err(|error| error as Box<dyn std::error::Error>),
         ServerCommand::ScannerConfig { command } => {
             crate::scanner_config_cli::execute(command, pool)
                 .await

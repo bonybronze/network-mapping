@@ -29,6 +29,8 @@
 !source/
 !source/database/
 !source/database/**
+!source/wordlists/
+!source/wordlists/subdomains-small.txt
 !source/open_source_projects.json
 !templates/
 !templates/**

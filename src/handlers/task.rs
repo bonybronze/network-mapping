@@ -481,6 +481,7 @@ impl ScannerScanCapabilities {
                     | "service_inventory"
                     | "vulnerability_scan"
                     | "dns_records"
+                    | "dns_enum"
                     | "dns_ports"
                     | "dns_full"
                     | "udp_inventory"
@@ -3454,10 +3455,15 @@ mod tests {
                 "legacy".into(),
                 "port_only".into(),
                 "vulnerability_scan".into(),
+                "dns_enum".into(),
                 "udp_inventory".into(),
             ],
-            stages: vec!["port_discovery".into(), "vulnerability_detection".into()],
-            explicit_dns_resolvers: false,
+            stages: vec![
+                "port_discovery".into(),
+                "vulnerability_detection".into(),
+                "dns_lookup".into(),
+            ],
+            explicit_dns_resolvers: true,
             service_protocols: [
                 "dns_udp",
                 "enip_udp",

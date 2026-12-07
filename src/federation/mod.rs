@@ -7,6 +7,7 @@
 
 pub mod adapters;
 pub mod cli;
+pub(crate) mod domain;
 pub mod executor;
 pub mod ingest;
 pub mod model;

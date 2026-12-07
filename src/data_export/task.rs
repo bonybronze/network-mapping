@@ -23,6 +23,7 @@ fn millis(value: Option<DateTime<Utc>>) -> Option<i64> {
 pub struct Task {
     pub id: Uuid,
     pub created_by: i32,
+    pub dataset: String,
     pub query: String,
     pub scope: String,
     pub page_offset: Option<i64>,
@@ -59,7 +60,7 @@ pub struct Task {
     pub lease_expires_at: Option<i64>,
 }
 
-const SELECT_COLS: &str = "id, created_by, query, scope, page_offset, page_limit, sort_field, \
+const SELECT_COLS: &str = "id, created_by, dataset, query, scope, page_offset, page_limit, sort_field, \
     sort_order, fields, status, matched_total, exported_rows, file_size, sha256, error_message, \
     created_at, started_at, finished_at, scope_type, scope_id, filter, file_path, worker_id, \
     lease_expires_at, storage_plan, s3_object, s3_failed";
@@ -77,6 +78,7 @@ pub fn row_to_task(row: &Row) -> Task {
     Task {
         id: row.get("id"),
         created_by: row.get("created_by"),
+        dataset: row.get("dataset"),
         query: row.get("query"),
         scope: row.get("scope"),
         page_offset: row.get("page_offset"),
@@ -111,6 +113,7 @@ pub struct NewTask<'a> {
     pub created_by: i32,
     pub scope_type: &'a str,
     pub scope_id: i32,
+    pub dataset: &'a str,
     pub query: &'a str,
     pub filter: Value,
     pub scope: &'a str,
@@ -130,13 +133,13 @@ pub async fn create_task(pool: &Pool, new: NewTask<'_>) -> Result<Task> {
         .query_one(
             &format!(
                 "INSERT INTO data_export_task (id, created_by, scope_type, scope_id, query, filter, \
-                 scope, page_offset, page_limit, sort_field, sort_order, fields, matched_total, storage_plan) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING {SELECT_COLS}"
+                 scope, page_offset, page_limit, sort_field, sort_order, fields, matched_total, storage_plan, dataset) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING {SELECT_COLS}"
             ),
             &[
                 &new.id, &new.created_by, &new.scope_type, &new.scope_id, &new.query,
                 &new.filter, &new.scope, &new.page_offset, &new.page_limit, &new.sort_field,
-                &new.sort_order, &new.fields, &new.matched_total, &storage_plan,
+                &new.sort_order, &new.fields, &new.matched_total, &storage_plan, &new.dataset,
             ],
         )
         .await?;

@@ -98,6 +98,16 @@ impl ElasticsearchService {
             ],"must_not":exclude}},
             "aggs":{"domains":{"composite":{"size":1000,"sources":[{"name":{"terms":{"field":"domain"}}}]}}}
         });
+        self.record_domains(query, limit).await
+    }
+
+    /// Enumerates distinct `domain` values of current DNS records matching a
+    /// composite-aggregation query, bounded by `limit` (true = truncated).
+    pub(crate) async fn record_domains(
+        &self,
+        query: Value,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool), String> {
         let point_in_time = self
             .send_json_request(
                 ElasticsearchOperation::DomainFilter,

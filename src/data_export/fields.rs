@@ -20,7 +20,7 @@ impl FormatCtx {
         }
     }
 
-    fn time(&self, millis: Option<i64>) -> String {
+    pub(crate) fn time(&self, millis: Option<i64>) -> String {
         millis
             .and_then(chrono::DateTime::from_timestamp_millis)
             .map(|value| {

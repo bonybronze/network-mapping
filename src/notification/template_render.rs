@@ -97,6 +97,10 @@ pub fn sample_context(event: &str) -> Context {
             "目标监控变化",
             "规则：示例规则\n端口开放 192.0.2.1:443\n请登录平台查看变化明细。",
         ),
+        "domain.change" => (
+            "域名资产变化",
+            "范围：示例范围\n新增域名 new.example.com\n请登录平台查看变化明细。",
+        ),
         "monitor.availability" => ("目标离线", "规则：示例规则\n目标 192.0.2.1 全部端口关闭。"),
         "monitor.cert_expiring" => (
             "证书即将到期",
@@ -512,6 +516,7 @@ pub fn render(provider: &str, source: &Source, c: &Context) -> Result<Rendered> 
                 | "monitor.change"
                 | "monitor.availability"
                 | "monitor.cert_expiring"
+                | "domain.change"
         ) {
             "orange"
         } else {

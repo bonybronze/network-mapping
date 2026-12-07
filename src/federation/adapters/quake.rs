@@ -80,6 +80,16 @@ pub const BASIC_INCLUDE: &[&str] = &[
     "service.http.server",
 ];
 
+pub(in crate::federation) fn advanced_membership(capabilities: &Value) -> bool {
+    capabilities["role"].as_array().is_some_and(|roles| {
+        roles.iter().any(|role| {
+            role["fullname"].as_str().is_some_and(|name| {
+                name.contains("高级") || name.contains("终身") || name.contains("白金")
+            })
+        })
+    })
+}
+
 fn classify_code(code: &str) -> SourceError {
     match code {
         "q3005" => SourceError::transient("rate_limited"),

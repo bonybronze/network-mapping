@@ -31,15 +31,22 @@ impl CsvWriter {
         path: &std::path::Path,
         fields: &[&FieldDef],
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::create_with_labels(path, fields.iter().map(|field| field.label)).await
+    }
+
+    pub async fn create_with_labels(
+        path: &std::path::Path,
+        labels: impl IntoIterator<Item = &'static str>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let file = tokio::fs::File::create(path).await?;
         let mut writer = Self {
             file: BufWriter::with_capacity(256 * 1024, file),
             hasher: Sha256::new(),
             bytes_written: 0,
         };
-        let header = fields
-            .iter()
-            .map(|field| escape_cell(field.label))
+        let header = labels
+            .into_iter()
+            .map(escape_cell)
             .collect::<Vec<_>>()
             .join(",");
         writer.write_raw(&format!("\u{feff}{header}\r\n")).await?;
@@ -63,9 +70,20 @@ impl CsvWriter {
         fields: &[&FieldDef],
         ctx: &FormatCtx,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let row = fields
+        let cells: Vec<String> = fields
             .iter()
-            .map(|field| escape_cell(&(field.extract)(item, ctx)))
+            .map(|field| (field.extract)(item, ctx))
+            .collect();
+        self.write_cells(&cells).await
+    }
+
+    pub async fn write_cells(
+        &mut self,
+        cells: &[String],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let row = cells
+            .iter()
+            .map(|cell| escape_cell(cell))
             .collect::<Vec<_>>()
             .join(",");
         self.write_raw(&format!("{row}\r\n")).await

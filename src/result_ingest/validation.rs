@@ -59,11 +59,21 @@ pub(super) fn validate_scanner_fields(
 
 pub(super) fn validate_dns_question(
     targets: &[String],
+    profile: &str,
     observation: &crate::dns::DnsObservation,
 ) -> Result<(), SaveScannerResultsError> {
+    // Enumeration reports generated names, so the assigned targets are parent
+    // domains: a name is accepted anywhere beneath one of them.
+    let enumerating = profile == "dns_enum";
     if crate::dns::canonical_scan_domain(&observation.question.name).is_ok_and(|name| {
         targets.iter().any(|target| {
-            crate::dns::canonical_scan_domain(target).is_ok_and(|target| target == name)
+            crate::dns::canonical_scan_domain(target).is_ok_and(|target| {
+                target == name
+                    || (enumerating
+                        && name.len() > target.len()
+                        && name.ends_with(&target)
+                        && name.as_bytes()[name.len() - target.len() - 1] == b'.')
+            })
         })
     }) {
         return Ok(());

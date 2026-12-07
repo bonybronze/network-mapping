@@ -1233,7 +1233,6 @@ impl SearchGenerationConfig {
 #[serde(default)]
 pub struct AutomaticTargetConfig {
     pub search_generation: SearchGenerationConfig,
-    pub domain_discovery: crate::domain_discovery::AutomaticDomainConfig,
     pub enabled: bool,
     pub strategy: String,
     pub interval_seconds: u64,
@@ -1259,7 +1258,6 @@ impl Default for AutomaticTargetConfig {
     fn default() -> Self {
         Self {
             search_generation: SearchGenerationConfig::default(),
-            domain_discovery: Default::default(),
             enabled: false,
             strategy: "sequential_subnet".to_owned(),
             interval_seconds: 30,
@@ -1287,7 +1285,6 @@ impl Default for AutomaticTargetConfig {
 impl AutomaticTargetConfig {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.search_generation.validate()?;
-        self.domain_discovery.validate()?;
         if !matches!(
             self.strategy.as_str(),
             "sequential_subnet" | "smart_refresh"
@@ -2946,6 +2943,11 @@ pub enum ServerCommand {
     Federation {
         #[command(subcommand)]
         command: crate::federation::cli::FederationCommand,
+    },
+    /// 域名发现范围（仅需 PostgreSQL，作业由运行中的服务器执行）
+    DomainScope {
+        #[command(subcommand)]
+        command: crate::domain_scope::cli::DomainScopeCommand,
     },
     /// 扫描器运行时配置 · 网页内容富化 / JARM（仅需 PostgreSQL，下一任务边界应用）
     ScannerConfig {

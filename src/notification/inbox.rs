@@ -18,7 +18,9 @@ const MAX_BODY_CHARS: usize = 2000;
 pub(crate) fn category(event_type: &str) -> Option<&'static str> {
     match event_type {
         "task.completed" | "task.failed" | "task.cancelled" => Some("task"),
-        "monitor.change" | "monitor.availability" | "monitor.cert_expiring" => Some("monitor"),
+        "monitor.change" | "monitor.availability" | "monitor.cert_expiring" | "domain.change" => {
+            Some("monitor")
+        }
         "health.alert" | "scanner.offline" | "scanner.recovered" => Some("alert"),
         "user.login" => Some("security"),
         "report.daily" | "report.weekly" | "report.monthly" => Some("report"),
@@ -35,6 +37,11 @@ pub(crate) fn link(event_type: &str, context: &Value) -> Option<String> {
         return context["run_id"]
             .as_str()
             .map(|id| format!("/monitor?run={id}"));
+    }
+    if event_type == "domain.change" {
+        return context["scope_id"]
+            .as_str()
+            .map(|id| format!("/domain-discovery/scopes/{id}?tab=changes"));
     }
     if event_type.starts_with("report.") {
         return context["report_id"]
@@ -487,6 +494,11 @@ mod tests {
             ("monitor.change", "monitor", "/monitor?run=r1"),
             ("monitor.availability", "monitor", "/monitor?run=r1"),
             ("monitor.cert_expiring", "monitor", "/monitor?run=r1"),
+            (
+                "domain.change",
+                "monitor",
+                "/domain-discovery/scopes/s1?tab=changes",
+            ),
             ("health.alert", "alert", "/health"),
             ("scanner.offline", "alert", "/scanner"),
             ("scanner.recovered", "alert", "/scanner"),
@@ -496,7 +508,7 @@ mod tests {
             ("report.monthly", "report", "/reports/r2"),
         ] {
             assert_eq!(category, super::category(event).unwrap(), "{event}");
-            let context = json!({"task_id":"abc","run_id":"r1","report_id":"r2"});
+            let context = json!({"task_id":"abc","run_id":"r1","report_id":"r2","scope_id":"s1"});
             assert_eq!(
                 super::link(event, &context).as_deref(),
                 Some(link),

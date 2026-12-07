@@ -413,6 +413,15 @@ impl Access {
                     && path == "/api/access/verify"
                     && self.allows(ExportAudit));
         }
+        // Domain discovery scopes: read-only for restricted users with result access;
+        // which scopes/assets they see is decided by search_all_data/read_all_assets.
+        if read
+            && (path == "/api/domain-scopes"
+                || path == "/api/domain-assets/search"
+                || path.starts_with("/api/domain-scopes/"))
+        {
+            return self.allows(ReadResults);
+        }
         if *method == Method::GET && path == "/api/config/scan" {
             return self.allows(CreateScan);
         }

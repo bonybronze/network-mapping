@@ -5,6 +5,7 @@
 
 pub mod cli;
 pub mod csv;
+pub mod domain;
 pub mod fields;
 pub mod management;
 pub mod settings;

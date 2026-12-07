@@ -21,6 +21,7 @@ pub mod dns;
 pub mod dns_follow_up;
 pub mod dns_resolvers;
 pub mod domain_discovery;
+pub mod domain_scope;
 pub mod elasticsearch;
 pub mod federation;
 pub mod frontend;

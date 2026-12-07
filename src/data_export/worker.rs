@@ -19,6 +19,7 @@ use crate::system_time::GeneralSettings;
 
 use super::DataExportConfig;
 use super::csv::CsvWriter;
+use super::domain;
 use super::fields::{self, FormatCtx};
 use super::settings::{self, Plan};
 use super::storage::{Object, Storage};
@@ -190,18 +191,32 @@ async fn execute_task(
     };
     let keys: Vec<String> = serde_json::from_value(task.fields.clone())
         .map_err(|error| format!("导出字段列表解析失败：{error}"))?;
-    let fields = fields::resolve_keys(&keys)?;
+    let domain_dataset = task.dataset == domain::DATASET;
+    let fields = if domain_dataset {
+        Vec::new()
+    } else {
+        fields::resolve_keys(&keys)?
+    };
+    let domain_fields = if domain_dataset {
+        domain::resolve_keys(&keys)?
+    } else {
+        Vec::new()
+    };
     let ctx = FormatCtx::new(timezone);
     let sort = SearchSort::parse(Some(&task.sort_field), Some(&task.sort_order))?;
     let mut es_took_ms = 0;
-    let filter = elasticsearch
-        .resolve_search_filter(
-            &task.scope_type,
-            task.scope_id,
-            task.filter.clone(),
-            &mut es_took_ms,
-        )
-        .await?;
+    let filter = if domain_dataset {
+        task.filter.clone()
+    } else {
+        elasticsearch
+            .resolve_search_filter(
+                &task.scope_type,
+                task.scope_id,
+                task.filter.clone(),
+                &mut es_took_ms,
+            )
+            .await?
+    };
     tokio::fs::create_dir_all(&config.directory).await?;
     let path = config.directory.join(format!("{}-{attempt}.csv", task.id));
     let object = plan
@@ -213,22 +228,38 @@ async fn execute_task(
     if !task::register_attempt(pool, task.id, attempt, file_path, locator.as_ref()).await? {
         return Ok(());
     }
-    let Some(csv) = run_export(
-        pool,
-        config,
-        task,
-        attempt,
-        elasticsearch,
-        &filter,
-        sort,
-        &fields,
-        &ctx,
-        &path,
-        plan.batch_size,
-        cancel,
-    )
-    .await?
-    else {
+    let exported = if domain_dataset {
+        domain::run_export(
+            pool,
+            config,
+            task,
+            attempt,
+            elasticsearch,
+            &domain_fields,
+            &ctx,
+            &path,
+            plan.batch_size,
+            cancel,
+        )
+        .await?
+    } else {
+        run_export(
+            pool,
+            config,
+            task,
+            attempt,
+            elasticsearch,
+            &filter,
+            sort,
+            &fields,
+            &ctx,
+            &path,
+            plan.batch_size,
+            cancel,
+        )
+        .await?
+    };
+    let Some(csv) = exported else {
         return Ok(());
     };
     info!(event = "DataExportCsvReady", task_id = %task.id, rows = csv.rows, bytes = csv.size, elapsed_ms = started.elapsed().as_millis() as u64, query_ms = csv.query_ms, batch_size = plan.batch_size);
@@ -284,12 +315,12 @@ async fn execute_task(
     Ok(())
 }
 
-struct CsvResult {
-    size: i64,
-    sha256: String,
-    rows: i64,
-    total: Option<i64>,
-    query_ms: u64,
+pub(super) struct CsvResult {
+    pub(super) size: i64,
+    pub(super) sha256: String,
+    pub(super) rows: i64,
+    pub(super) total: Option<i64>,
+    pub(super) query_ms: u64,
 }
 
 #[allow(clippy::too_many_arguments)]

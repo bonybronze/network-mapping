@@ -198,6 +198,7 @@ pub async fn execute(
                     created_by: user.id,
                     scope_type: "global",
                     scope_id: 0,
+                    dataset: "endpoints",
                     query,
                     filter,
                     scope: scope.as_str(),

@@ -33,7 +33,7 @@ pub(crate) use feishu_ws::run as run_feishu_binding;
 pub use routes::configure;
 pub(crate) use worker::run;
 
-pub const EVENT_TYPES: [&str; 13] = [
+pub const EVENT_TYPES: [&str; 14] = [
     "health.alert",
     "scanner.offline",
     "scanner.recovered",
@@ -47,6 +47,7 @@ pub const EVENT_TYPES: [&str; 13] = [
     "monitor.change",
     "monitor.availability",
     "monitor.cert_expiring",
+    "domain.change",
 ];
 pub type Result<T> = std::result::Result<T, Error>;
 

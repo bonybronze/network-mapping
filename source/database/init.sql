@@ -123,7 +123,8 @@ ALTER TABLE scan_task ADD CONSTRAINT scan_task_profile_check
         'udp_passive',
         'dns_records',
         'dns_ports',
-        'dns_full'
+        'dns_full',
+        'dns_enum'
     ));
 DO $$
 BEGIN

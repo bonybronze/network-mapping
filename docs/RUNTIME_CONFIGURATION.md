@@ -19,6 +19,7 @@
 | `dns_resolvers` | 内置默认值 | 运行时配置 → DNS 服务器 |
 | `analytics_snapshot` | TOML `[analytics_snapshot]` | 运行时配置 → 分析快照 |
 | `report_mail` | TOML `[report_mail]`，默认关闭图片 | 运行时配置 → 报告邮件 |
+| `domain_discovery` | 内置默认值（并发 8、DNS/端口/枚举任务各 100、每轮 8） | 运行时配置 → 域名发现全局限额；无效文档回退内置默认值 |
 
 数据库中已有的配置不会被启动时的 TOML 覆盖。文件中的这些策略段只在对应数据库记录缺失时作为种子；修改文件并重启不能替代发布运行时配置。启动时仍会校验 TOML，文件必须保持合法。
 

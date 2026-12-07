@@ -713,7 +713,32 @@ Content-Type: application/json
 - 用户权限过滤由服务端固定注入，搜索语法不能覆盖；
 - 当前不开放任意 `scan_observation.data` JSON 路径和正则搜索。
 
-## 10. 兼容旧版搜索
+## 10. 域名资产搜索
+
+域名发现（发现范围）产生的域名资产保存在独立的 Elasticsearch 索引中，不属于上述端点搜索结果。搜索页选择“域名资产”模式，或直接调用接口：
+
+```text
+GET /api/domain-assets/search?q=<语句>&scope=<范围 ID，可选>&sort=first_seen&order=desc&size=50&after=<上一页返回的 next>
+```
+
+语法与上文相同（`字段 运算符 值`、`AND`/`OR`/`NOT`、括号、`IN (...)`、`EXISTS(字段)`），直接输入关键词按域名包含匹配。字段可带 `domain_asset.` 前缀，如 `domain_asset.status = resolved`。
+
+| 字段 | 说明 |
+|---|---|
+| `domain`（`name`） | 域名，支持 `*.example.com` |
+| `suffix`（`root`） | 所属根域 |
+| `label` | 域名标签 |
+| `status` | `candidate` / `resolved` / `unresolved` / `wildcard_only` / `stale` / `excluded` |
+| `source` | 发现来源：`seed`、`manual`、`ct_crtsh`、`local_inventory`、`dns_graph`、`tls_san`、`bruteforce`、`permutation`、`related_root` |
+| `confidence`、`depth` | 置信度（0–100）、发现深度 |
+| `first_seen`、`last_seen`、`last_resolved` | 时间字段，支持相对时间如 `now-7d` |
+| `ip`（`address`）、`cname` | 解析结果；`ip` 支持 CIDR |
+| `authorized` | 是否解析到范围授权网段 |
+| `scope` | 发现范围 ID |
+
+可见范围沿用现有权限：只能搜索自己可见的发现范围；拥有 `search_all_data` 可搜索所有范围，列表项的 `detail_allowed` 表示是否可打开资产详情（他人范围需 `read_all_assets`）。结果使用 `search_after` 游标分页，响应的 `next` 为空表示没有更多结果。
+
+## 11. 兼容旧版搜索
 
 `POST /api/search/v2` 接受旧版单条件输入：
 
@@ -739,7 +764,7 @@ GET /api/search/banner
 
 新客户端应只使用 `/api/search/v2`，避免把查询拆分为互斥的搜索类型。
 
-## 11. 当前边界与后续方向
+## 12. 当前边界与后续方向
 
 当前版本尚未提供：
 

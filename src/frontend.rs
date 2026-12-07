@@ -57,6 +57,7 @@ const SPA_ROUTES: &[&str] = &[
     "/open-platform/roles",
     "/open-platform/docs",
     "/developer/open-api",
+    "/domain-discovery",
 ];
 
 const REQUIRED_FRONTEND_FILES: &[&str] = &["index.html", "login.html", "search.html", "asset.html"];
@@ -167,6 +168,16 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 
     cfg.service(
         web::resource("/reports/{report_id}")
+            .route(web::get().to(spa_entry))
+            .route(web::head().to(spa_entry)),
+    )
+    .service(
+        web::resource("/domain-discovery/scopes/{scope_id}")
+            .route(web::get().to(spa_entry))
+            .route(web::head().to(spa_entry)),
+    )
+    .service(
+        web::resource("/domains/{domain}")
             .route(web::get().to(spa_entry))
             .route(web::head().to(spa_entry)),
     )

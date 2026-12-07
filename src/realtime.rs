@@ -74,6 +74,8 @@ const ROUTES: &[(&str, &str)] = &[
     ("/api/federation/runs/events", "federation"),
     ("/api/federation/runs/{id}/events", "federation"),
     ("/api/domain-discovery/jobs/events", "discovery"),
+    ("/api/domain-scopes/events", "domain_scopes"),
+    ("/api/domain-scopes/{id}/events", "domain_scopes"),
     ("/api/domain-discovery/jobs/{id}/events", "discovery"),
     ("/api/reports/events", "reports"),
     ("/api/reports/{id}/events", "reports"),
@@ -117,6 +119,7 @@ pub(crate) fn query_path(path: &str) -> Option<&str> {
             | "/api/data-export/tasks"
             | "/api/federation/runs"
             | "/api/domain-discovery/jobs"
+            | "/api/domain-scopes"
             | "/api/reports"
             | "/api/target-monitor/rules"
             | "/api/target-monitor/changes"
@@ -143,6 +146,7 @@ pub(crate) fn query_path(path: &str) -> Option<&str> {
         "/api/reports/",
         "/api/federation/runs/",
         "/api/domain-discovery/jobs/",
+        "/api/domain-scopes/",
     ]
     .iter()
     .any(|prefix| {
@@ -411,7 +415,7 @@ impl Scope {
             "dashboard" => {
                 change.owner.is_none() || user.role == 1 || change.owner == Some(user.id)
             }
-            "exports" | "tasks" | "monitor_rules" | "monitor_runs" => {
+            "exports" | "tasks" | "monitor_rules" | "monitor_runs" | "domain_scopes" => {
                 user.role == 1 || change.owner == Some(user.id)
             }
             _ => true,

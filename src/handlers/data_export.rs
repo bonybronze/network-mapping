@@ -101,6 +101,10 @@ pub(crate) async fn get_schema(
         "data": {
             "fields": fields::catalog_json(),
             "default_fields": fields::default_keys(),
+            "domain_assets": {
+                "fields": crate::data_export::domain::catalog_json(),
+                "default_fields": crate::data_export::domain::default_keys(),
+            },
             "limits": {"max_rows": config.max_rows, "retention_days": config.retention_days},
         }
     }))
@@ -109,16 +113,71 @@ pub(crate) async fn get_schema(
 #[derive(Deserialize)]
 pub(crate) struct PreviewBody {
     query: String,
+    #[serde(default)]
+    dataset: String,
+}
+
+/// Domain-asset datasets: the visible-scope filter and the number of matches.
+#[allow(clippy::result_large_err)]
+async fn domain_filter(
+    req: &HttpRequest,
+    pool: &Pool,
+    elasticsearch: &ElasticsearchService,
+    user: &UserBaseI,
+    query: &str,
+) -> Result<(serde_json::Value, i64), HttpResponse> {
+    let viewer = crate::domain_scope::Viewer::from_request(req, user);
+    let filter = match crate::domain_scope::export_filter(pool, &viewer, query).await {
+        Ok(Some(filter)) => filter,
+        Ok(None) => return Ok((json!({"match_none": {}}), 0)),
+        Err(error) if error.status == actix_web::http::StatusCode::BAD_REQUEST => {
+            return Err(HttpResponse::UnprocessableEntity().json(json!({
+                "success": false, "code": "SEARCH_SYNTAX_ERROR",
+                "message": error.message.unwrap_or_else(|| error.code.to_owned()),
+            })));
+        }
+        Err(_) => {
+            return Err(HttpResponse::ServiceUnavailable()
+                .json(json!({"success": false, "message": "域名发现暂时不可用"})));
+        }
+    };
+    match elasticsearch
+        .domain_asset_search(&json!({"size": 0, "track_total_hits": true, "query": filter}))
+        .await
+    {
+        Ok(result) => Ok((
+            filter,
+            result
+                .pointer("/hits/total/value")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
+        )),
+        Err(error) => {
+            tracing::error!(event = "DataExportDomainCountError", %error);
+            Err(HttpResponse::ServiceUnavailable()
+                .json(json!({"success": false, "message": "域名资产存储暂时不可用"})))
+        }
+    }
 }
 
 /// 匹配条数预览（本地索引口径，不触发联测）。
 #[post("/api/data-export/preview")]
 pub(crate) async fn preview(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
     elasticsearch: web::Data<ElasticsearchService>,
     user: UserBaseI,
     body: web::Json<PreviewBody>,
 ) -> impl Responder {
     let query = body.query.trim();
+    if body.dataset == crate::data_export::domain::DATASET {
+        return match domain_filter(&req, &pool, &elasticsearch, &user, query).await {
+            Ok((_, total)) => {
+                HttpResponse::Ok().json(json!({"success": true, "data": {"matched_total": total}}))
+            }
+            Err(response) => response,
+        };
+    }
     let filter = match compile_filter(query) {
         Ok(filter) => filter,
         Err(response) => return response,
@@ -149,6 +208,8 @@ pub(crate) struct CreateBody {
     sort_field: Option<String>,
     sort_order: Option<String>,
     fields: Option<Vec<String>>,
+    #[serde(default)]
+    dataset: String,
 }
 
 fn default_scope() -> String {
@@ -415,6 +476,71 @@ pub(crate) async fn create_task(
         return bad("数据导出功能未启用");
     }
     let query = body.query.trim();
+    let domain_dataset = body.dataset == crate::data_export::domain::DATASET;
+    if !domain_dataset && !body.dataset.is_empty() && body.dataset != "endpoints" {
+        return bad("dataset 必须是 endpoints 或 domain_assets");
+    }
+    if domain_dataset {
+        if body.scope != "all" {
+            return bad("域名资产导出仅支持导出全部匹配结果");
+        }
+        let keys = body
+            .fields
+            .clone()
+            .unwrap_or_else(crate::data_export::domain::default_keys);
+        if let Err(message) = crate::data_export::domain::resolve_keys(&keys) {
+            return bad(message);
+        }
+        let (filter, matched_total) =
+            match domain_filter(&req, &pool, &elasticsearch, &user, query).await {
+                Ok(found) => found,
+                Err(response) => return response,
+            };
+        if matched_total > config.max_rows as i64 {
+            return bad(format!(
+                "匹配 {matched_total} 条，超过单任务导出上限 {} 条，请缩小查询范围",
+                config.max_rows
+            ));
+        }
+        let storage_plan = match settings::plan(&pool, &config, &server.encrypt_key).await {
+            Ok(plan) => plan,
+            Err(error) => {
+                tracing::warn!(event = "DataExportPlanFailed", %error);
+                return HttpResponse::ServiceUnavailable().json(json!({
+                    "success": false, "message": "导出存储设置暂时不可用"
+                }));
+            }
+        };
+        let id = Uuid::now_v7();
+        let created = task::create_task(
+            &pool,
+            NewTask {
+                id,
+                created_by: user.id,
+                scope_type: "user",
+                scope_id: user.id,
+                dataset: crate::data_export::domain::DATASET,
+                query,
+                filter,
+                scope: "all",
+                page_offset: None,
+                page_limit: None,
+                sort_field: "last_seen",
+                sort_order: "desc",
+                fields: json!(keys),
+                matched_total: Some(matched_total),
+                storage_plan,
+            },
+        )
+        .await;
+        return match created {
+            Ok(t) => {
+                audit(&pool, &req, &user, "create", id, "success").await;
+                HttpResponse::Ok().json(json!({"success": true, "data": t}))
+            }
+            Err(error) => server_error(error.to_string()),
+        };
+    }
     let filter = match compile_filter(query) {
         Ok(filter) => filter,
         Err(response) => return response,
@@ -477,6 +603,7 @@ pub(crate) async fn create_task(
             created_by: user.id,
             scope_type,
             scope_id,
+            dataset: "endpoints",
             query,
             filter,
             scope: &body.scope,

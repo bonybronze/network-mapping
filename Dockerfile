@@ -49,6 +49,7 @@ COPY docker/config.example.toml ./config.toml
 COPY docker/config.example.toml ./docker/config.example.toml
 
 COPY source/database ./source/database
+COPY source/wordlists/subdomains-small.txt ./source/wordlists/subdomains-small.txt
 COPY source/open_source_projects.json ./source/open_source_projects.json
 COPY templates ./templates
 COPY assets/fonts ./assets/fonts

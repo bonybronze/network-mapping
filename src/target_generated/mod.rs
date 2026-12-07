@@ -98,7 +98,6 @@ pub struct AutomaticTargetStatus {
     common_ports: String,
     repeat_after_seconds: u64,
     families: Vec<FamilyStatus>,
-    domain_discovery: Value,
 }
 
 impl AutomaticTargetService {
@@ -512,11 +511,6 @@ impl AutomaticTargetService {
             common_ports: self.policy.common_ports.clone(),
             repeat_after_seconds: self.policy.repeat_after_seconds,
             families,
-            domain_discovery: crate::domain_discovery::automatic::status(
-                &client,
-                &self.policy.domain_discovery,
-            )
-            .await?,
         })
     }
 

@@ -36,6 +36,9 @@ CREATE INDEX IF NOT EXISTS idx_data_export_task_owner
 CREATE INDEX IF NOT EXISTS idx_data_export_task_claim
     ON data_export_task(status, lease_expires_at);
 
+-- dataset: `endpoints` (search DSL over scan endpoints) or `domain_assets` (domain discovery).
+ALTER TABLE data_export_task ADD COLUMN IF NOT EXISTS dataset TEXT NOT NULL DEFAULT 'endpoints';
+
 ALTER TABLE data_export_task
     ADD COLUMN IF NOT EXISTS storage_plan JSONB,
     ADD COLUMN IF NOT EXISTS s3_object JSONB,

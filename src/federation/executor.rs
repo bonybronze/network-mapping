@@ -185,18 +185,7 @@ pub fn resolve_source_window(source: &Source, run_window: u32) -> Option<u32> {
 /// 会员能力是否允许远端时间过滤（probe 结果未知时保守不传）。
 fn membership_allows_time(kind: SourceKind, capabilities: Option<&Value>) -> bool {
     match kind {
-        SourceKind::Quake => capabilities
-            .and_then(|caps| caps.get("role"))
-            .and_then(Value::as_array)
-            .is_some_and(|roles| {
-                roles.iter().any(|role| {
-                    role.get("fullname")
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| {
-                            name.contains("高级") || name.contains("终身") || name.contains("白金")
-                        })
-                })
-            }),
+        SourceKind::Quake => capabilities.is_some_and(adapters::quake::advanced_membership),
         SourceKind::Fofa => capabilities
             .and_then(|caps| caps.get("isvip"))
             .and_then(Value::as_bool)

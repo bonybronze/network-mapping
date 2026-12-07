@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 
+mod domain_assets;
+pub(crate) use domain_assets::reversed_domain;
 mod domain_discovery;
 mod os_detection;
 pub(crate) mod product_rules;
@@ -223,6 +225,7 @@ struct ElasticsearchInner {
     search_value_cache: Arc<search_values::SearchValueCache>,
     scan_indices_ready: AtomicBool,
     observation_compatibility_ready: AtomicBool,
+    domain_asset_index_ready: AtomicBool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -537,6 +540,7 @@ impl ElasticsearchService {
                 search_value_cache: Arc::new(search_values::SearchValueCache::default()),
                 scan_indices_ready: AtomicBool::new(false),
                 observation_compatibility_ready: AtomicBool::new(false),
+                domain_asset_index_ready: AtomicBool::new(false),
             }),
         })
     }
@@ -1639,6 +1643,7 @@ impl ElasticsearchService {
         tenant_id: &str,
         observations: &[DnsObservation],
         mode: DnsWriteMode,
+        wait_for_current_records: bool,
     ) -> Result<Vec<String>, String> {
         if !self.enabled() {
             return Err("Elasticsearch 未启用，无法保存 DNS 观察".to_owned());
@@ -1736,10 +1741,15 @@ impl ElasticsearchService {
             .persist_dns_observation_documents(context, &observation_documents, mode)
             .await?;
         if !record_bulk.is_empty() {
+            let refresh = if wait_for_current_records {
+                "&refresh=wait_for"
+            } else {
+                ""
+            };
             let response = self
                 .send_bulk_with_retry(
                     &format!(
-                        "/_bulk?wait_for_active_shards={}",
+                        "/_bulk?wait_for_active_shards={}{refresh}",
                         self.inner.config.write_wait_for_active_shards
                     ),
                     &record_bulk,

@@ -309,11 +309,6 @@ pub async fn init_database_table(
         .await?;
     transaction
         .batch_execute(include_str!(
-            "../../source/database/migrate_automatic_domain.sql"
-        ))
-        .await?;
-    transaction
-        .batch_execute(include_str!(
             "../../source/database/migrate_outbound_proxy_settings.sql"
         ))
         .await?;
@@ -369,6 +364,11 @@ pub async fn init_database_table(
     transaction
         .batch_execute(include_str!(
             "../../source/database/migrate_resource_events.sql"
+        ))
+        .await?;
+    transaction
+        .batch_execute(include_str!(
+            "../../source/database/migrate_domain_scope.sql"
         ))
         .await?;
     transaction.commit().await?;

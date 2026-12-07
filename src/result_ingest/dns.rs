@@ -184,14 +184,16 @@ pub(crate) async fn save_dns_scanner_results(
     }
     let profile: &str = task.get("scan_profile");
     let legacy_dns = matches!(profile, "dns_ports" | "dns_full");
-    if task.get::<_, &str>("task_kind") != "dns" || (!legacy_dns && profile != "dns_records") {
+    if task.get::<_, &str>("task_kind") != "dns"
+        || (!legacy_dns && !matches!(profile, "dns_records" | "dns_enum"))
+    {
         return Err(SaveScannerResultsError::InvalidUpload(
             "task does not accept DNS observations".into(),
         ));
     }
     let dns_targets: Vec<String> = task.get("dns_targets");
     for observation in &observations {
-        super::validation::validate_dns_question(&dns_targets, observation)?;
+        super::validation::validate_dns_question(&dns_targets, profile, observation)?;
     }
 
     let task_db_id: i32 = task.get("task_id");
@@ -373,9 +375,17 @@ pub(crate) async fn save_dns_scanner_results(
         "DNS 批次写入租约已领取"
     );
     let stage = WriteStage::new("write_dns_elasticsearch");
+    // The domain-scope reconciler searches these records as soon as the
+    // execution succeeds. Every batch must be visible, even if the final batch is empty.
     let dns_references = match tokio::time::timeout(
         DNS_BATCH_WRITE_TIMEOUT,
-        elasticsearch.persist_dns_observations(&context, "default", &observations, write_mode),
+        elasticsearch.persist_dns_observations(
+            &context,
+            "default",
+            &observations,
+            write_mode,
+            profile == "dns_enum",
+        ),
     )
     .await
     {

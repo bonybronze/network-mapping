@@ -18,13 +18,13 @@ use crate::config::{
 use crate::monitor::MonitorHandle;
 use crate::runtime_config::{
     ANALYTICS_SNAPSHOT_NAMESPACE, AUTOMATIC_TARGET_NAMESPACE, DNS_FOLLOW_UP_NAMESPACE,
-    DNS_RESOLVERS_NAMESPACE, FEDERATION_NAMESPACE, GENERAL_NAMESPACE, MONITOR_NAMESPACE,
-    PersistError, REPORT_MAIL_NAMESPACE, REQUESTS_NAMESPACE, RuntimeConfigResponse,
-    RuntimeSettings, SCAN_ROUTING_NAMESPACE, SCANNER_HEALTH_NAMESPACE, SYSLOG_NAMESPACE,
-    UpdateRuntimeConfigRequest, parse_analytics_snapshot, parse_automatic_target,
-    parse_dns_follow_up, parse_dns_resolvers, parse_federation, parse_general, parse_monitor,
-    parse_report_mail, parse_requests, parse_scan_routing, parse_scanner_health, parse_syslog,
-    persist,
+    DNS_RESOLVERS_NAMESPACE, DOMAIN_DISCOVERY_NAMESPACE, FEDERATION_NAMESPACE, GENERAL_NAMESPACE,
+    MONITOR_NAMESPACE, PersistError, REPORT_MAIL_NAMESPACE, REQUESTS_NAMESPACE,
+    RuntimeConfigResponse, RuntimeSettings, SCAN_ROUTING_NAMESPACE, SCANNER_HEALTH_NAMESPACE,
+    SYSLOG_NAMESPACE, UpdateRuntimeConfigRequest, parse_analytics_snapshot, parse_automatic_target,
+    parse_dns_follow_up, parse_dns_resolvers, parse_domain_discovery, parse_federation,
+    parse_general, parse_monitor, parse_report_mail, parse_requests, parse_scan_routing,
+    parse_scanner_health, parse_syslog, persist,
 };
 use crate::statistics::{
     NAMESPACE as STATISTICS_CACHE_NAMESPACE, parse_config as parse_statistics_cache,
@@ -245,6 +245,10 @@ async fn get_runtime_config_h(
             let value = settings.federation.get().await;
             HttpResponse::Ok().json(json!({"success": true, "data": RuntimeConfigResponse { namespace: FEDERATION_NAMESPACE, revision: value.revision, document: value.value }}))
         }
+        DOMAIN_DISCOVERY_NAMESPACE => {
+            let value = settings.domain_discovery.get().await;
+            HttpResponse::Ok().json(json!({"success": true, "data": RuntimeConfigResponse { namespace: DOMAIN_DISCOVERY_NAMESPACE, revision: value.revision, document: value.value }}))
+        }
         _ => {
             HttpResponse::NotFound().json(json!({"success": false, "message": "未知运行时配置域"}))
         }
@@ -267,6 +271,7 @@ pub(crate) async fn runtime_config_history(
             | SCANNER_HEALTH_NAMESPACE
             | STATISTICS_CACHE_NAMESPACE
             | SYSLOG_NAMESPACE
+            | DOMAIN_DISCOVERY_NAMESPACE
             | crate::limits::NAMESPACE
     ) {
         return HttpResponse::NotFound()
@@ -434,6 +439,12 @@ async fn save_runtime_config_h(
         FEDERATION_NAMESPACE => {
             publish!(FEDERATION_NAMESPACE, parse_federation, federation, |_| {})
         }
+        DOMAIN_DISCOVERY_NAMESPACE => publish!(
+            DOMAIN_DISCOVERY_NAMESPACE,
+            parse_domain_discovery,
+            domain_discovery,
+            |_| {}
+        ),
         _ => {
             HttpResponse::NotFound().json(json!({"success": false, "message": "未知运行时配置域"}))
         }

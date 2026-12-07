@@ -34,6 +34,7 @@ pub const ANALYTICS_SNAPSHOT_NAMESPACE: &str = "analytics_snapshot";
 pub const SYSLOG_NAMESPACE: &str = crate::syslog::config::NAMESPACE;
 
 pub const FEDERATION_NAMESPACE: &str = crate::federation::policy::NAMESPACE;
+pub const DOMAIN_DISCOVERY_NAMESPACE: &str = crate::domain_scope::runtime::NAMESPACE;
 
 #[derive(Clone, Debug)]
 pub struct Versioned<T> {
@@ -90,6 +91,7 @@ pub struct RuntimeSettings {
     pub report_mail: RuntimeConfig<crate::reports::mail_config::ReportMailConfig>,
     pub syslog: RuntimeConfig<crate::syslog::SyslogConfig>,
     pub federation: RuntimeConfig<crate::federation::policy::FederationPolicy>,
+    pub domain_discovery: RuntimeConfig<crate::domain_scope::runtime::DomainDiscoveryConfig>,
 }
 
 #[derive(Clone)]
@@ -128,7 +130,7 @@ impl RuntimeSettings {
         pool: &Pool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let client = pool.get().await?;
-        let rows = client.query("SELECT namespace, document, revision FROM runtime_configuration WHERE namespace IN ('monitor', 'scanner_health', 'scan_routing', 'automatic_target', 'federation');", &[]).await?;
+        let rows = client.query("SELECT namespace, document, revision FROM runtime_configuration WHERE namespace IN ('monitor', 'scanner_health', 'scan_routing', 'automatic_target', 'federation', 'domain_discovery');", &[]).await?;
         for row in rows {
             let namespace: String = row.get("namespace");
             let document: Value = row.get("document");
@@ -170,6 +172,14 @@ impl RuntimeSettings {
                     self.federation
                         .replace(
                             parse_federation(document).map_err(std::io::Error::other)?,
+                            revision,
+                        )
+                        .await
+                }
+                DOMAIN_DISCOVERY_NAMESPACE => {
+                    self.domain_discovery
+                        .replace(
+                            parse_domain_discovery(document).map_err(std::io::Error::other)?,
                             revision,
                         )
                         .await
@@ -292,6 +302,14 @@ impl RuntimeSettings {
                 Default::default(),
                 Default::default(),
                 crate::federation::policy::FederationPolicy::validate,
+            )
+            .await?,
+            domain_discovery: load_namespace(
+                pool,
+                DOMAIN_DISCOVERY_NAMESPACE,
+                Default::default(),
+                Default::default(),
+                crate::domain_scope::runtime::DomainDiscoveryConfig::validate,
             )
             .await?,
         })
@@ -537,6 +555,15 @@ pub fn parse_analytics_snapshot(value: Value) -> Result<AnalyticsSnapshotConfig,
 
 pub fn parse_syslog(value: Value) -> Result<crate::syslog::SyslogConfig, String> {
     parse(value, crate::syslog::SyslogConfig::validate)
+}
+
+pub fn parse_domain_discovery(
+    value: Value,
+) -> Result<crate::domain_scope::runtime::DomainDiscoveryConfig, String> {
+    parse(
+        value,
+        crate::domain_scope::runtime::DomainDiscoveryConfig::validate,
+    )
 }
 
 pub fn parse_federation(

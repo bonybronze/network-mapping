@@ -249,7 +249,7 @@ pub(crate) async fn retry_task(
         .is_some_and(|metadata| metadata.get("automatic_domain").is_some())
     {
         return HttpResponse::Forbidden()
-            .json(json!({"success":false,"message":"域名自动发现任务由原规则调度重试"}));
+            .json(json!({"success":false,"message":"旧版自动域名发现任务已下线"}));
     }
     if generation_metadata
         .as_ref()

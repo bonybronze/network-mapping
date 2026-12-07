@@ -11,6 +11,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
     crate::notification::configure(cfg);
     crate::target_monitor::configure(cfg);
     crate::domain_discovery::configure(cfg);
+    crate::domain_scope::configure(cfg);
     crate::threat_intel::configure(cfg);
     reports(cfg);
     identity(cfg);
