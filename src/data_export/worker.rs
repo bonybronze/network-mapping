@@ -216,6 +216,7 @@ async fn execute_task(
                 &mut es_took_ms,
             )
             .await?
+            .0
     };
     tokio::fs::create_dir_all(&config.directory).await?;
     let path = config.directory.join(format!("{}-{attempt}.csv", task.id));

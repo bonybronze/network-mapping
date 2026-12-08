@@ -15,6 +15,30 @@ pub struct Limits {
     pub discovery_names: usize,
     pub certificate_names: usize,
     pub evidence_excerpt_bytes: usize,
+    #[serde(default = "default_ct_response_mib")]
+    pub ct_response_mib: usize,
+    #[serde(default = "default_ct_source_rows")]
+    pub ct_source_rows: usize,
+    #[serde(default = "default_ct_certificates")]
+    pub ct_certificates: usize,
+    #[serde(default = "default_ct_concurrency")]
+    pub ct_concurrency: usize,
+}
+
+const fn default_ct_response_mib() -> usize {
+    32
+}
+
+const fn default_ct_source_rows() -> usize {
+    50_000
+}
+
+const fn default_ct_certificates() -> usize {
+    1_000
+}
+
+const fn default_ct_concurrency() -> usize {
+    8
 }
 
 impl Default for Limits {
@@ -23,6 +47,10 @@ impl Default for Limits {
             discovery_names: 10_000,
             certificate_names: 20_000,
             evidence_excerpt_bytes: DEFAULT_EXCERPT_BYTES,
+            ct_response_mib: default_ct_response_mib(),
+            ct_source_rows: default_ct_source_rows(),
+            ct_certificates: default_ct_certificates(),
+            ct_concurrency: default_ct_concurrency(),
         }
     }
 }
@@ -38,6 +66,10 @@ impl Limits {
                 128,
                 4096,
             ),
+            ("ct_response_mib", self.ct_response_mib, 1, 64),
+            ("ct_source_rows", self.ct_source_rows, 1, 100_000),
+            ("ct_certificates", self.ct_certificates, 1, 2_000),
+            ("ct_concurrency", self.ct_concurrency, 1, 16),
         ] {
             if !(minimum..=maximum).contains(&value) {
                 return Err(format!("{name} 必须介于 {minimum} 和 {maximum} 之间"));
@@ -101,13 +133,21 @@ pub struct LimitsPatch {
     certificate_names: Option<usize>,
     #[arg(long)]
     evidence_excerpt_bytes: Option<usize>,
+    #[arg(long, help = "每个 crt.sh JSON 响应的 MiB 上限（1–64）")]
+    ct_response_mib: Option<usize>,
+    #[arg(long, help = "每个 crt.sh JSON 响应的处理行数（1–100000）")]
+    ct_source_rows: Option<usize>,
+    #[arg(long, help = "每份快照保留的证书记录数（1–2000）")]
+    ct_certificates: Option<usize>,
+    #[arg(long, help = "每项发现作业的 crt.sh 请求并发数（1–16）")]
+    ct_concurrency: Option<usize>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum LimitsCommand {
     /// 查看生效值和配置修订
     Show,
-    /// 更新指定字段（发现名称 1–20000，SAN 1–40000，摘录 128–4096 字节）
+    /// 更新指定的发现或证据上限
     Set {
         #[command(flatten)]
         patch: LimitsPatch,
@@ -139,6 +179,10 @@ pub(crate) async fn execute(
             if patch.discovery_names.is_none()
                 && patch.certificate_names.is_none()
                 && patch.evidence_excerpt_bytes.is_none()
+                && patch.ct_response_mib.is_none()
+                && patch.ct_source_rows.is_none()
+                && patch.ct_certificates.is_none()
+                && patch.ct_concurrency.is_none()
             {
                 return Err("请至少指定一个上限参数".into());
             }
@@ -152,6 +196,14 @@ pub(crate) async fn execute(
                 evidence_excerpt_bytes: patch
                     .evidence_excerpt_bytes
                     .unwrap_or(current.value.evidence_excerpt_bytes),
+                ct_response_mib: patch
+                    .ct_response_mib
+                    .unwrap_or(current.value.ct_response_mib),
+                ct_source_rows: patch.ct_source_rows.unwrap_or(current.value.ct_source_rows),
+                ct_certificates: patch
+                    .ct_certificates
+                    .unwrap_or(current.value.ct_certificates),
+                ct_concurrency: patch.ct_concurrency.unwrap_or(current.value.ct_concurrency),
             };
             (
                 value,
@@ -208,5 +260,24 @@ mod tests {
         limits.certificate_names = 19_999;
         assert!(limits.validate().is_err());
         assert_eq!(excerpt("a证据", 5), "a证");
+    }
+
+    #[test]
+    fn older_job_snapshots_and_runtime_documents_get_new_ct_defaults() {
+        let mut limits = parse(json!({
+            "discovery_names": 8_000,
+            "certificate_names": 18_000,
+            "evidence_excerpt_bytes": 512
+        }))
+        .unwrap();
+        assert_eq!(limits.discovery_names, 8_000);
+        assert_eq!(limits.certificate_names, 18_000);
+        assert_eq!(limits.evidence_excerpt_bytes, 512);
+        assert_eq!(limits.ct_response_mib, 32);
+        assert_eq!(limits.ct_source_rows, 50_000);
+        assert_eq!(limits.ct_certificates, 1_000);
+        assert_eq!(limits.ct_concurrency, 8);
+        limits.ct_concurrency = 0;
+        assert!(limits.validate().is_err());
     }
 }

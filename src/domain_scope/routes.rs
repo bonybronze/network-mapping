@@ -4,6 +4,7 @@ use super::{Error, Result, Viewer};
 use crate::admin::UserBaseI;
 use crate::audit::AuditContext;
 use crate::elasticsearch::ElasticsearchService;
+use crate::system_maintenance::SystemMaintenanceState;
 use actix_web::{HttpRequest, HttpResponse, http::StatusCode, web};
 use deadpool_postgres::Pool;
 use serde::{Deserialize, Serialize};
@@ -122,6 +123,7 @@ async fn create(
 async fn detail(
     req: HttpRequest,
     pool: web::Data<Pool>,
+    maintenance: web::Data<SystemMaintenanceState>,
     user: UserBaseI,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
@@ -142,6 +144,13 @@ async fn detail(
                 .map(|row| row.get(0));
             scope["port_follow_up_enabled"] =
                 json!(policy.is_some_and(|policy| policy["enabled"] == true));
+            if let Ok(config) = store::Scope::from_row(&row) {
+                let paused = maintenance.snapshot().await.enabled;
+                match super::scheduler::dns_resolution_blocker(&client, &config, paused).await {
+                    Ok(blocker) => scope["dns_resolution_blocker"] = json!(blocker),
+                    Err(error) => tracing::warn!(event = "DomainScopeDnsStatusFailed", %error),
+                }
+            }
             Ok(scope)
         }
         .await,
@@ -220,14 +229,30 @@ async fn run(
     )
 }
 
+#[derive(Deserialize)]
+struct PageQuery {
+    page: Option<u32>,
+    page_size: Option<u32>,
+}
+
+impl PageQuery {
+    fn bounds(&self) -> (i64, i64) {
+        let limit = i64::from(self.page_size.unwrap_or(20).clamp(1, 200));
+        let offset = i64::from(self.page.unwrap_or(1).max(1) - 1) * limit;
+        (limit, offset)
+    }
+}
+
 async fn runs(
     req: HttpRequest,
     pool: web::Data<Pool>,
     user: UserBaseI,
     id: web::Path<Uuid>,
+    query: web::Query<PageQuery>,
 ) -> HttpResponse {
     let viewer = Viewer::from_request(&req, &user);
-    respond(store::runs(&pool, &viewer, *id).await)
+    let (limit, offset) = query.bounds();
+    respond(store::runs(&pool, &viewer, *id, limit, offset).await)
 }
 
 fn buckets(result: &Value, name: &str) -> Value {
@@ -494,6 +519,8 @@ async fn resolve(
 #[derive(Deserialize)]
 struct RelatedQuery {
     status: Option<String>,
+    page: Option<u32>,
+    page_size: Option<u32>,
 }
 
 async fn related_roots(
@@ -515,8 +542,20 @@ async fn related_roots(
                     "pending" | "auto_included" | "included" | "ignored" | "revoked"
                 )
             });
-            let mut data =
-                super::related::list(&client, *id, status, scope.config.root_inclusion).await?;
+            let (limit, offset) = PageQuery {
+                page: query.page,
+                page_size: query.page_size,
+            }
+            .bounds();
+            let mut data = super::related::list(
+                &client,
+                *id,
+                status,
+                scope.config.root_inclusion,
+                limit,
+                offset,
+            )
+            .await?;
             data["policy"] = json!({
                 "root_inclusion": scope.config.root_inclusion,
                 "max_auto_roots_per_day": scope.config.max_auto_roots_per_day,
@@ -981,6 +1020,34 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pagination_bounds_limit_and_offset() {
+        assert_eq!(
+            PageQuery {
+                page: None,
+                page_size: None
+            }
+            .bounds(),
+            (20, 0)
+        );
+        assert_eq!(
+            PageQuery {
+                page: Some(3),
+                page_size: Some(20)
+            }
+            .bounds(),
+            (20, 40)
+        );
+        assert_eq!(
+            PageQuery {
+                page: Some(0),
+                page_size: Some(1000)
+            }
+            .bounds(),
+            (200, 0)
+        );
+    }
 
     #[test]
     fn since_accepts_relative_and_absolute_times_within_90_days() {

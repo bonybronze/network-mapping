@@ -15,6 +15,7 @@ const DEFAULT_PORT_LIMIT: i64 = 20;
 const MAX_PORT_LIMIT: i64 = 100;
 const DEFAULT_HISTORY_LIMIT: i64 = 50;
 const MAX_HISTORY_LIMIT: i64 = 100;
+const ASSET_DOMAIN_LIMIT: usize = 50;
 
 #[derive(Deserialize)]
 pub(crate) struct AssetQuery {
@@ -79,6 +80,7 @@ struct AssetPortCurrent {
 struct AssetSummary {
     os: crate::os_detection::OsInference,
     ip: String,
+    domains: Vec<String>,
     asn: Option<String>,
     isp: Option<String>,
     as_org: Option<String>,
@@ -554,17 +556,31 @@ async fn get_asset_summary_from_elasticsearch(
     if es_total(&current) > os_sources.len() as i64 {
         host_os.distribution = None;
     }
-    let mut intelligence = crate::threat_intel::annotate_assets(
-        pool,
-        &[crate::threat_intel::endpoint_keys(ip, None)],
-        &[text("asn").as_deref()],
-    )
-    .await;
+    let keys = [crate::threat_intel::endpoint_keys(ip, None)];
+    let asn = text("asn");
+    let asns = [asn.as_deref()];
+    let owner = (!can_read_all_assets(req, user)).then_some(user.id);
+    let (mut intelligence, domains) = tokio::join!(
+        crate::threat_intel::annotate_assets(pool, &keys, &asns),
+        elasticsearch.associated_domains(pool, [ip], owner, ASSET_DOMAIN_LIMIT),
+    );
+    let domains = match domains {
+        Ok(mut domains) => ip
+            .parse::<IpAddr>()
+            .ok()
+            .and_then(|address| domains.remove(&address))
+            .unwrap_or_default(),
+        Err(error) => {
+            tracing::warn!(event = "AssetAssociatedDomainsUnavailable", %error);
+            Vec::new()
+        }
+    };
     let summary = AssetSummary {
         intel: intelligence.remove(0),
         os: host_os,
         ip: ip.to_owned(),
-        asn: text("asn"),
+        domains,
+        asn,
         isp: text("isp"),
         as_org: text("as_org"),
         country_code: text("country_code"),

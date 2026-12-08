@@ -426,6 +426,49 @@ fn metadata(scope: &Scope, stage: &str) -> Value {
     json!({"domain_scope": {"scope_id": scope.id, "revision": scope.revision.to_string(), "stage": stage, "scope_name": scope.name}})
 }
 
+async fn scope_dns_resolvers(
+    client: &impl GenericClient,
+    resolver_id: &str,
+) -> Result<Option<Value>, tokio_postgres::Error> {
+    Ok(client
+        .query_one("SELECT domain_scope_resolvers($1::TEXT)", &[&resolver_id])
+        .await?
+        .get(0))
+}
+
+pub(super) async fn dns_resolution_blocker(
+    client: &impl GenericClient,
+    scope: &Scope,
+    maintenance: bool,
+) -> Result<Option<&'static str>, Error> {
+    if !scope.config.mode.resolves() {
+        return Ok(None);
+    }
+    if !scope.enabled {
+        return Ok(Some("scope_disabled"));
+    }
+    if maintenance {
+        return Ok(Some("maintenance"));
+    }
+    if !super::runtime::read_from(client).await?.enabled {
+        return Ok(Some("discovery_disabled"));
+    }
+    let Some(resolvers) = scope_dns_resolvers(client, &scope.config.resolver_id).await? else {
+        return Ok(Some("resolver_unavailable"));
+    };
+    let plan = build_scan_plan(DNS_PROFILE)?;
+    let available = scanner_available(
+        client,
+        "ipv4",
+        DNS_PROFILE,
+        &plan,
+        &resolvers,
+        scope.owner_id,
+    )
+    .await?;
+    Ok((!available).then_some("no_dns_scanner"))
+}
+
 async fn refill_dns(
     pool: &Pool,
     es: &ElasticsearchService,
@@ -446,14 +489,7 @@ async fn refill_dns(
         if !scope.config.mode.resolves() {
             continue;
         }
-        let Some(resolvers): Option<Value> = client
-            .query_one(
-                "SELECT domain_scope_resolvers($1::TEXT)",
-                &[&scope.config.resolver_id],
-            )
-            .await?
-            .get(0)
-        else {
+        let Some(resolvers) = scope_dns_resolvers(&client, &scope.config.resolver_id).await? else {
             continue;
         };
         let busy = in_flight(&client, scope.id, "dns", None).await?;
@@ -989,7 +1025,7 @@ async fn reconcile_ptr(
 }
 
 pub(super) async fn scanner_available(
-    tx: &Transaction<'_>,
+    client: &impl GenericClient,
     family: &str,
     profile: &str,
     plan: &Value,
@@ -1011,7 +1047,7 @@ pub(super) async fn scanner_available(
                 OR (s.supports_ipv6 AND s.ipv6_ready))
               {engine_gate})"
     );
-    Ok(tx
+    Ok(client
         .query_one(&sql, &[&profile, plan, resolvers, &owner])
         .await?
         .get(0))
@@ -1150,7 +1186,7 @@ mod tests {
             for _ in 0..2 {
                 crate::db::init_database_table(&pool, init).await.unwrap();
             }
-            let client = pool.get().await.unwrap();
+            let mut client = pool.get().await.unwrap();
             client
                 .batch_execute(
                     "INSERT INTO users(id,username,password,role) VALUES (42,'scope-owner','unused',2);
@@ -1177,6 +1213,38 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            let scope = Scope::from_row(
+                &client
+                    .query_one("SELECT * FROM domain_scope WHERE id=$1", &[&id])
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                dns_resolution_blocker(&client, &scope, false)
+                    .await
+                    .unwrap(),
+                Some("no_dns_scanner")
+            );
+            assert_eq!(
+                dns_resolution_blocker(&client, &scope, true).await.unwrap(),
+                Some("maintenance")
+            );
+            let tx = client.transaction().await.unwrap();
+            tx.execute(
+                "INSERT INTO scanner_info (scanner_id,create_user,is_enable,accepting_tasks,
+                     last_seen_at,runtime_state,supports_ipv4,ipv4_ready,scan_capabilities,dispatch_scope)
+                 VALUES ($1,42,true,true,NOW(),'idle',true,true,$2,'shared')",
+                &[&Uuid::now_v7().to_string(), &json!({"profiles": ["dns_records"], "plan_versions": [1, 2, 3, 4]})],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                dns_resolution_blocker(&tx, &scope, false).await.unwrap(),
+                None
+            );
+            tx.rollback().await.unwrap();
+
             let config_json = json!(config);
             for (name, expected) in [
                 ("www.example.com", true),

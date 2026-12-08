@@ -89,6 +89,8 @@ struct SearchResponse {
     es_took_ms: i64,
     /// Elasticsearch 调用墙钟耗时（毫秒，含网络往返与响应解析）。
     es_wall_ms: i64,
+    /// DNS 条件解析和结果域名查找的累计耗时（毫秒）。
+    dns_took_ms: i64,
     /// 威胁情报标注累计耗时（毫秒，含联测新增端点的补充标注）。
     intel_took_ms: i64,
 }
@@ -96,6 +98,7 @@ struct SearchResponse {
 #[derive(Serialize)]
 struct SearchItem {
     ip_address: String,
+    domains: Vec<String>,
     port: Option<i32>,
     protocol: Option<String>,
     service: Option<String>,
@@ -335,7 +338,7 @@ pub(crate) async fn search_statistics(
         )
         .await
     {
-        Ok((statistics, es_took_ms)) => HttpResponse::Ok()
+        Ok((statistics, es_took_ms, dns_elapsed)) => HttpResponse::Ok()
             .insert_header(("Cache-Control", "private, no-store"))
             .json(serde_json::json!({
                 "query": query,
@@ -344,6 +347,7 @@ pub(crate) async fn search_statistics(
                 "took_ms": started.elapsed().as_millis() as i64,
                 "es_took_ms": es_took_ms,
                 "es_wall_ms": es_started.elapsed().as_millis() as i64,
+                "dns_took_ms": dns_elapsed.as_millis() as i64,
             })),
         Err(error_value) if error_value.starts_with("DOMAIN_RESULT_TOO_BROAD:") => {
             domain_result_too_broad(&error_value)
@@ -461,6 +465,7 @@ async fn respond_search_elasticsearch(
                 .map(|(item, intel)| SearchItem {
                     intel,
                     ip_address: item.ip_address,
+                    domains: Vec::new(),
                     port: Some(item.port),
                     protocol: item.protocol,
                     service: item.service,
@@ -547,6 +552,29 @@ async fn respond_search_elasticsearch(
             } else {
                 None
             };
+            let owner = (scope_role != crate::access::ADMIN).then_some(user.id);
+            let dns_started = std::time::Instant::now();
+            let associated_domains = elasticsearch
+                .associated_domains(
+                    pool,
+                    items.iter().map(|item| item.ip_address.as_str()),
+                    owner,
+                    8,
+                )
+                .await;
+            let dns_took_ms = (page.dns_elapsed + dns_started.elapsed()).as_millis() as i64;
+            match associated_domains {
+                Ok(domains) => {
+                    for item in &mut items {
+                        if let Ok(address) = item.ip_address.parse::<IpAddr>()
+                            && let Some(names) = domains.get(&address)
+                        {
+                            item.domains.clone_from(names);
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(event = "SearchAssociatedDomainsUnavailable", %error),
+            }
             HttpResponse::Ok().json(SearchResponse {
                 auto_generation,
                 federation,
@@ -561,6 +589,7 @@ async fn respond_search_elasticsearch(
                 took_ms: started.elapsed().as_millis() as i64,
                 es_took_ms,
                 es_wall_ms,
+                dns_took_ms,
                 intel_took_ms,
             })
         }
@@ -695,6 +724,7 @@ fn merge_federation_items(
             let item = SearchItem {
                 intel: crate::threat_intel::Annotation::default(),
                 ip_address: record.ip.clone(),
+                domains: Vec::new(),
                 port: Some(i32::from(record.port)),
                 protocol: Some(record.protocol.clone()),
                 service: record.service.clone(),
@@ -871,6 +901,7 @@ mod tests {
         super::SearchItem {
             intel: crate::threat_intel::Annotation::default(),
             ip_address: ip.into(),
+            domains: Vec::new(),
             port: Some(port),
             protocol: Some("tcp".into()),
             service: Some("https".into()),

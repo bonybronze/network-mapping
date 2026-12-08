@@ -558,6 +558,8 @@ pub(crate) async fn list(
     scope: Uuid,
     status: Option<&str>,
     inclusion: RootInclusion,
+    limit: i64,
+    offset: i64,
 ) -> Result<Value> {
     let rows = client
         .query(
@@ -565,10 +567,16 @@ pub(crate) async fn list(
                     decided_at, created_at, updated_at
              FROM domain_related_root
              WHERE scope_id=$1 AND ($2::TEXT IS NULL OR status=$2)
-             ORDER BY (status='pending') DESC, strong DESC, updated_at DESC LIMIT 1000",
-            &[&scope, &status],
+             ORDER BY (status='pending') DESC, strong DESC, updated_at DESC, root ASC LIMIT $3 OFFSET $4",
+            &[&scope, &status, &limit, &offset],
         )
         .await?;
+    let counts = client.query_one(
+        "SELECT COUNT(*) FILTER (WHERE $2::TEXT IS NULL OR status=$2), COUNT(*) FILTER (WHERE status='pending') FROM domain_related_root WHERE scope_id=$1",
+        &[&scope, &status],
+    ).await?;
+    let total: i64 = counts.get(0);
+    let pending: i64 = counts.get(1);
     let quota_used: i64 = client
         .query_one(
             "SELECT COUNT(*) FROM domain_related_root
@@ -606,7 +614,7 @@ pub(crate) async fn list(
             })
         })
         .collect();
-    Ok(json!({"items": items, "quota_used": quota_used}))
+    Ok(json!({"items": items, "quota_used": quota_used, "total": total, "pending": pending}))
 }
 
 #[cfg(test)]
@@ -804,7 +812,7 @@ mod tests {
                 1,
                 "admission keeps in-flight work valid"
             );
-            let listed = list(&client, id, Some("pending"), RootInclusion::Auto)
+            let listed = list(&client, id, Some("pending"), RootInclusion::Auto, 1000, 0)
                 .await
                 .unwrap();
             let pending: Vec<&str> = listed["items"]

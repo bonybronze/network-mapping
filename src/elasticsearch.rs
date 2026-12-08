@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 
+mod asset_domains;
 mod domain_assets;
 pub(crate) use domain_assets::reversed_domain;
 mod domain_discovery;
@@ -381,6 +382,7 @@ pub(crate) struct ElasticsearchSearchPage {
     pub(crate) total: i64,
     /// Elasticsearch 自报的查询耗时累加（`took`，毫秒；含 has_endpoint/domain 扩展查询）。
     pub(crate) took_ms: i64,
+    pub(crate) dns_elapsed: Duration,
 }
 
 #[cfg(test)]
@@ -2193,7 +2195,7 @@ impl ElasticsearchService {
             return Err("Elasticsearch 搜索读路径尚未就绪".to_owned());
         }
         let mut es_took_ms = 0;
-        let filter = self
+        let (filter, dns_elapsed) = self
             .resolve_search_filter(scope_type, scope_id, filter, &mut es_took_ms)
             .await?;
         let body = json!({
@@ -2240,6 +2242,7 @@ impl ElasticsearchService {
             items,
             total,
             took_ms,
+            dns_elapsed,
         })
     }
 
@@ -2250,7 +2253,7 @@ impl ElasticsearchService {
         scope_id: i32,
         filter: Value,
         es_took_ms: &mut i64,
-    ) -> Result<Value, String> {
+    ) -> Result<(Value, Duration), String> {
         let filter = self
             .resolve_has_endpoint_filters(scope_type, scope_id, filter, es_took_ms)
             .await?;
@@ -2268,7 +2271,7 @@ impl ElasticsearchService {
             return Err("Elasticsearch 搜索读路径尚未就绪".to_owned());
         }
         let mut es_took_ms = 0;
-        let filter = self
+        let (filter, _) = self
             .resolve_search_filter(scope_type, scope_id, filter, &mut es_took_ms)
             .await?;
         let body = json!({
@@ -2471,13 +2474,14 @@ impl ElasticsearchService {
         &self,
         filter: Value,
         es_took_ms: &mut i64,
-    ) -> Result<Value, String> {
+    ) -> Result<(Value, Duration), String> {
         let mut domain_filters = Vec::new();
         collect_domain_filters(&filter, &mut domain_filters);
         if domain_filters.is_empty() {
-            return Ok(filter);
+            return Ok((filter, Duration::ZERO));
         }
 
+        let started = Instant::now();
         let mut replacements = Vec::with_capacity(domain_filters.len());
         for domain_filter in domain_filters {
             replacements.push(
@@ -2486,7 +2490,10 @@ impl ElasticsearchService {
             );
         }
         let mut iterator = replacements.into_iter();
-        Ok(replace_domain_filters(filter, &mut iterator))
+        Ok((
+            replace_domain_filters(filter, &mut iterator),
+            started.elapsed(),
+        ))
     }
 
     async fn resolve_domain_filter(
@@ -2507,6 +2514,7 @@ impl ElasticsearchService {
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| "domain 搜索条件无效".to_owned())?;
         let contains = matches!(operator, "contains" | "not_contains");
+        let suffix = matches!(operator, "suffix" | "not_suffix");
         let mut seen_names = BTreeSet::new();
         let mut pending_names = BTreeSet::new();
         for value in values {
@@ -2523,7 +2531,14 @@ impl ElasticsearchService {
             }
             let names = pending_names.iter().cloned().collect::<Vec<_>>();
             pending_names.clear();
-            let name_query = if depth == 0 && contains {
+            let name_query = if depth == 0 && suffix {
+                // Require a dot before the suffix for descendants; also match the suffix itself.
+                let mut clauses = vec![json!({"terms": {"domain": names}})];
+                clauses.extend(names.iter().map(|name| {
+                    json!({"wildcard": {"domain": format!("*.{}", escape_es_wildcard(name))}})
+                }));
+                json!({"bool": {"should": clauses, "minimum_should_match": 1}})
+            } else if depth == 0 && contains {
                 let clauses = names
                     .iter()
                     .map(|name| {
@@ -2595,7 +2610,10 @@ impl ElasticsearchService {
         } else {
             json!({"terms": {"ip": addresses.into_iter().collect::<Vec<_>>()}})
         };
-        if matches!(operator, "not_eq" | "not_contains" | "not_in") {
+        if matches!(
+            operator,
+            "not_eq" | "not_contains" | "not_in" | "not_suffix"
+        ) {
             if positive.get("match_none").is_some() {
                 Ok(json!({"match_all": {}}))
             } else {

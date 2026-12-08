@@ -3,7 +3,7 @@
 //! `dns_enum` scanner tasks, and the scheduler later reconciles each finished
 //! task's hits into assets (see `scheduler::reconcile_enumeration`).
 //! Both modules only target names under the scope's suffixes and require the
-//! owner's written authorization (`active.authorized`).
+//! scope boundaries and module settings.
 use super::config::{ActiveEnumeration, ScopeConfig};
 use super::scheduler::{insert_execution, scanner_available};
 use super::store::Scope;
@@ -505,7 +505,7 @@ pub(crate) async fn run(
 ) -> Result<Value, RunError> {
     let scope = load_scope(pool, scope_id).await?;
     let config = &scope.config;
-    if !config.active.authorized || !config.modules.get(module).is_some_and(|m| m.enabled) {
+    if !config.modules.get(module).is_some_and(|m| m.enabled) {
         return Err(RunError::Fail("active_modules_disabled"));
     }
     let (tasks, truncated, candidates, depth) = match module {
@@ -852,16 +852,10 @@ mod tests {
                 enabled(enum_task).await,
                 "the check respects DNS label boundaries"
             );
-            for (patch, why) in [
-                (
-                    "jsonb_set(config, '{active,authorized}', 'false')",
-                    "authorization withdrawn",
-                ),
-                (
-                    "jsonb_set(config, '{modules,bruteforce,enabled}', 'false')",
-                    "module switched off",
-                ),
-            ] {
+            for (patch, why) in [(
+                "jsonb_set(config, '{modules,bruteforce,enabled}', 'false')",
+                "module switched off",
+            )] {
                 client
                     .execute(
                         &format!("UPDATE domain_scope SET config={patch} WHERE id=$1"),
@@ -1066,7 +1060,6 @@ mod tests {
             assert!(!enabled(mixed).await);
             for patch in [
                 "jsonb_set(config, '{modules,reverse_ptr,enabled}', 'false')",
-                "jsonb_set(config, '{active,authorized}', 'false')",
                 "jsonb_set(config, '{networks}', '[]')",
             ] {
                 client

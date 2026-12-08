@@ -154,10 +154,16 @@ pub async fn execute(command: &DomainScopeCommand, pool: &Pool) -> CliResult {
         DomainScopeCommand::Roots { id, status } => {
             let row = scope_row(&client, *id).await?;
             let scope = Scope::from_row(&row).map_err(|_| "范围配置无效")?;
-            let listed =
-                super::related::list(&client, *id, status.as_deref(), scope.config.root_inclusion)
-                    .await
-                    .map_err(|error| error.code)?;
+            let listed = super::related::list(
+                &client,
+                *id,
+                status.as_deref(),
+                scope.config.root_inclusion,
+                1000,
+                0,
+            )
+            .await
+            .map_err(|error| error.code)?;
             println!(
                 "今日自动纳入：{} / {}",
                 listed["quota_used"], scope.config.max_auto_roots_per_day

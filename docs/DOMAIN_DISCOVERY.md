@@ -18,7 +18,7 @@
 - **`tls_san`**：读取授权网段与网段种子内当前端点的证书名称（`tls_names`），范围内名称入库为资产（深度 1，来源 `tls_san`），范围外名称的可注册域为强关系关联根域。
 - **`web_harvest`**：读取授权网段与网段种子内当前端点已保存的页面内容（`http_body`，每次最多 20,000 个端点），提取 `http(s)://`、`//` 链接的主机名。范围内名称入库为资产（深度 1，来源 `web_harvest`）；范围外名称只在至少 2 个不同端点链接到同一可注册域时记录为**弱**关联根域（页面链接不证明归属，不会被自动纳入），共享基础设施与范围排除之外才记录。不抓取任何新页面。
 - **`inventory_query`**（种子 `inventory_queries`，≤10 条、每条 ≤512 字符，保存时按全局搜索语法校验）：以范围所有者的数据可见性（管理员为全局视图，其他用户仅自己的资产）执行这些搜索语句，读取命中端点证书中的名称。范围内名称入库为资产（深度 0，来源 `inventory_query`，权重 50）；范围外名称的可注册域按**强**关系记录，由范围的纳入策略处理——语句由所有者书写，视为对归属的声明，请确保只命中属于自己的资产。只有配置了查询时才调度。仅配资产查询而没有根域/网段的范围是合法的，范围随关联根域纳入逐步形成。
-- **`reverse_ptr`**（主动，需书面授权确认与网段种子）：对 `networks` 的每个地址做 PTR 反向解析。IPv4 按 /24 切块（更小的网段保持原样）、IPv6 仅支持 /120 及更小（更宽的网段被跳过并在运行摘要标记截断），完全落入 `excluded_cidrs` 的块被丢弃；每个 `dns_enum` 任务（`mode=ptr`，≤8 块、≤2048 个地址）以对应反向区（`in-addr.arpa`/`ip6.arpa`）为 `dns_targets`，受 QPS 与单次查询预算约束。命中的主机名范围内入库为资产（来源 `reverse_ptr`），范围外名称的可注册域按**强**关系（其地址落在种子网段）交给纳入策略。SQL 守卫对此类任务只放行反向区目标。
+- **`reverse_ptr`**（主动，需网段种子）：对 `networks` 的每个地址做 PTR 反向解析。IPv4 按 /24 切块（更小的网段保持原样）、IPv6 仅支持 /120 及更小（更宽的网段被跳过并在运行摘要标记截断），完全落入 `excluded_cidrs` 的块被丢弃；每个 `dns_enum` 任务（`mode=ptr`，≤8 块、≤2048 个地址）以对应反向区（`in-addr.arpa`/`ip6.arpa`）为 `dns_targets`，受 QPS 与单次查询预算约束。命中的主机名范围内入库为资产（来源 `reverse_ptr`），范围外名称的可注册域按**强**关系（其地址落在种子网段）交给纳入策略。SQL 守卫对此类任务只放行反向区目标。
 - **关系强度**：强 = 同证书 SAN 位于范围网段内；CNAME/NS/MX/SRV/SOA 目标本身解析到范围网段；根域下已有名称解析到范围网段。弱 = 仅 SPF/HTTPS 引用或目标未落在范围网段。
 - **纳入策略**（`root_inclusion`）：`auto`（默认）自动纳入强关系根域；`auto_passive` 同样纳入但标记 `passive_only`（主动模块不对其运行）；`manual` 全部等待人工。自动纳入还需：根域不在内置/全局共享基础设施表（CDN、云厂商、邮件/DNS 托管、PKI 等；运行时命名空间 `domain_discovery` 的 `shared_infrastructure` 可追加）、不在范围排除与全局 DNS 排除中、深度不超过 `max_depth`、24 小时内自动纳入数不超过 `max_auto_roots_per_day`（超出者标记 `daily_quota` 并保持待处理）。
 - 自动/人工纳入只扩大发现与解析边界，**不提升修订号**（在途任务仍然有效），端口扫描仍要求 IP 落在范围授权网段。撤销会把根域移出 `included_roots`、提升修订号（作废在途作业与任务）并把该后缀下资产置为 `excluded`；再次纳入时恢复。
@@ -26,7 +26,7 @@
 
 ### 主动枚举（字典爆破与变异）
 
-- **授权**：`modules.bruteforce` / `modules.permutation` 默认关闭；开启任一模块必须设置 `active.authorized=true`（范围所有者确认已获书面授权），保存配置与任务生成时还要通过 `ensure_scan_authorized`。仅对范围后缀内的父域查询。
+- **授权**：`modules.bruteforce` / `modules.permutation` 默认关闭；保存配置与任务生成时还要通过 `ensure_scan_authorized`。仅对范围后缀内的父域查询。
 - **字典**：内置精简字典（`source/wordlists/subdomains-small.txt`，约 600 个标签）或用户上传（`POST /api/discovery-wordlists?name=`，请求体为每行一个 DNS 标签的 UTF-8 文本，≤20 MiB / 200 万行，非法行整体拒绝；按规范化内容的 SHA-256 去重；`GET` 列表、`DELETE` 仅上传者与管理员且被范围引用时返回 409）。`active.wordlist_id` 为空即内置字典。
 - **`bruteforce`**：按后缀拆成每任务 ≤2,000 个标签的 `dns_enum` 扫描任务；**`permutation`**：对已有资产的标签生成环境词前后缀、数字邻居与环境子标签变体（排除已知名称与排除域名），按后缀分组为 `names` 模式任务。每次运行受 `active.max_queries_per_run`（默认 200,000，每名按 A+AAAA 计 2 次，另含每任务 3 个泛解析探测）与 100 任务上限约束，超出标记 `partial`；每任务 `max_qps`（默认 100，≤1000）。
 - **执行与回收**：任务以 `dns_enum` 档位派发给声明该能力的扫描器（无可用扫描器/队列满时作业重试）。扫描器随机探测泛解析并丢弃完全落入泛解析答案的命中，只上传真实命中；服务端放行父域之下的任意名称。任务完成后调度器按 `last_task_id` 取回命中，写为资产（来源 `bruteforce` / `permutation`，置信度随解析成功提高）并直接回写解析结果。
@@ -66,7 +66,7 @@
 - `GET/POST /api/discovery-wordlists`、`DELETE /api/discovery-wordlists/{id}`（字典管理）。
 - `GET/POST /api/domain-scopes`；`GET/PUT/DELETE /api/domain-scopes/{id}`（PUT 需 `revision`）。
 - `POST /api/domain-scopes/{id}/runs`（`modules` 可选）；`GET /api/domain-scopes/{id}/runs`；`GET /api/domain-scopes/{id}/overview`。
-- `GET /api/domain-assets/search?q=&scope=&sort=&order=&after=&size=`：查询语法字段 `domain`（支持 `*.example.com`）、`suffix`、`label`、`status`、`source`、`confidence`、`depth`、`first_seen`、`last_seen`、`last_resolved`、`ip`（地址或网段）、`cname`、`authorized`、`scope`；操作符与全局搜索一致；`after` 为上一页返回的 `next`。字段可带 `domain_asset.` 前缀；搜索页的“域名资产”模式调用该接口，见 [SEARCH_SYNTAX](SEARCH_SYNTAX.md#10-域名资产搜索)。
+- `GET /api/domain-assets/search?q=&scope=&sort=&order=&after=&size=` 支持 `domain`、`domain.suffix`（名称后缀）、`suffix`（所属根域）、`label`、`status`、`source`、`confidence`、`depth`、`first_seen`、`last_seen`、`last_resolved`、`ip`（地址或网段）、`cname`、`authorized`、`scope`。`after` 使用上一页返回的 `next`。字段可带 `domain_asset.` 前缀。搜索页的“域名资产”模式调用该接口。 [查询语法](SEARCH_SYNTAX.md#10-域名资产搜索)
 - `GET /api/domain-scopes/{id}/assets/{domain}`；`POST .../assets/import`（1～10000）；`POST .../assets/resolve`（1～500）。
 - `GET /api/domain-scopes/{id}/diff?since=`（`24h`/`7d`/`2w` 或 RFC 3339，最多回溯 90 天）：返回新增资产、状态变化与消失（`unresolved`/`stale`）资产，各最多 200 条与总数。
 - `GET /api/domain-scopes/{id}/export?q=&format=csv|json`：按查询语法同步导出，最多 50,000 行（超出时响应头 `X-Export-Truncated: true`），写入审计 `domain_scope.export`。
@@ -82,7 +82,7 @@
 3. 后台作业完成后查看域名、子域名、同证书关联或证书通配模式。每条名称均能关联证书来源；域名链接仅查看当前用户已有完整 SAN 证据，不自动请求外部服务或递归发现。
 4. 选择最多 500 个具体域名执行“DNS 验证”。任务为现有 dns_records profile；通配模式不能直接提交，命中域名排除规则的目标禁止提交。重复提交同一作业中的域名复用已有任务。解析记录和状态在对应任务详情中查看。
 
-crt.sh endpoint 固定为 `https://crt.sh/`，需允许后端出站访问；读取系统 HTTPS 代理并保持证书校验和禁重定向。无需给扫描器新增协议。真正的 DNS 验证仍需要在线且支持 dns_records 的扫描器；进一步扫描解析 IP 时应使用现有扫描流程和 CIDR 授权策略。
+后端访问固定的 `https://crt.sh/`，校验 TLS 证书并禁止重定向。管理员可在「域名发现 → 设置 → 域名发现出站代理」配置和测试连接。快速查询和发现范围的 crt.sh 模块使用同一配置，默认跟随全局网络代理；全局使用系统代理时读取服务进程环境。可选直接连接或指定 HTTP、HTTPS、SOCKS5、SOCKS5H 代理。代理认证信息加密保存，指定代理失败时不会回退直连。DNS 验证仍由支持 dns_records 的扫描器执行。
 
 ## 关系与完整性
 
@@ -94,26 +94,30 @@ crt.sh endpoint 固定为 `https://crt.sh/`，需允许后端出站访问；读�
 
 ## 预算与恢复
 
-每个用户最多 3 个活动作业、每小时 20 次新作业，全局最多 100 个活动作业。进行中的同种子同模式作业会复用；成功/部分结果默认缓存 24 小时；强制刷新仍有 5 分钟同查询冷却。首次版本集中串行处理，单作业最长外部查询预算 100 秒，租约 3 分钟，最多尝试 3 次，按次数乘 30 秒退避。重启后过期租约可以恢复。
+每个用户最多 3 个活动作业、每小时 20 次新作业，全局最多 100 个活动作业。进行中的同种子同模式作业会复用；成功/部分结果默认缓存 24 小时；强制刷新仍有 5 分钟同查询冷却。每个作业内并行发出根域和子域搜索，取得证书 ID 后按并发上限下载证书。外部查询共享 100 秒作业预算，租约 3 分钟，最多尝试 3 次，按次数乘 30 秒退避。重启后过期租约可以恢复。
 
-在「运行策略 → 扫描与解析 → 发现与证据上限」查看或发布新上限，修改和恢复默认值都会生成修订。CLI 使用同一数据库、校验和修订历史。
+在「域名发现 → 设置 → 证书透明度」调整 crt.sh 并发和响应上限。通用发现和证据上限仍在「运行策略 → 扫描与解析 → 发现与证据上限」配置。网页和 CLI 使用同一数据库、校验和修订历史。
 
 | 参数 | 默认 | 范围 |
 | --- | ---: | ---: |
 | 单次发现的去重名称数 `discovery_names` | 10,000 | 1–20,000 |
 | 每份快照的证书 SAN 名称总量 `certificate_names` | 20,000 | 1–40,000，至少等于 `discovery_names` |
+| 每个 crt.sh 搜索 JSON 响应大小 `ct_response_mib` | 32 MiB | 1–64 MiB |
+| 每个 crt.sh 搜索响应的处理行数 `ct_source_rows` | 50,000 | 1–100,000 |
+| 每份快照的证书记录数 `ct_certificates` | 1,000 | 1–2,000 |
+| 每个作业的 crt.sh 请求并发数 `ct_concurrency` | 8 | 1–16 |
 | 单条系统线索或 Web 技术栈证据摘录 `evidence_excerpt_bytes` | 1,024 字节 | 128–4,096 字节 |
 
 ```sh
 network_mapping_server --config ./config.toml limits show
-network_mapping_server --config ./config.toml limits set --discovery-names 15000 --certificate-names 30000 --change-reason '扩大域名发现快照'
+network_mapping_server --config ./config.toml limits set --ct-response-mib 48 --ct-certificates 1500 --ct-concurrency 8 --change-reason '扩大域名发现快照'
 network_mapping_server --config ./config.toml limits reset
 docker compose exec server /opt/network-mapping/bin/network_mapping_server --config-source env limits show
 ```
 
 每个作业在首次领取时固定上限，重试沿用该快照。新设置对后续领取的作业和后续技术证据处理生效。完成结果仍可按作业查询。需要用更高预算重新发现时，新建或强制刷新作业，仍受现有冷却约束。
 
-每个 JSON 响应最多 16 MiB，处理最多 20,000 条来源行。每作业最多保留 50 个证书记录，单证书下载最多 1 MiB。证书关系最多合并最近 20 个匹配快照，并采用当前名称和 SAN 预算。部分结果会标记名称、证书或来源处理预算。自动库存枚举分批读取，只有完整结果才能清理消失的候选。
+请求并发数设为 1 时串行请求。勾选补充完整 SAN 时，每个作业最多下载 100 张证书，每张最多 1 MiB。超过下载上限的证书仍保留搜索结果。每个候选域名最多附带 50 条证书引用。证书关系最多合并最近 20 个匹配快照，并采用当前证书记录、名称和 SAN 预算。部分结果会标记触达的上限。自动库存枚举分批读取，只有完整结果才能清理消失的候选。
 
 ## 存储与权限
 

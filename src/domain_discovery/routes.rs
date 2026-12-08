@@ -325,7 +325,7 @@ impl RelationProjection {
         }
         let retained = self.names.entry(name.to_owned()).or_default();
         for id in ids {
-            if retained.insert(id) && retained.len() > MAX_CERTIFICATES {
+            if retained.insert(id) && retained.len() > MAX_CERTIFICATE_REFERENCES {
                 retained.pop_last();
             }
         }
@@ -364,7 +364,7 @@ impl RelationProjection {
             if self.certificates.contains_key(&fingerprint) {
                 continue;
             }
-            if self.certificates.len() >= MAX_CERTIFICATES
+            if self.certificates.len() >= limits.ct_certificates
                 || self.stored_names + cert.names.len() > limits.certificate_names
             {
                 self.truncated = true;
@@ -380,7 +380,7 @@ impl RelationProjection {
     fn finish(self, domain: &str) -> Value {
         let candidates:Vec<_>=self.names.into_iter().map(|(name,ids)|json!({
         "relation":if name.starts_with("*."){ "wildcard" }else if name==domain{"seed"}else if within_seed(&name,domain){"subdomain"}else{"certificate_related"},
-        "name":name,"certificate_ids":ids.into_iter().take(MAX_CERTIFICATES).collect::<Vec<_>>()
+        "name":name,"certificate_ids":ids
     })).collect();
         json!({"domain":domain,"certificates":self.certificates.values().collect::<Vec<_>>(),"candidates":candidates,"job_ids":self.jobs,"truncated":self.truncated})
     }

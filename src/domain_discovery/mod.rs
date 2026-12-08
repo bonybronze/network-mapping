@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 pub use routes::configure;
 pub(crate) use worker::run;
-pub const MAX_CERTIFICATES: usize = 50;
+const MAX_CERTIFICATE_REFERENCES: usize = 50;
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
@@ -141,7 +141,7 @@ impl Evidence {
                         continue;
                     }
                     let ids = names.entry(name.clone()).or_default();
-                    if ids.len() < MAX_CERTIFICATES {
+                    if ids.len() < MAX_CERTIFICATE_REFERENCES {
                         ids.insert(cert.crtsh_id);
                     }
                 }

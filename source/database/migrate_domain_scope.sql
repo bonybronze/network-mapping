@@ -147,7 +147,6 @@ LANGUAGE SQL STABLE AS $$
                task.generation_metadata #>> '{domain_scope,stage}' = 'enum'
                AND task.scan_profile = 'dns_enum'
                AND s.config->>'mode' <> 'paused'
-               AND COALESCE(s.config #>> '{active,authorized}', 'false') = 'true'
                AND COALESCE(s.config #>> '{modules,reverse_ptr,enabled}', 'false') = 'true'
                AND jsonb_array_length(COALESCE(s.config->'networks', '[]'::JSONB)) > 0
                AND cardinality(task.dns_targets) > 0
@@ -158,7 +157,6 @@ LANGUAGE SQL STABLE AS $$
            WHEN task.task_kind = 'dns' AND task.scan_profile = 'dns_enum' THEN
                task.generation_metadata #>> '{domain_scope,stage}' = 'enum'
                AND s.config->>'mode' <> 'paused'
-               AND COALESCE(s.config #>> '{active,authorized}', 'false') = 'true'
                AND (task.generation_metadata #>> '{domain_scope,module}') IN ('bruteforce', 'permutation')
                AND (s.config->'modules'->(task.generation_metadata #>> '{domain_scope,module}')->>'enabled') = 'true'
                AND cardinality(task.dns_targets) > 0

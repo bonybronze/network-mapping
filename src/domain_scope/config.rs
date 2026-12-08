@@ -101,7 +101,7 @@ impl Default for Modules {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ActiveEnumeration {
-    /// Written confirmation that the scope owner may actively query these domains.
+    /// Legacy field retained for compatibility with saved scope configurations.
     pub authorized: bool,
     /// `None` = the built-in small wordlist.
     pub wordlist_id: Option<uuid::Uuid>,
@@ -367,9 +367,6 @@ impl ScopeConfig {
         {
             return Err("主动枚举限速须为 1～1000 QPS，单次查询预算须为 1～1000000".into());
         }
-        if self.active_enabled() && !self.active.authorized {
-            return Err("启用主动枚举模块前必须确认已获得对这些域名的书面授权".into());
-        }
         if (self.modules.bruteforce.enabled || self.modules.permutation.enabled)
             && self.domains.is_empty()
             && self.included_roots.is_empty()
@@ -444,6 +441,14 @@ mod tests {
             domains: ["Example.COM".into()].into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn active_module_does_not_require_legacy_confirmation() {
+        let mut config = base();
+        config.modules.bruteforce.enabled = true;
+        assert!(!config.active.authorized);
+        assert!(config.normalize().is_ok());
     }
 
     #[test]

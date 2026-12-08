@@ -30,6 +30,7 @@ pub(crate) struct Predicate {
 pub(crate) enum Field {
     Ip,
     Domain,
+    DomainSuffix,
     Asn,
     Isp,
     Org,
@@ -181,6 +182,7 @@ pub(crate) fn extract_search_target(query: &str) -> Option<SearchTarget> {
                 visit(left, target)?;
                 visit(right, target)
             }
+            Expr::Predicate(p) if p.field == Field::DomainSuffix => None,
             Expr::Predicate(p) if matches!(p.field, Field::Ip | Field::Domain) => {
                 if target.is_some()
                     || p.values.len() != 1
@@ -290,7 +292,9 @@ impl ElasticsearchCompiler {
                 }
                 self.predicate_count += 1;
                 let compiled = self.compile_predicate(predicate)?;
-                if predicate.field == Field::Domain || predicate.operator == Operator::Exists {
+                if matches!(predicate.field, Field::Domain | Field::DomainSuffix)
+                    || predicate.operator == Operator::Exists
+                {
                     Ok(Some(json!({"bool": {"must_not": [compiled]}})))
                 } else {
                     Ok(Some(json!({"bool": {
@@ -340,8 +344,14 @@ impl ElasticsearchCompiler {
         } else {
             predicate.operator
         };
-        if predicate.field == Field::Domain && operator == Operator::Exists {
-            return Err(SearchSyntaxError::new("字段 domain 不支持 EXISTS", 0, 0));
+        if operator == Operator::Exists
+            && matches!(predicate.field, Field::Domain | Field::DomainSuffix)
+        {
+            return Err(SearchSyntaxError::new(
+                format!("字段 {} 不支持 EXISTS", predicate.field.display_name()),
+                0,
+                0,
+            ));
         }
         if let Some(path) = predicate.field.nested_search_path() {
             let id_field = es_field(predicate.field);
@@ -401,7 +411,9 @@ impl ElasticsearchCompiler {
         }
         match predicate.field {
             Field::Ip => self.compile_ip(operator, &predicate.values),
-            Field::Domain => self.compile_domain(operator, &predicate.values),
+            Field::Domain | Field::DomainSuffix => {
+                self.compile_domain(predicate.field, operator, &predicate.values)
+            }
             Field::Port | Field::TagId | Field::OsScore => {
                 self.compile_integer(predicate.field, operator, &predicate.values)
             }
@@ -417,34 +429,30 @@ impl ElasticsearchCompiler {
 
     fn compile_domain(
         &mut self,
+        field: Field,
         operator: Operator,
         values: &[String],
     ) -> Result<Value, SearchSyntaxError> {
-        if !matches!(
-            operator,
-            Operator::Eq
-                | Operator::NotEq
-                | Operator::Contains
-                | Operator::NotContains
-                | Operator::In
-                | Operator::NotIn
-        ) {
-            return Err(unsupported_operator(Field::Domain));
-        }
+        let operator = match (field, operator) {
+            (Field::DomainSuffix, Operator::Eq | Operator::In) => "suffix",
+            (Field::DomainSuffix, Operator::NotEq | Operator::NotIn) => "not_suffix",
+            (Field::Domain, Operator::Eq) => "eq",
+            (Field::Domain, Operator::NotEq) => "not_eq",
+            (Field::Domain, Operator::Contains) => "contains",
+            (Field::Domain, Operator::NotContains) => "not_contains",
+            (Field::Domain, Operator::In) => "in",
+            (Field::Domain, Operator::NotIn) => "not_in",
+            _ => return Err(unsupported_operator(field)),
+        };
         let values = values
             .iter()
-            .map(|value| normalize_domain(value))
+            .map(|value| {
+                crate::dns::canonical_domain(value).map_err(|_| {
+                    SearchSyntaxError::new(format!("{} 必须是有效域名", field.display_name()), 0, 0)
+                })
+            })
             .collect::<Result<Vec<_>, _>>()?;
         self.requires_elasticsearch = true;
-        let operator = match operator {
-            Operator::Eq => "eq",
-            Operator::NotEq => "not_eq",
-            Operator::Contains => "contains",
-            Operator::NotContains => "not_contains",
-            Operator::In => "in",
-            Operator::NotIn => "not_in",
-            _ => unreachable!(),
-        };
         Ok(json!({"network_mapping_domain": {"operator": operator, "values": values}}))
     }
 
@@ -723,7 +731,7 @@ fn negative_filter(
 pub(crate) fn es_field(field: Field) -> &'static str {
     match field {
         Field::Ip => "ip",
-        Field::Domain => "domain",
+        Field::Domain | Field::DomainSuffix => "domain",
         Field::Asn => "asn",
         Field::Isp => "isp",
         Field::Org => "as_org",
@@ -803,6 +811,7 @@ impl Field {
         match value.to_ascii_lowercase().as_str() {
             "ip" | "network" => Some(Self::Ip),
             "domain" | "dns.domain" => Some(Self::Domain),
+            "domain.suffix" => Some(Self::DomainSuffix),
             "asn" => Some(Self::Asn),
             "isp" => Some(Self::Isp),
             "org" | "as_org" => Some(Self::Org),
@@ -855,6 +864,7 @@ impl Field {
         match self {
             Self::Ip => "ip",
             Self::Domain => "domain",
+            Self::DomainSuffix => "domain.suffix",
             Self::Asn => "asn",
             Self::Isp => "isp",
             Self::Org => "org",
@@ -965,6 +975,7 @@ impl Field {
             | Self::Jarm
             | Self::WebStatus
             | Self::Ip
+            | Self::DomainSuffix
             | Self::Asn
             | Self::Country
             | Self::Tag
@@ -1514,11 +1525,6 @@ fn validate_text_value(field: Field, value: &str) -> Result<(), SearchSyntaxErro
     Ok(())
 }
 
-fn normalize_domain(value: &str) -> Result<String, SearchSyntaxError> {
-    crate::dns::canonical_domain(value)
-        .map_err(|_| SearchSyntaxError::new("domain 必须是有效域名", 0, 0))
-}
-
 fn unsupported_operator(field: Field) -> SearchSyntaxError {
     SearchSyntaxError::new(
         format!("字段 {} 不支持该操作符", field.display_name()),
@@ -1529,7 +1535,7 @@ fn unsupported_operator(field: Field) -> SearchSyntaxError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ElasticsearchCompilation, parse_and_compile_elasticsearch};
+    use super::{ElasticsearchCompilation, extract_search_target, parse_and_compile_elasticsearch};
     fn filter(query: &str) -> serde_json::Value {
         match parse_and_compile_elasticsearch(query).unwrap() {
             ElasticsearchCompilation::Supported(value)
@@ -1705,6 +1711,53 @@ mod tests {
         };
         assert!(negated.to_string().contains("network_mapping_domain"));
         assert!(!negated.to_string().contains("exists"));
+    }
+
+    #[test]
+    fn domain_suffix_compiles_boundary_matching_and_set_operators() {
+        for (query, operator, suffixes) in [
+            (
+                "domain.suffix = EXAMPLE.COM.",
+                "suffix",
+                vec!["example.com"],
+            ),
+            ("domain.suffix:example.com", "suffix", vec!["example.com"]),
+            (
+                "domain.suffix != example.com",
+                "not_suffix",
+                vec!["example.com"],
+            ),
+            (
+                "domain.suffix IN (example.com, example.net)",
+                "suffix",
+                vec!["example.com", "example.net"],
+            ),
+            (
+                "domain.suffix NOT IN (example.com, example.net)",
+                "not_suffix",
+                vec!["example.com", "example.net"],
+            ),
+        ] {
+            let ElasticsearchCompilation::RequiresElasticsearch(filter) =
+                parse_and_compile_elasticsearch(query).unwrap()
+            else {
+                panic!("suffix query must require Elasticsearch: {query}");
+            };
+            assert_eq!(
+                filter,
+                serde_json::json!({"network_mapping_domain": {"operator": operator, "values": suffixes}})
+            );
+            assert!(extract_search_target(query).is_none());
+        }
+        for query in [
+            "domain.suffix = *.example.com",
+            "domain.suffix ~ example.com",
+            "EXISTS(domain.suffix)",
+            "has_endpoint(domain.suffix = example.com)",
+        ] {
+            assert!(parse_and_compile_elasticsearch(query).is_err(), "{query}");
+        }
+        assert!(extract_search_target("domain.suffix = example.com AND ip = 192.0.2.1").is_none());
     }
 
     #[test]

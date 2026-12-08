@@ -210,6 +210,15 @@ domain IN ("api.example.com", "www.example.com") AND service = "https"
 `domain:` 等同于包含匹配。支持 `=`、`!=`、`~`、`!~`、`IN` 和 `NOT IN`；不支持
 `EXISTS(domain)` 或范围比较。域名不允许写在 `has_endpoint(...)` 内。
 
+`domain.suffix = "example.com"` 按 DNS 标签边界匹配 `example.com` 及其任意层级的子域，例如 `api.dev.example.com`。测绘搜索从本地当前 DNS 记录查找这些名称，再沿用 A/AAAA 地址与 CNAME 链匹配端点。`domain.suffix:example.com` 是简写，也支持 `!=`、`IN` 和 `NOT IN`。较宽的查询触及 DNS 记录或 CNAME 上限时，可改用更具体的后缀。
+
+```text
+domain.suffix = "example.com" AND port = 443
+domain.suffix IN ("example.com", "example.net")
+```
+
+测绘结果与 IP 资产详情都通过 `domains` 字段返回当前 `A` 或 `AAAA` 记录指向该 IP 的域名。测绘结果中每个 IP 最多返回 8 个名称，资产详情最多返回 50 个。普通用户按 DNS 记录最后一次观察的任务归属读取，具有相应全局搜索或资产详情权限的用户可读取各自入口的全局 DNS 关联。
+
 域名搜索依赖 Elasticsearch DNS RR 索引。DNS 记录超过 10000 条、CNAME 链的唯一域名超过
 1000 个时，接口返回 HTTP `422` 和 `DOMAIN_RESULT_TOO_BROAD`，请改用精确域名或增加其他
 条件；索引不可用时返回 HTTP `503`，不会回退到 PostgreSQL 并返回不完整结果。
@@ -226,6 +235,7 @@ domain IN ("api.example.com", "www.example.com") AND service = "https"
 |---|---|---|---|
 | `ip`、`network` | IP/CIDR | `=`、`!=`、`IN`、`NOT IN` | `network` 是 `ip` 的别名 |
 | `domain`、`dns.domain` | 域名 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN` | 经当前 A/AAAA 与 CNAME 链关联到 IP；仅 Elasticsearch |
+| `domain.suffix` | 域名后缀 | `=`、`!=`、`IN`、`NOT IN` | 按 DNS 标签边界匹配根域及子域，并关联对应 IP |
 | `asn` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN` | `AS4134` 与 `4134` 精确匹配等价 |
 | `isp` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN` | ISP 名称 |
 | `org`、`as_org` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN` | AS 组织；`as_org` 是别名 |
@@ -553,6 +563,7 @@ Content-Type: application/json
   "took_ms": 42,
   "es_took_ms": 18,
   "es_wall_ms": 24,
+  "dns_took_ms": 6,
   "intel_took_ms": 4
 }
 ```
@@ -567,14 +578,15 @@ Elasticsearch 存储、不访问目标，`Cache-Control: private, max-age=86400`
 （`GET /api/assets/ports`）同样返回 `icon_md5`、`favicon`、`js_names`、`js_md5s`。
 
 `took_ms` 是服务端处理本次搜索的总耗时（毫秒），从进入搜索处理开始计时，包含
-Elasticsearch 查询、情报标注、自动目标生成评估与联测合流；`es_took_ms` 是本次
-搜索触发的**全部 Elasticsearch 查询**自报耗时（各响应 `took` 字段之和，毫秒），
-含主查询与 `has_endpoint(...)`/`domain` 条件的扩展解析查询（复合聚合分页、DNS
-记录检索可能发起多次 ES 请求）。两者差值可近似反映服务端附加处理（情报标注、
+Elasticsearch 查询、情报标注、自动目标生成评估、联测合流与域名关联补充。`es_took_ms` 是
+主搜索路径的 Elasticsearch 自报耗时（各响应 `took` 字段之和，毫秒），涵盖主查询与
+`has_endpoint(...)`/`domain` 条件的扩展解析查询。复合聚合分页与 DNS 记录检索可能发起多次
+Elasticsearch 请求。两者差值可近似反映服务端附加处理（情报标注、
 生成评估等）与网络往返开销。`es_wall_ms` 是主 Elasticsearch 调用的墙钟耗时
-（毫秒，含网络往返与响应解析）；`intel_took_ms` 是威胁情报标注的累计耗时
-（毫秒，含联测新增端点的补充标注）。搜索页在结果摘要中展示 `took_ms`，悬停
-「· 耗时」可见总耗时 / ES 服务端 / ES 往返 / 情报标注四行分解。旧版服务端
+（毫秒，含网络往返与响应解析）。`dns_took_ms` 是查询已有 DNS 记录的累计耗时，包含域名条件
+解析和结果域名查找。`intel_took_ms` 是威胁情报标注的累计耗时（毫秒，含联测新增端点的
+补充标注）。搜索页在结果摘要中展示 `took_ms`，悬停「· 耗时」可见总耗时、ES 服务端、ES 往返、
+DNS耗时和情报标注。旧版服务端
 不返回这些字段，前端自动隐藏或回退单行展示。
 
 ### 8.3 语法错误
@@ -672,7 +684,8 @@ Content-Type: application/json
   },
   "took_ms": 18,
   "es_took_ms": 7,
-  "es_wall_ms": 16
+  "es_wall_ms": 16,
+  "dns_took_ms": 4
 }
 ```
 
@@ -683,8 +696,8 @@ Content-Type: application/json
 `count_error_upper_bound` 大于 0 时，已知分组的排名和计数可能近似。
 
 `took_ms` 是服务端处理统计请求的总耗时，`es_took_ms` 是 Elasticsearch 自报的耗时，
-`es_wall_ms` 是 Elasticsearch 查询路径的墙钟耗时，三项均以毫秒计。涉及
-`has_endpoint` 或域名条件时，Elasticsearch 耗时包含条件扩展。
+`es_wall_ms` 是 Elasticsearch 查询路径的墙钟耗时，`dns_took_ms` 是域名条件解析所用的
+DNS 记录查询耗时。各项均以毫秒计。涉及 `has_endpoint` 或域名条件时，Elasticsearch 耗时包含条件扩展。
 
 请求参数无效返回 HTTP `400`。语法错误沿用 [语法错误响应](#83-语法错误)，含 UTF-16
 位置。索引不可用、查询超时或分片失败返回 HTTP `503`，不返回部分结果。
@@ -726,6 +739,7 @@ GET /api/domain-assets/search?q=<语句>&scope=<范围 ID，可选>&sort=first_s
 | 字段 | 说明 |
 |---|---|
 | `domain`（`name`） | 域名，支持 `*.example.com` |
+| `domain.suffix` | 域名名称的后缀，包含根域本身与子域。支持 `=`、`!=`、`IN`、`NOT IN` |
 | `suffix`（`root`） | 所属根域 |
 | `label` | 域名标签 |
 | `status` | `candidate` / `resolved` / `unresolved` / `wildcard_only` / `stale` / `excluded` |

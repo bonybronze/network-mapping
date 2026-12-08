@@ -850,7 +850,7 @@ impl ElasticsearchService {
         limit: usize,
     ) -> Result<(Vec<(String, String)>, bool), String> {
         let mut took = 0;
-        let filter = self
+        let (filter, _) = self
             .resolve_search_filter(scope_type, scope_id, filter, &mut took)
             .await?;
         self.certificate_names(scoped_asset_query(scope_type, scope_id, filter), limit)
@@ -1270,6 +1270,10 @@ mod tests {
             // Query language against real mappings.
             assert_eq!(
                 search_count(&service, scope, "domain = \"*.example.com\"").await,
+                3
+            );
+            assert_eq!(
+                search_count(&service, scope, "domain.suffix = example.com").await,
                 3
             );
             assert_eq!(

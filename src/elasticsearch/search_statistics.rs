@@ -1,6 +1,6 @@
 use super::{
-    ElasticsearchOperation, ElasticsearchService, Method, Value, asset_search_scope, json,
-    scoped_asset_query, validate_scan_search_response,
+    Duration, ElasticsearchOperation, ElasticsearchService, Method, Value, asset_search_scope,
+    json, scoped_asset_query, validate_scan_search_response,
 };
 use serde::{Deserialize, Serialize};
 
@@ -51,13 +51,13 @@ impl ElasticsearchService {
         user_id: i32,
         filter: Value,
         group_by: SearchStatisticsGroup,
-    ) -> Result<(SearchStatistics, i64), String> {
+    ) -> Result<(SearchStatistics, i64, Duration), String> {
         if !self.can_read() {
             return Err("Elasticsearch 搜索读路径尚未就绪".to_owned());
         }
         let (scope_type, scope_id) = asset_search_scope(role, user_id);
         let mut took_ms = 0;
-        let filter = self
+        let (filter, dns_elapsed) = self
             .resolve_search_filter(scope_type, scope_id, filter, &mut took_ms)
             .await?;
         let body = request_body(scope_type, scope_id, filter, group_by);
@@ -73,7 +73,7 @@ impl ElasticsearchService {
         let statistics = parse_response(&result, group_by)?;
         took_ms += result.get("took").and_then(Value::as_i64).unwrap_or(0);
         self.mark_success();
-        Ok((statistics, took_ms))
+        Ok((statistics, took_ms, dns_elapsed))
     }
 }
 

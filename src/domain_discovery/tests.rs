@@ -103,19 +103,30 @@ fn full_san_enrichment_preserves_cross_domain_evidence_and_wildcards() {
 #[test]
 fn large_sources_are_explicitly_truncated() {
     let mut evidence = Evidence::empty("example.com");
-    let rows: Vec<_> = (1..=MAX_CERTIFICATES + 1)
+    let limits = Limits::default();
+    let rows: Vec<_> = (1..=limits.ct_certificates + 1)
         .map(|id| json!({"id":id,"name_value":format!("x{id}.example.com")}))
         .collect();
+    let data = serde_json::to_vec(&rows).unwrap();
+    client::parse_rows(&data, &mut evidence, limits).unwrap();
+    evidence.rebuild(false, limits.discovery_names);
+    assert!(evidence.truncation_reasons.contains("certificates"));
+    assert_eq!(evidence.certificates.len(), 1_000);
+    assert_eq!(evidence.candidates.len(), 1_000);
+    assert!(canonical_name("api-*.example.com").is_none());
+
+    let mut limited = Evidence::empty("example.com");
     client::parse_rows(
-        &serde_json::to_vec(&rows).unwrap(),
-        &mut evidence,
-        crate::limits::Limits::default(),
+        &data,
+        &mut limited,
+        Limits {
+            ct_source_rows: 10,
+            ..limits
+        },
     )
     .unwrap();
-    evidence.rebuild(false, crate::limits::Limits::default().discovery_names);
-    assert!(evidence.truncated);
-    assert_eq!(evidence.certificates.len(), MAX_CERTIFICATES);
-    assert!(canonical_name("api-*.example.com").is_none());
+    assert_eq!(limited.certificates.len(), 10);
+    assert!(limited.truncation_reasons.contains("source_rows"));
 }
 
 #[test]
@@ -291,27 +302,43 @@ async fn discovery_schema_is_idempotent_and_job_ownership_is_enforced() {
 #[actix_web::test]
 async fn source_queries_merge_matching_names_and_fetch_full_certificates() {
     use actix_web::{App, HttpResponse, HttpServer, web};
+    use std::{sync::Arc, time::Duration};
+    use tokio::{sync::Barrier, time::timeout};
+
     let pem = fixture_certificate();
+    let searches = Arc::new(Barrier::new(2));
+    let downloads = Arc::new(Barrier::new(2));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/", listener.local_addr().unwrap());
     let server = HttpServer::new(move || {
         let pem = pem.clone();
+        let searches = searches.clone();
+        let downloads = downloads.clone();
         App::new().route(
             "/",
             web::get().to(
                 move |q: web::Query<std::collections::HashMap<String, String>>| {
                     let pem = pem.clone();
+                    let searches = searches.clone();
+                    let downloads = downloads.clone();
                     async move {
-                        if q.get("d").is_some_and(|s| s == "7") {
-                            return HttpResponse::Ok().body(pem);
+                        if let Some(id) = q.get("d") {
+                            downloads.wait().await;
+                            return if id == "7" {
+                                HttpResponse::Ok().body(pem)
+                            } else {
+                                assert_eq!(id, "8");
+                                HttpResponse::ServiceUnavailable().finish()
+                            };
                         }
                         assert_eq!(q.get("output").map(String::as_str), Some("json"));
-                        let name = if q.get("q").is_some_and(|s| s == "example.com") {
-                            "example.com"
+                        searches.wait().await;
+                        let rows = if q.get("q").is_some_and(|s| s == "example.com") {
+                            json!([{"id":7,"name_value":"example.com"}])
                         } else {
-                            "api.example.com"
+                            json!([{"id":7,"name_value":"api.example.com"},{"id":8,"name_value":"other.example.com"}])
                         };
-                        HttpResponse::Ok().json(json!([{"id":7,"name_value":name}]))
+                        HttpResponse::Ok().json(rows)
                     }
                 },
             ),
@@ -324,29 +351,34 @@ async fn source_queries_merge_matching_names_and_fetch_full_certificates() {
     let handle = server.handle();
     actix_web::rt::spawn(server);
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let basic = client::collect_from(
-        &client,
-        "example.com",
-        false,
-        &endpoint,
-        ProxyMode::Direct,
-        crate::limits::Limits::default(),
-    )
-    .await
-    .unwrap();
+    let limits = Limits {
+        ct_concurrency: 2,
+        ..Limits::default()
+    };
+    let collect = |related| {
+        timeout(
+            Duration::from_secs(5),
+            client::collect_from(
+                &client,
+                "example.com",
+                related,
+                &endpoint,
+                ProxyMode::Direct,
+                limits,
+            ),
+        )
+    };
+    let basic = collect(false)
+        .await
+        .expect("searches run concurrently")
+        .unwrap();
     assert!(basic.candidates.iter().any(|c| c.name == "example.com"));
     assert!(basic.candidates.iter().any(|c| c.name == "api.example.com"));
     assert!(!basic.certificates[0].full_san);
-    let complete = client::collect_from(
-        &client,
-        "example.com",
-        true,
-        &endpoint,
-        ProxyMode::Direct,
-        crate::limits::Limits::default(),
-    )
-    .await
-    .unwrap();
+    let complete = collect(true)
+        .await
+        .expect("downloads run concurrently")
+        .unwrap();
     assert!(
         complete
             .candidates
@@ -354,6 +386,13 @@ async fn source_queries_merge_matching_names_and_fetch_full_certificates() {
             .any(|c| c.name == "api.other.test" && c.relation == "certificate_related")
     );
     assert!(complete.certificates[0].full_san);
+    assert_eq!(complete.incomplete_certificates, 1);
+    assert!(
+        complete
+            .candidates
+            .iter()
+            .any(|c| c.name == "other.example.com")
+    );
     handle.stop(true).await;
 }
 

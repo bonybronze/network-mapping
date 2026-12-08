@@ -377,18 +377,27 @@ pub(super) async fn run_now(
     Ok(json!({"jobs": queued}))
 }
 
-pub(super) async fn runs(pool: &Pool, viewer: &Viewer, id: Uuid) -> Result<Vec<Value>> {
+pub(super) async fn runs(
+    pool: &Pool,
+    viewer: &Viewer,
+    id: Uuid,
+    limit: i64,
+    offset: i64,
+) -> Result<Value> {
     let client = pool.get().await?;
     visible(&client, viewer, id).await?;
-    Ok(client
-        .query(
-            "SELECT * FROM domain_discovery_job WHERE scope_id=$1 ORDER BY created_at DESC LIMIT 200",
+    let total: i64 = client
+        .query_one(
+            "SELECT COUNT(*) FROM domain_discovery_job WHERE scope_id=$1",
             &[&id],
         )
         .await?
-        .iter()
-        .map(job_json)
-        .collect())
+        .get(0);
+    let items: Vec<Value> = client.query(
+        "SELECT * FROM domain_discovery_job WHERE scope_id=$1 ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
+        &[&id, &limit, &offset],
+    ).await?.iter().map(job_json).collect();
+    Ok(json!({"items": items, "total": total}))
 }
 
 /// Latest job per module/seed plus active scanner tasks, for the overview tab.

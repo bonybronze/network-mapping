@@ -2,7 +2,7 @@
 //! grammar as the global search: `field op value`, `AND`/`OR`/`NOT`,
 //! parentheses, `IN (...)`, `EXISTS(field)`; a bare term searches domains.
 //!
-//! Fields: domain, suffix, label, status, source, confidence, depth,
+//! Fields: domain, domain.suffix, suffix, label, status, source, confidence, depth,
 //! first_seen, last_seen, last_resolved, ip, cname, authorized, scope.
 use serde_json::{Value, json};
 
@@ -14,6 +14,7 @@ const MAX_IN_VALUES: usize = 100;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Field {
     Domain,
+    DomainSuffix,
     Suffix,
     Label,
     Status,
@@ -35,6 +36,7 @@ impl Field {
         let name = name.strip_prefix("domain_asset.").unwrap_or(&name);
         Some(match name {
             "domain" | "name" => Self::Domain,
+            "domain.suffix" => Self::DomainSuffix,
             "suffix" | "root" => Self::Suffix,
             "label" => Self::Label,
             "status" => Self::Status,
@@ -55,6 +57,7 @@ impl Field {
     fn es(self) -> &'static str {
         match self {
             Self::Domain => "domain",
+            Self::DomainSuffix => "domain_reversed",
             Self::Suffix => "suffix",
             Self::Label => "labels",
             Self::Status => "status",
@@ -342,6 +345,9 @@ impl Parser {
         if self.predicates > MAX_PREDICATES {
             return err(format!("查询条件不能超过 {MAX_PREDICATES} 个"));
         }
+        if field == Field::DomainSuffix && !matches!(op, Op::Eq | Op::NotEq | Op::In | Op::NotIn) {
+            return err("domain.suffix 支持 =、!=、IN 和 NOT IN");
+        }
         let name = field.es();
         let negate = |clause: Value| json!({"bool": {"must_not": [clause]}});
         Ok(match op {
@@ -432,6 +438,11 @@ fn term(field: Field, raw: &str) -> Result<Value, QueryError> {
                 json!({"term": {"domain": lower}})
             }
         }
+        Field::DomainSuffix => {
+            let domain = crate::dns::canonical_domain(value)
+                .map_err(|_| QueryError("domain.suffix 必须是有效域名".into()))?;
+            json!({"prefix": {"domain_reversed": crate::elasticsearch::reversed_domain(&domain)}})
+        }
         Field::Ip => {
             let valid =
                 value.parse::<std::net::IpAddr>().is_ok() || value.parse::<ipnet::IpNet>().is_ok();
@@ -500,6 +511,19 @@ mod tests {
             compile("domain_asset.domain = www.example.com").unwrap(),
             json!({"term": {"domain": "www.example.com"}})
         );
+        assert_eq!(
+            compile("domain_asset.domain.suffix = EXAMPLE.COM.").unwrap(),
+            json!({"prefix": {"domain_reversed": "com.example."}})
+        );
+        assert_eq!(
+            compile("domain.suffix NOT IN (example.com, example.net)").unwrap(),
+            json!({"bool": {"must_not": [{"bool": {"should": [
+                {"prefix": {"domain_reversed": "com.example."}},
+                {"prefix": {"domain_reversed": "net.example."}}
+            ], "minimum_should_match": 1}}]}})
+        );
+        assert!(compile("domain.suffix = *.example.com").is_err());
+        assert!(compile("EXISTS(domain.suffix)").is_err());
     }
 
     #[test]

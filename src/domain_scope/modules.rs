@@ -92,13 +92,9 @@ pub fn applicable(config: &ScopeConfig, module: &str, seed: &str) -> bool {
         }
         MODULE_DNS_GRAPH => config.budget.max_depth > 0,
         MODULE_INVENTORY_QUERY => !config.inventory_queries.is_empty(),
-        MODULE_BRUTEFORCE | MODULE_PERMUTATION => {
-            config.active.authorized && config.mode != super::config::Mode::Paused
-        }
+        MODULE_BRUTEFORCE | MODULE_PERMUTATION => config.mode != super::config::Mode::Paused,
         MODULE_REVERSE_PTR => {
-            config.active.authorized
-                && config.mode != super::config::Mode::Paused
-                && !config.networks.is_empty()
+            config.mode != super::config::Mode::Paused && !config.networks.is_empty()
         }
         _ => true,
     }

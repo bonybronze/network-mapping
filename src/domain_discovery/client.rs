@@ -1,9 +1,13 @@
 use super::*;
 use crate::outbound_proxy::{ProxyConfig, ProxyError, ProxyMode};
+use futures_util::{StreamExt, stream};
 use reqwest::Client;
+use serde::de::{DeserializeSeed, IgnoredAny, SeqAccess, Visitor};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
-const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+
+const MAX_CERTIFICATE_DOWNLOADS: usize = 100;
+const MIB: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SourceError {
@@ -87,6 +91,12 @@ async fn bytes(
             SourceError::transient("source_status")
         });
     }
+    if response
+        .content_length()
+        .is_some_and(|length| length > max as u64)
+    {
+        return Err(SourceError::permanent("source_too_large"));
+    }
     let mut data = vec![];
     while let Some(chunk) = response
         .chunk()
@@ -100,23 +110,106 @@ async fn bytes(
     }
     Ok(data)
 }
+
+async fn fetch(
+    client: &Client,
+    params: &[(&str, String)],
+    max: usize,
+    endpoint: &str,
+    proxy_mode: ProxyMode,
+    deadline: Instant,
+) -> std::result::Result<Vec<u8>, SourceError> {
+    if Instant::now() >= deadline {
+        return Err(SourceError::transient("source_timeout"));
+    }
+    timeout_at(deadline, bytes(client, params, max, endpoint, proxy_mode))
+        .await
+        .map_err(|_| SourceError::transient("source_timeout"))?
+}
+
+#[derive(Deserialize)]
+struct SearchRow {
+    #[serde(default)]
+    id: Value,
+    #[serde(default)]
+    name_value: Value,
+    #[serde(default)]
+    not_before: Value,
+    #[serde(default)]
+    not_after: Value,
+}
+
+struct SearchRows {
+    limit: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for SearchRows {
+    type Value = (Vec<SearchRow>, bool);
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SearchRows {
+    type Value = (Vec<SearchRow>, bool);
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an array of crt.sh search rows")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut rows = Vec::new();
+        while rows.len() < self.limit {
+            let Some(row) = seq.next_element()? else {
+                return Ok((rows, false));
+            };
+            rows.push(row);
+        }
+        // Validate the remainder without allocating records above the configured cap.
+        let truncated = seq.next_element::<IgnoredAny>()?.is_some();
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok((rows, truncated))
+    }
+}
+
 pub(super) fn parse_rows(
     data: &[u8],
     out: &mut Evidence,
     limits: Limits,
 ) -> std::result::Result<(), SourceError> {
-    let rows: Vec<Value> =
-        serde_json::from_slice(data).map_err(|_| SourceError::transient("source_invalid_json"))?;
-    if rows.len() > 20_000 {
+    let mut deserializer = serde_json::Deserializer::from_slice(data);
+    let (rows, truncated) = SearchRows {
+        limit: limits.ct_source_rows,
+    }
+    .deserialize(&mut deserializer)
+    .and_then(|rows| {
+        deserializer.end()?;
+        Ok(rows)
+    })
+    .map_err(|_| SourceError::transient("source_invalid_json"))?;
+    if truncated {
         out.truncate("source_rows");
     }
-    for row in rows.into_iter().take(20_000) {
-        let Some(id) = row["id"].as_i64().filter(|id| *id > 0) else {
+    let mut indexes = BTreeMap::new();
+    let mut used = 0;
+    for (index, cert) in out.certificates.iter().enumerate() {
+        indexes.insert(cert.crtsh_id, index);
+        used += cert.names.len();
+    }
+    for row in rows {
+        let Some(id) = row.id.as_i64().filter(|id| *id > 0) else {
             continue;
         };
         // Search JSON only contains matching identities, never claim a complete SAN.
         let mut names = BTreeSet::new();
-        for value in row["name_value"].as_str().unwrap_or_default().lines() {
+        for value in row.name_value.as_str().unwrap_or_default().lines() {
             if let Some(name) = canonical_name(value)
                 && within_seed(name.strip_prefix("*.").unwrap_or(&name), &out.seed)
             {
@@ -130,39 +223,39 @@ pub(super) fn parse_rows(
         if names.is_empty() {
             continue;
         }
-        let used: usize = out
-            .certificates
-            .iter()
-            .filter(|c| c.crtsh_id != id)
-            .map(|c| c.names.len())
-            .sum();
-        let budget = limits.certificate_names.saturating_sub(used);
+        let index = indexes.get(&id).copied();
+        let previous = index.map_or(0, |index| out.certificates[index].names.len());
+        let budget = limits.certificate_names.saturating_sub(used - previous);
         if budget == 0 {
             out.truncate("certificate_names");
             continue;
         }
-        if let Some(index) = out.certificates.iter().position(|c| c.crtsh_id == id) {
+        if let Some(index) = index {
             names.extend(out.certificates[index].names.iter().cloned());
             if names.len() > budget {
                 out.truncate("certificate_names");
             }
             out.certificates[index].names = names.into_iter().take(budget).collect();
+            used = used - previous + out.certificates[index].names.len();
             continue;
         }
-        if out.certificates.len() >= MAX_CERTIFICATES {
+        if out.certificates.len() >= limits.ct_certificates {
             out.truncate("certificates");
             continue;
         }
         if names.len() > budget {
             out.truncate("certificate_names");
         }
+        let names: Vec<_> = names.into_iter().take(budget).collect();
+        used += names.len();
+        indexes.insert(id, out.certificates.len());
         out.certificates.push(Certificate {
             crtsh_id: id,
             fingerprint_sha256: None,
-            names: names.into_iter().take(budget).collect(),
+            names,
             full_san: false,
-            not_before: row["not_before"].as_str().map(str::to_owned),
-            not_after: row["not_after"].as_str().map(str::to_owned),
+            not_before: row.not_before.as_str().map(str::to_owned),
+            not_after: row.not_after.as_str().map(str::to_owned),
         });
     }
     Ok(())
@@ -221,25 +314,27 @@ pub(super) async fn collect_from(
     let deadline = Instant::now() + Duration::from_secs(100);
     let mut successful = 0;
     let mut failures = Vec::new();
-    for query in [seed.to_owned(), format!("%.{seed}")] {
-        let result = match timeout_at(
-            deadline,
-            bytes(
+    // Merge in query order so network timing does not determine which records fit.
+    let mut searches = stream::iter([seed.to_owned(), format!("%.{seed}")])
+        .map(|query| async move {
+            fetch(
                 client,
                 &[("q", query), ("output", "json".into())],
-                MAX_RESPONSE,
+                limits.ct_response_mib * MIB,
                 endpoint,
                 proxy_mode,
-            ),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(SourceError::transient("source_timeout")),
-        };
+                deadline,
+            )
+            .await
+        })
+        .buffered(limits.ct_concurrency);
+    while let Some(result) = searches.next().await {
         match result.and_then(|response| parse_rows(&response, &mut out, limits)) {
             Ok(()) => successful += 1,
             Err(error) => {
+                if error.code == "source_too_large" {
+                    out.truncate("source_response");
+                }
                 out.source_errors.push(error.code.to_owned());
                 failures.push(error);
             }
@@ -257,46 +352,64 @@ pub(super) async fn collect_from(
         return Err(SourceError::transient("source_unavailable"));
     }
     if related {
-        for index in 0..out.certificates.len() {
-            let id = out.certificates[index].crtsh_id;
-            let response = timeout_at(
+        download_certificates(client, endpoint, proxy_mode, limits, deadline, &mut out).await;
+    }
+    out.rebuild(related, limits.discovery_names);
+    Ok(out)
+}
+
+async fn download_certificates(
+    client: &Client,
+    endpoint: &str,
+    proxy_mode: ProxyMode,
+    limits: Limits,
+    deadline: Instant,
+    out: &mut Evidence,
+) {
+    if out.certificates.len() > MAX_CERTIFICATE_DOWNLOADS {
+        out.truncate("certificate_downloads");
+    }
+    let ids: Vec<_> = out
+        .certificates
+        .iter()
+        .take(MAX_CERTIFICATE_DOWNLOADS)
+        .map(|cert| cert.crtsh_id)
+        .collect();
+    let mut downloads = stream::iter(ids)
+        .map(|id| async move {
+            fetch(
+                client,
+                &[("d", id.to_string())],
+                MIB,
+                endpoint,
+                proxy_mode,
                 deadline,
-                bytes(
-                    client,
-                    &[("d", id.to_string())],
-                    1024 * 1024,
-                    endpoint,
-                    proxy_mode,
-                ),
             )
-            .await;
-            if let Ok(Ok(data)) = response {
-                let mut complete = out.certificates[index].clone();
-                let used: usize = out
-                    .certificates
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != index)
-                    .map(|(_, c)| c.names.len())
-                    .sum();
+            .await
+        })
+        .buffered(limits.ct_concurrency)
+        .enumerate();
+    let mut used: usize = out.certificates.iter().map(|cert| cert.names.len()).sum();
+    while let Some((index, result)) = downloads.next().await {
+        match result {
+            Ok(data) => {
+                let cert = &mut out.certificates[index];
+                let other_names = used - cert.names.len();
                 match enrich(
-                    &mut complete,
+                    cert,
                     &data,
-                    limits.certificate_names.saturating_sub(used),
+                    limits.certificate_names.saturating_sub(other_names),
                 ) {
-                    Ok(()) => out.certificates[index] = complete,
+                    Ok(()) => used = other_names + cert.names.len(),
                     Err("certificate_too_large") => out.truncate("certificate_names"),
                     Err(_) => (),
                 }
             }
-            if Instant::now() >= deadline {
-                break;
-            }
+            Err(error) if error.code == "source_too_large" => out.truncate("certificate_response"),
+            Err(_) => (),
         }
-        out.incomplete_certificates = out.certificates.iter().filter(|c| !c.full_san).count();
     }
-    out.rebuild(related, limits.discovery_names);
-    Ok(out)
+    out.incomplete_certificates = out.certificates.iter().filter(|c| !c.full_san).count();
 }
 
 /// Exercise the exact production client and source endpoint without storing
