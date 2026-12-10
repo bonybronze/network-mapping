@@ -36,7 +36,7 @@ ThreatFox 持续更新使用 API；JSON/CSV/ZIP 历史文件由管理员离线�
 按以下顺序完成一套环境：
 
 1. 确定访问域名、HTTPS 端口、TLS 信任链、存储位置和备份位置。
-2. 准备 PostgreSQL 和 ES 9.5.x；Compose 可启动本地依赖，也可连接外部依赖。
+2. 准备 PostgreSQL 和 ES 9.5.x / 9.6.x；Compose 可启动本地依赖，也可连接外部依赖。
 3. 启动服务端，保存首次管理员凭据，确认登录页和静态资源完整。
 4. 登录控制台创建扫描器，在节点配置同一个 HTTPS 入口并完成注册、心跳和能力检查。
 5. 对一个已授权的小范围目标验收端口发现、上传和搜索，再启用自动任务及可选功能。
@@ -46,7 +46,7 @@ flowchart LR
     Browser[浏览器] -->|HTTPS| Server[服务端入口]
     Scanner[扫描节点] -->|HTTPS 注册、心跳、任务与上传| Server
     Server -->|TCP 5432，按实际配置| PG[(PostgreSQL)]
-    Server -->|HTTP/HTTPS 9200，按实际配置| ES[(Elasticsearch 9.5.x)]
+    Server -->|HTTP/HTTPS 9200，按实际配置| ES[(Elasticsearch 9.5.x / 9.6.x)]
     Scanner -->|节点路由及扫描协议| Target[授权目标]
 ```
 
@@ -70,7 +70,7 @@ PG/ES 通常仅对服务端网络开放，扫描节点不需要直接连接存�
 | 服务端二进制 | 与目标系统架构、运行库兼容；源码构建使用 Rust stable，edition 2024 |
 | 编译工具 | 源码构建需要 C 编译工具、CMake、OpenSSL 开发库和 pkg-config；以所选版本 Dockerfile/CI 工具链为参考 |
 | PostgreSQL | 预先创建数据库和登录角色；角色需要执行初始化 SQL 中的建表、索引及升级 DDL |
-| Elasticsearch | 支持正式版 9.5.x，服务端必须可访问并有创建/管理所需索引及读写权限 |
+| Elasticsearch | 支持正式版 9.5.x 和 9.6.x，服务端必须可访问并有创建/管理所需索引及读写权限 |
 | 前端 | 已构建的 `dist/`，包含 `index.html`、`login.html`、`search.html`、`asset.html` 和 `assets/` |
 | HTTPS | TLS 默认开启，需 PEM 证书链与匹配私钥；关闭服务端 TLS 时仅允许回环 HTTP，远程入口由代理提供 HTTPS |
 

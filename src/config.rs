@@ -499,7 +499,7 @@ pub struct ElasticsearchConfig {
     pub scan_number_of_replicas: u32,
     /// Bulk 写入等待的分片副本数；单节点应使用 `1`（仅主分片）。
     pub write_wait_for_active_shards: String,
-    /// 支持正式版 `9.5.x`；兼容旧 `9.5.N` 配置，不限制补丁版本。
+    /// 支持正式版 `9.5.x` 和 `9.6.x`；兼容 `9.5.N` / `9.6.N` 配置，不锁定系列或补丁。
     pub expected_version: String,
     #[serde(skip_serializing)]
     pub api_key: Option<String>,
@@ -643,10 +643,10 @@ impl Default for ElasticsearchConfig {
     }
 }
 
-/// Only canonical stable 9.5 patch versions are supported.
+/// Only canonical stable 9.5 and 9.6 patch versions are supported.
 fn elasticsearch_patch_version(version: &str) -> Option<u64> {
     let mut parts = version.split('.');
-    if parts.next()? != "9" || parts.next()? != "5" {
+    if parts.next()? != "9" || !matches!(parts.next()?, "5" | "6") {
         return None;
     }
     let patch = parts.next()?;
@@ -662,24 +662,24 @@ fn elasticsearch_patch_version(version: &str) -> Option<u64> {
 
 impl ElasticsearchConfig {
     pub(crate) fn validate_version_policy(&self) -> Result<(), String> {
-        if self.expected_version == "9.5.x"
+        if matches!(self.expected_version.as_str(), "9.5.x" | "9.6.x")
             || elasticsearch_patch_version(&self.expected_version).is_some()
         {
             Ok(())
         } else {
-            Err("elasticsearch.expected_version 必须为 9.5.x 或旧格式 9.5.N（均允许整个 9.5.x 系列）".to_owned())
+            Err("elasticsearch.expected_version 必须为 9.5.x、9.6.x 或具体正式版 9.5.N、9.6.N（均允许整个 9.5.x 和 9.6.x 系列）".to_owned())
         }
     }
 
     pub(crate) fn validate_server_version(&self, version: &str) -> Result<(), String> {
         self.validate_version_policy()?;
-        // Legacy configurations such as 9.5.3 select the supported 9.5 series,
-        // rather than pinning a patch and preventing routine ES patch upgrades.
+        // Existing configurations such as 9.5.x or 9.5.3 allow both supported
+        // series, so upgrading to 9.6 does not require editing the configuration.
         if elasticsearch_patch_version(version).is_some() {
             Ok(())
         } else {
             Err(format!(
-                "Elasticsearch 版本不匹配：允许正式版 9.5.x，实际 {version}（配置 expected_version={}）",
+                "Elasticsearch 版本不匹配：允许正式版 9.5.x 和 9.6.x，实际 {version}（配置 expected_version={}）",
                 self.expected_version
             ))
         }
@@ -2473,7 +2473,7 @@ mod tests {
     }
 
     #[test]
-    fn elasticsearch_config_is_safe_by_default_and_supports_9_5_patches() {
+    fn elasticsearch_config_is_safe_by_default_and_supports_9_5_and_9_6_patches() {
         let mut config = ElasticsearchConfig::default();
         assert!(config.enabled);
         assert!(config.read_enabled);
@@ -2498,6 +2498,21 @@ mod tests {
     }
 
     #[test]
+    fn elasticsearch_version_policies_allow_both_supported_series() {
+        for policy in ["9.5.x", "9.6.x", "9.5.0", "9.5.3", "9.6.0", "9.6.123"] {
+            let config: ElasticsearchConfig =
+                toml::from_str(&format!("expected_version = \"{policy}\"")).unwrap();
+            assert!(config.try_check().unwrap(), "{policy}");
+            for version in ["9.5.0", "9.5.3", "9.5.124", "9.6.0", "9.6.1", "9.6.124"] {
+                assert!(
+                    config.validate_server_version(version).is_ok(),
+                    "{policy}: {version}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn elasticsearch_version_policy_rejects_unsupported_and_malformed_versions() {
         let mut config = ElasticsearchConfig::default();
         for version in ["9.5.0", "9.5.2", "9.5.3", "9.5.4", "9.5.123"] {
@@ -2514,9 +2529,11 @@ mod tests {
             "9.5",
             "9.5.x",
             "9.4.9",
-            "9.6.0",
+            "9.7.0",
             "10.5.0",
             "9.50.0",
+            "9.60.0",
+            "9.06.0",
             "9.5.0-SNAPSHOT",
             "9.5.0-rc1",
             "9.5.3+build",
@@ -2527,25 +2544,45 @@ mod tests {
             " 9.5.3",
             "9.5.3 ",
             "9.5.18446744073709551616",
+            "9.6",
+            "9.6.x",
+            "9.6.0-SNAPSHOT",
+            "9.6.0-rc1",
+            "9.6.3+build",
+            "9.6.03",
+            "9.6.-1",
+            "9.6.+1",
+            "9.6.3.0",
+            " 9.6.3",
+            "9.6.3 ",
+            "9.6.18446744073709551616",
         ] {
             assert!(
                 config.validate_server_version(version).is_err(),
                 "{version}"
             );
-            if version != "9.5.x" {
+            if !matches!(version, "9.5.x" | "9.6.x") {
                 config.expected_version = version.to_owned();
                 assert!(config.try_check().is_err(), "{version}");
                 assert!(config.validate_server_version("9.5.3").is_err());
                 config.expected_version = "9.5.x".to_owned();
             }
         }
-        // Old deployment configs accept patch upgrades without being edited.
+        // Old deployment configs accept both supported series without being edited.
         let legacy: ElasticsearchConfig = toml::from_str("expected_version = \"9.5.3\"").unwrap();
         assert!(legacy.try_check().unwrap());
-        for version in ["9.5.0", "9.5.2", "9.5.3", "9.5.4", "9.5.123"] {
+        for version in [
+            "9.5.0", "9.5.2", "9.5.3", "9.5.4", "9.5.123", "9.6.0", "9.6.123",
+        ] {
             assert!(legacy.validate_server_version(version).is_ok(), "{version}");
         }
-        for version in ["9.4.9", "9.6.0", "10.0.0", "9.5.4-SNAPSHOT"] {
+        for version in [
+            "9.4.9",
+            "9.7.0",
+            "10.0.0",
+            "9.5.4-SNAPSHOT",
+            "9.6.4-SNAPSHOT",
+        ] {
             assert!(
                 legacy.validate_server_version(version).is_err(),
                 "{version}"

@@ -1,10 +1,10 @@
-# Elasticsearch 9.5.x 扫描结果存储
+# Elasticsearch 9.5.x / 9.6.x 扫描结果存储
 
-版本策略默认 `expected_version = "9.5.x"`，接受任意正式版 `9.5.N`。
-兼容旧配置中的 `expected_version = "9.5.3"` 等 `9.5.N` 值，这些值同样表示支持整个
-9.5 系列，不再锁定补丁版本。因此，已有 9.5.3 配置可以直接连接 ES 9.5.4，无需修改
-配置文件。其他主次版本、预发布版和非法版本均会在启动索引初始化前被拒绝；状态接口
-保留原配置值并显示实际服务端版本。
+版本策略默认 `expected_version = "9.5.x"`，接受任意正式版 `9.5.N` 和 `9.6.N`。
+也可配置 `expected_version = "9.6.x"`，并兼容 `9.5.3`、`9.6.0` 等具体正式版值；
+这些配置均允许整个 9.5 和 9.6 系列，不锁定系列或补丁版本。因此，已有 9.5.x 或
+9.5.3 配置可以直接连接 ES 9.6.x，无需修改配置文件。其他主次版本、预发布版和非法
+版本均会在启动索引初始化前被拒绝；状态接口保留原配置值并显示实际服务端版本。
 
 版本范围放行不等同于所有补丁版本均通过真实集群验收。HTTP fixture 验证启动检查和
 请求协议；生产采用的补丁版本仍需在隔离集群验证 mapping、Painless、Data Stream、
@@ -127,7 +127,7 @@ ANALYTICS_TEST_DATABASE_URL='host=127.0.0.1 port=5432 dbname=storage_test user=t
 ```
 
 存储集成测试使用真实 PG 隔离 schema 与本地 ES HTTP fixture，验证协议和恢复边界；它不替代
-实际 ES 9.5.x 的 mapping、Painless、rollover、副本故障、性能和 Snapshot/Restore 验收。
+实际 ES 9.5.x / 9.6.x 的 mapping、Painless、rollover、副本故障、性能和 Snapshot/Restore 验收。
 
 ## 慢查询诊断
 

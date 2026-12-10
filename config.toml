@@ -133,7 +133,7 @@ command_timeout_seconds = 21600
 max_output_bytes = 1048576
 
 [elasticsearch]
-# Elasticsearch 9.5.x 搜索和扫描事实存储。首次接入使用 dual，完成迁移校验后再切换读取。
+# Elasticsearch 9.5.x / 9.6.x 搜索和扫描事实存储。首次接入使用 dual，完成迁移校验后再切换读取。
 enabled = false
 read_enabled = false
 # postgres: 仅 PostgreSQL；dual: 双写核对；elasticsearch: ES 保存扫描事实，PG 仅保存控制面和上传回执。
@@ -151,7 +151,7 @@ dns_observation_retention_days = 180
 # 多节点生产环境可设为 1 或更高，并同步调整 write_wait_for_active_shards。
 scan_number_of_replicas = 0
 write_wait_for_active_shards = "1"
-# 接受整个正式版 9.5.x 系列；旧值 9.5.3 等同样允许其他 9.5 补丁版本。
+# 接受正式版 9.5.x 和 9.6.x；也可配置 9.6.x，旧值 9.5.3 等同样允许两个系列。
 expected_version = "9.5.x"
 # 认证二选一；生产环境不要把真实密钥提交到仓库。
 # api_key = "base64-encoded-api-key"

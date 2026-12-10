@@ -4,7 +4,7 @@
 
 ## Components and prerequisites
 
-Deploy PostgreSQL and Elasticsearch 9.5.x, then the Rust server with the built Web console, and finally register scanner nodes. Component versions are independent; confirm task/result and Worker compatibility before upgrading. Container deployment and systemd installation details remain in the [Chinese deployment reference](https://github.com/wshijiang/network-mapping/blob/main/docs/DEPLOYMENT.md) and [Docker guide](https://github.com/wshijiang/network-mapping/blob/main/docs/DOCKER.md).
+Deploy PostgreSQL and Elasticsearch 9.5.x or 9.6.x, then the Rust server with the built Web console, and finally register scanner nodes. Component versions are independent; confirm task/result and Worker compatibility before upgrading. Container deployment and systemd installation details remain in the [Chinese deployment reference](https://github.com/wshijiang/network-mapping/blob/main/docs/DEPLOYMENT.md) and [Docker guide](https://github.com/wshijiang/network-mapping/blob/main/docs/DOCKER.md).
 
 Source builds require the Rust toolchain for edition 2024, PostgreSQL, trusted CA certificates, and the frontend build. Check the pinned Dockerfile/CI for native build dependencies.
 

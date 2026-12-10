@@ -156,7 +156,7 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 | `NM__ELASTICSEARCH__SCAN_STORAGE` | 字符串 | `elasticsearch` | 仅接受此值；不支持 `postgres` 或 `dual` |
 | `NM__ELASTICSEARCH__FALLBACK_TO_POSTGRES` | 布尔值 | `false` | 当前必须为 `false`，不支持 PG 扫描事实回退 |
 | `NM__ELASTICSEARCH__URL` | 字符串 | `http://elasticsearch:9200` | HTTP(S) 地址，不得内嵌用户名或密码 |
-| `NM__ELASTICSEARCH__EXPECTED_VERSION` | 字符串 | `9.5.x` | 仅支持正式 9.5.N；旧 `9.5.N` 配置也表示允许整个 9.5 系列 |
+| `NM__ELASTICSEARCH__EXPECTED_VERSION` | 字符串 | `9.5.x` | 接受 `9.5.x`、`9.6.x` 或具体正式版 `9.5.N`、`9.6.N`；均允许整个 9.5 和 9.6 系列 |
 | `NM__ELASTICSEARCH__API_KEY` | 可选字符串 | 未设置 | 与用户名/密码认证互斥；也支持 `NM__ELASTICSEARCH__API_KEY_FILE` |
 | `NM__ELASTICSEARCH__USERNAME` | 可选字符串 | 未设置 | 必须与 PASSWORD 同时提供；也支持 `NM__ELASTICSEARCH__USERNAME_FILE` |
 | `NM__ELASTICSEARCH__PASSWORD` | 可选字符串 | 未设置 | 必须与 USERNAME 同时提供；也支持 `NM__ELASTICSEARCH__PASSWORD_FILE` |
@@ -390,7 +390,7 @@ services:
 | YAML 路径 | 当前值 | 用途与修改条件 |
 | --- | --- | --- |
 | `services.elasticsearch.profiles` | `[local-elasticsearch]` | 本地 ES 开关 |
-| `services.elasticsearch.image` | `docker.elastic.co/elasticsearch/elasticsearch:9.5.0`，完整 digest 见模板 | 固定 ES 镜像，服务端仅支持正式 9.5.x |
+| `services.elasticsearch.image` | `docker.elastic.co/elasticsearch/elasticsearch:9.5.0`，完整 digest 见模板 | 固定 ES 镜像，服务端支持正式 9.5.x 和 9.6.x |
 | `services.elasticsearch.restart` | `unless-stopped` | 自动重启策略 |
 | `services.elasticsearch.environment.discovery.type` | `single-node` | 单节点模式 |
 | `services.elasticsearch.environment.xpack.security.enabled` | 字符串 `false` | 隔离单机示例关闭认证；启用认证/TLS 时同步修改服务端连接参数和健康检查 |
