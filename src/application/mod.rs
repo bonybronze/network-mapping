@@ -695,6 +695,10 @@ pub async fn run(args: Clis) -> io::Result<()> {
     let system_resource_cache = SystemResourceCache::new();
     let system_resource_cache_data = web::Data::new(system_resource_cache.clone());
     let maxmind_state = web::Data::new(maxmind_state);
+    let generation_data = web::Data::new(crate::task_generation::GenerationData::new(
+        &maxmind_directory,
+        maxmind_state.clone(),
+    ));
     background.spawn_draining(
         "target-monitor",
         crate::target_monitor::run(
@@ -702,6 +706,15 @@ pub async fn run(args: Clis) -> io::Result<()> {
             elasticsearch_service.clone(),
             system_maintenance_state.clone(),
             background.subscribe(),
+        ),
+    );
+    background.spawn(
+        "scanner-task-generation",
+        crate::task_generation::run(
+            db_pool.clone(),
+            generation_data.clone(),
+            runtime_settings.automatic_target.clone(),
+            system_maintenance_state.clone(),
         ),
     );
     background.spawn(
@@ -1001,6 +1014,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
             .app_data(web::Data::new(monitor_handle.clone()))
             .app_data(maxmind_state.clone())
             .app_data(automatic_target_service.clone())
+            .app_data(generation_data.clone())
             .app_data(dns_follow_up.clone())
             .app_data(open_source_catalog.clone())
             .app_data(backup_manager.clone())

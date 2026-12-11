@@ -311,6 +311,7 @@ pub async fn candidates<C: GenericClient + Sync>(
     resolvers: &Value,
     required_services: &Value,
     scan_plan: &Value,
+    source: &str,
     cfg: &RoutingConfig,
 ) -> Result<Vec<Candidate>, Error> {
     let require_v6 = resolvers.as_array().is_some_and(|v| {
@@ -327,6 +328,7 @@ pub async fn candidates<C: GenericClient + Sync>(
          AND r.prefer_until>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT AND t.task_status='pending') AS reservations \
         FROM scanner_info s WHERE s.is_enable AND s.deleted_at IS NULL
         AND (s.dispatch_scope='shared' OR (s.dispatch_scope='dedicated' AND s.dispatch_owner_id=$7))
+        AND ($8::TEXT <> 'automatic' OR NOT EXISTS(SELECT 1 FROM scanner_generation_binding b WHERE b.scanner_id=s.scanner_id AND (b.mode='disabled' OR (b.mode='custom' AND NOT b.accept_global))))
         AND s.accepting_tasks AND s.runtime_state <> 'stopping' \
         AND s.last_seen_at >= NOW()-({})*INTERVAL '1 second' \
         AND (($1='ipv4' AND s.supports_ipv4 AND s.ipv4_ready) OR ($1='ipv6' AND s.supports_ipv6 AND s.ipv6_ready)) \
@@ -350,6 +352,7 @@ pub async fn candidates<C: GenericClient + Sync>(
                 &required_services,
                 &scan_plan,
                 &owner,
+                &source,
             ],
         )
         .await?;
@@ -404,7 +407,7 @@ pub fn claim_guard(scanner_parameter: &str) -> String {
         "(t.dispatch_mode <> 'automatic' OR NOT COALESCE((SELECT (document->>'enabled')::BOOLEAN FROM runtime_configuration WHERE namespace='scan_routing'),TRUE) \
        OR NOT EXISTS(SELECT 1 FROM scan_task_routing r JOIN scanner_info p ON p.scanner_id=r.preferred_scanner_id \
         WHERE r.task_id=t.id AND r.preferred_scanner_id <> {scanner_parameter} AND r.prefer_until>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT \
-        AND user_scan_scanner_allowed(t, p.scanner_id) AND p.accepting_tasks AND p.runtime_state<>'stopping' \
+        AND user_scan_scanner_allowed(t, p.scanner_id) AND generation_scan_task_enabled(t,p.scanner_id) AND p.accepting_tasks AND p.runtime_state<>'stopping' \
         AND p.last_seen_at>=NOW()-({})*INTERVAL '1 second' \
         AND ((t.address_family='ipv4' AND p.supports_ipv4 AND p.ipv4_ready) OR (t.address_family='ipv6' AND p.supports_ipv6 AND p.ipv6_ready)) \
         AND p.scan_capabilities->'profiles' ? t.scan_profile \
@@ -452,7 +455,7 @@ pub async fn plan_queue(pool: &Pool, maxmind: &MaxMindState) -> Result<(), Error
         return Ok(());
     }
     let rows = tx.query("SELECT t.id, t.user_id, CASE WHEN t.task_kind='dns' THEN t.dns_targets ELSE t.task_target::TEXT[] END AS targets, \
-        t.address_family, t.scan_profile, t.task_port, t.dns_resolvers, t.scan_plan, r.preferred_scanner_id, r.prefer_until \
+        t.address_family, t.scan_profile, t.task_port, t.dns_resolvers, t.scan_plan, t.task_source, r.preferred_scanner_id, r.prefer_until \
         FROM scan_task_execution e JOIN scan_task t ON t.id=e.task_id LEFT JOIN scan_task_routing r ON r.task_id=t.id \
         WHERE t.dispatch_mode='automatic' AND t.task_status IN ('pending','running') AND e.execution_status='pending' AND e.requested_scanner_id IS NULL \
         ORDER BY t.task_level DESC,t.task_create_time,t.id FOR UPDATE OF e SKIP LOCKED LIMIT $1", &[&i64::from(cfg.candidate_limit)]).await?;
@@ -475,6 +478,7 @@ pub async fn plan_queue(pool: &Pool, maxmind: &MaxMindState) -> Result<(), Error
                 .cloned()
                 .unwrap_or_else(|| json!([])),
             &scan_plan,
+            row.get("task_source"),
             &cfg,
         )
         .await?;

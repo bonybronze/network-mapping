@@ -1096,6 +1096,7 @@ async fn native_service_requirements_gate_claim_resume_and_candidates() {
             &json!([]),
             &required,
             &plan,
+            "manual",
             &cfg
         )
         .await
@@ -1121,6 +1122,7 @@ async fn native_service_requirements_gate_claim_resume_and_candidates() {
             &json!([]),
             &required,
             &plan,
+            "manual",
             &cfg
         )
         .await
@@ -1154,6 +1156,7 @@ async fn native_service_requirements_gate_claim_resume_and_candidates() {
             &json!([]),
             &required,
             &plan,
+            "manual",
             &cfg
         )
         .await
@@ -1244,6 +1247,7 @@ async fn server_runtime_configuration_gates_claim_candidates_and_preferences() {
             &json!([]),
             &json!([]),
             &plan,
+            "manual",
             &cfg
         )
         .await
@@ -1284,6 +1288,7 @@ async fn server_runtime_configuration_gates_claim_candidates_and_preferences() {
             &json!([]),
             &json!([]),
             &plan,
+            "manual",
             &cfg
         )
         .await
@@ -1405,6 +1410,7 @@ async fn server_runtime_configuration_gates_dns_and_service_engines() {
                 &json!([]),
                 &json!([]),
                 &plan,
+                "manual",
                 &cfg
             )
             .await
@@ -1878,4 +1884,147 @@ async fn dispatch_scope_blocks_unreviewed_and_cross_user_claims() {
     );
     drop(connection);
     fixture.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable STORAGE_TEST_DATABASE_URL; isolated schema"]
+async fn global_routing_excludes_opted_out_nodes_and_releases_stale_preferences() {
+    let f = Fixture::new().await;
+    let disabled = f.scanner().await;
+    let custom = f.scanner().await;
+    let accepting = f.scanner().await;
+    let c = f.pool.get().await.unwrap();
+    c.execute(
+        "INSERT INTO scanner_generation_binding(scanner_id,mode) VALUES($1,'disabled')",
+        &[&disabled.to_string()],
+    )
+    .await
+    .unwrap();
+    // A real custom policy is required by the binding CHECK constraint.
+    let policy = Uuid::new_v4();
+    c.execute(
+        "INSERT INTO task_generation_policy(id,owner_id,name) VALUES($1,$2,'routing test')",
+        &[&policy, &f.owner],
+    )
+    .await
+    .unwrap();
+    c.execute("INSERT INTO task_generation_policy_revision(policy_id,revision,document,changed_by) VALUES($1,1,'{}',$2)", &[&policy,&f.owner]).await.unwrap();
+    c.execute("INSERT INTO scanner_generation_binding(scanner_id,mode,policy_id,policy_revision,accept_global) VALUES($1,'custom',$2,1,false)", &[&custom.to_string(),&policy]).await.unwrap();
+    let geo = MaxMindState::from_directory("/tmp/nm-no-routing-mmdb");
+    let plan = crate::scan_control::creation::build_scan_plan("port_only").unwrap();
+    let cfg = RoutingConfig::default();
+    let nodes = candidates(
+        &c,
+        &geo,
+        &["192.0.2.1".into()],
+        "ipv4",
+        "port_only",
+        "443",
+        f.owner,
+        &json!([]),
+        &json!([]),
+        &plan,
+        "automatic",
+        &cfg,
+    )
+    .await
+    .unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].scanner_id, accepting.to_string());
+    let manual = candidates(
+        &c,
+        &geo,
+        &["192.0.2.1".into()],
+        "ipv4",
+        "port_only",
+        "443",
+        f.owner,
+        &json!([]),
+        &json!([]),
+        &plan,
+        "manual",
+        &cfg,
+    )
+    .await
+    .unwrap();
+    assert_eq!(manual.len(), 3);
+    c.execute(
+        "UPDATE scanner_generation_binding SET accept_global=true WHERE scanner_id=$1",
+        &[&custom.to_string()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        candidates(
+            &c,
+            &geo,
+            &["192.0.2.1".into()],
+            "ipv4",
+            "port_only",
+            "443",
+            f.owner,
+            &json!([]),
+            &json!([]),
+            &plan,
+            "automatic",
+            &cfg
+        )
+        .await
+        .unwrap()
+        .len(),
+        2
+    );
+    c.execute(
+        "UPDATE scanner_generation_binding SET accept_global=false WHERE scanner_id=$1",
+        &[&custom.to_string()],
+    )
+    .await
+    .unwrap();
+    drop(c);
+    let (task, _, _) = f.task("automatic", None).await;
+    f.pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE scan_task SET task_source='automatic' WHERE id=$1",
+            &[&task],
+        )
+        .await
+        .unwrap();
+    for preferred in [disabled, custom] {
+        f.preference(task, preferred, crate::clock::get_unix_epoch_ms() + 60000)
+            .await;
+        let c = f.pool.get().await.unwrap();
+        let sql = format!(
+            "SELECT {} FROM scan_task t WHERE t.id=$1",
+            claim_guard("$2")
+        );
+        assert!(
+            c.query_one(&sql, &[&task, &accepting.to_string()])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+    }
+    plan_queue(&f.pool, &geo).await.unwrap();
+    let preferred: String = f
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT preferred_scanner_id FROM scan_task_routing WHERE task_id=$1",
+            &[&task],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(preferred, accepting.to_string());
+    assert!(
+        apply_task(&f.pool, accepting, &token(accepting), PEPPER)
+            .await
+            .is_ok()
+    );
+    f.finish().await;
 }

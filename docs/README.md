@@ -22,6 +22,8 @@
 | [工业与物联网服务识别扩展计划](INDUSTRIAL_SERVICE_DETECTION_PLAN.md) | D/E 已实现；F 为受限被动接收，包含 MQTT/MQTTS 补强及 daisyUI 展示 |
 | [更新日志](CHANGELOG.md) | 自上次发布 tag 以来的服务端变动、固定比较范围与升级兼容注意 |
 
+[扫描器任务生成策略](task-generation.md)说明独立扫描范围、ASN/地理筛选、版本绑定与每日预算。
+
 ## 从这里开始
 
 | 当前任务 | 建议阅读顺序 |

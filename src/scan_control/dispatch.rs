@@ -426,7 +426,7 @@ pub async fn recover_scanner_task_with_failure(
              FROM scan_task_execution e JOIN scan_task t ON t.id = e.task_id \
              JOIN scanner_info s ON s.scanner_id = $1 \
              WHERE COALESCE(s.scan_capabilities->'service_protocols','[]'::jsonb) @> COALESCE(t.scan_plan->'required_services','[]'::jsonb) AND COALESCE((s.scan_capabilities->>'max_service_probes')::INT,0) >= jsonb_array_length(COALESCE(t.scan_plan->'required_services','[]'::jsonb)) \
-             AND e.cancel_requested = false AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND user_scan_scanner_allowed(t, $1) AND ( \
+             AND e.cancel_requested = false AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$1) AND user_scan_scanner_allowed(t, $1) AND ( \
                  (e.execution_status = 'running' AND e.assigned_scanner_id = $1 \
                   AND ($2::TEXT IS NULL OR t.task_id = $2) \
                   @engine_gate@) \
@@ -577,7 +577,7 @@ pub async fn apply_task(
          JOIN scanner_info s ON s.scanner_id = $1 \
          WHERE s.accepting_tasks AND e.execution_status = 'pending' AND e.requested_scanner_id = $1 \
            AND t.task_status IN ('pending', 'running') \
-           AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND user_scan_scanner_allowed(t, $1) \
+           AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$1) AND user_scan_scanner_allowed(t, $1) \
            AND ((t.address_family = 'ipv4' AND s.supports_ipv4 AND s.ipv4_ready) \
              OR (t.address_family = 'ipv6' AND s.supports_ipv6 AND s.ipv6_ready)) \
            AND s.scan_capabilities->'profiles' ? t.scan_profile \
@@ -586,9 +586,27 @@ pub async fn apply_task(
            AND (jsonb_array_length(t.dns_resolvers) = 0 \
              OR COALESCE((s.scan_capabilities->>'explicit_dns_resolvers')::BOOLEAN, FALSE)) \
            AND (NOT EXISTS(SELECT 1 FROM jsonb_array_elements(t.dns_resolvers) d WHERE d->>'ip' LIKE '%:%') OR (s.supports_ipv6 AND s.ipv6_ready)) \
+           AND (t.generation_binding_id IS NULL OR NOT EXISTS (
+               SELECT 1 FROM scan_task mt JOIN scan_task_execution me ON me.task_id=mt.id
+               WHERE mt.task_source='manual' AND mt.task_status IN ('pending','running')
+                 AND me.execution_status='pending' AND me.requested_scanner_id IS NULL
+                 AND mt.task_level>=t.task_level
+                 AND api_scan_task_enabled(mt) AND dns_scan_task_enabled(mt) AND monitor_scan_task_enabled(mt)
+                 AND user_scan_scanner_allowed(mt,$1)
+                 AND ((mt.address_family='ipv4' AND s.supports_ipv4 AND s.ipv4_ready)
+                   OR (mt.address_family='ipv6' AND s.supports_ipv6 AND s.ipv6_ready))
+                 AND s.scan_capabilities->'profiles' ? mt.scan_profile
+                 AND COALESCE(s.scan_capabilities->'service_protocols','[]'::jsonb) @> COALESCE(mt.scan_plan->'required_services','[]'::jsonb)
+                 AND COALESCE((s.scan_capabilities->>'max_service_probes')::INT,0)>=jsonb_array_length(COALESCE(mt.scan_plan->'required_services','[]'::jsonb))
+                 AND (jsonb_array_length(mt.dns_resolvers)=0 OR COALESCE((s.scan_capabilities->>'explicit_dns_resolvers')::BOOLEAN,FALSE))
+                 AND (NOT EXISTS(SELECT 1 FROM jsonb_array_elements(mt.dns_resolvers) d WHERE d->>'ip' LIKE '%:%') OR (s.supports_ipv6 AND s.ipv6_ready))
+                 {manual_engine_gate} AND {manual_routing_guard}
+           )) \
          ORDER BY t.task_level DESC, t.task_create_time, t.id, e.id \
          FOR UPDATE OF e SKIP LOCKED LIMIT 1;",
                 engine_gate = crate::scanner_config::required_stage_engine_gate("s", "t.scan_plan"),
+                manual_engine_gate = crate::scanner_config::required_stage_engine_gate("s", "mt.scan_plan"),
+                manual_routing_guard = super::routing::claim_guard("$1").replace("t.", "mt."),
             ),
             &[&scanner_id],
         )
@@ -619,7 +637,7 @@ pub async fn apply_task(
                      ORDER BY candidate.id FOR UPDATE SKIP LOCKED LIMIT 1 \
                  ) e ON TRUE \
                  WHERE s.accepting_tasks AND @routing_guard@ AND t.task_status IN ('pending', 'running') \
-                   AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND user_scan_scanner_allowed(t, $2) \
+                   AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$2) AND user_scan_scanner_allowed(t, $2) \
                    AND ((t.address_family = 'ipv4' AND s.supports_ipv4 AND s.ipv4_ready) \
                      OR (t.address_family = 'ipv6' AND s.supports_ipv6 AND s.ipv6_ready)) \
                    AND s.scan_capabilities->'profiles' ? t.scan_profile \

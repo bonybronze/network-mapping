@@ -32,3 +32,6 @@ __pycache__/
 
 # Generated benchmark result files stay local
 /docs/benchmarks/
+
+# Local incident investigation notes
+/docs/health-alert-review-2026-12-11.md

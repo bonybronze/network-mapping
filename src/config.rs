@@ -1232,6 +1232,9 @@ impl SearchGenerationConfig {
 #[derive(Debug, Deserialize, Clone, Serialize)]
 #[serde(default)]
 pub struct AutomaticTargetConfig {
+    pub scanner_daily_task_limit: u32,
+    pub scanner_daily_address_limit: u32,
+    pub scanner_max_pending_tasks: u32,
     pub search_generation: SearchGenerationConfig,
     pub enabled: bool,
     pub strategy: String,
@@ -1257,6 +1260,9 @@ pub struct AutomaticTargetConfig {
 impl Default for AutomaticTargetConfig {
     fn default() -> Self {
         Self {
+            scanner_daily_task_limit: 0,
+            scanner_daily_address_limit: 0,
+            scanner_max_pending_tasks: 1000,
             search_generation: SearchGenerationConfig::default(),
             enabled: false,
             strategy: "sequential_subnet".to_owned(),
@@ -1285,6 +1291,12 @@ impl Default for AutomaticTargetConfig {
 impl AutomaticTargetConfig {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.search_generation.validate()?;
+        if !(0..=100_000).contains(&self.scanner_daily_task_limit)
+            || !(0..=1_073_741_824).contains(&self.scanner_daily_address_limit)
+            || !(1..=10_000).contains(&self.scanner_max_pending_tasks)
+        {
+            return Err("扫描器策略的平台任务/地址预算或队列上限超出范围".into());
+        }
         if !matches!(
             self.strategy.as_str(),
             "sequential_subnet" | "smart_refresh"

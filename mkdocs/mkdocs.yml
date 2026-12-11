@@ -74,6 +74,7 @@ nav:
       - 工业与物联网服务识别扩展计划: INDUSTRIAL_SERVICE_DETECTION_PLAN.md
       - 扫描流水线与结果协议: SCAN_PIPELINE.md
       - 双栈与自动目标: DUAL_STACK_SCANNING.md
+      - 扫描器任务生成策略: task-generation.md
       - 智能目标与扫描器分配: SMART_SCANNING.md
       - 搜索触发目标更新: SEARCH_TARGET_GENERATION.md
       - DNS 测绘: DNS_MAPPING.md

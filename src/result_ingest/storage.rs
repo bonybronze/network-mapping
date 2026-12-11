@@ -198,7 +198,7 @@ pub(super) async fn confirm_ingest_assignment(
          WHERE e.id=$1 AND e.assigned_scanner_id=$2 AND e.execution_status='running'
            AND NOT e.cancel_requested
            AND (t.task_source=$3 OR ($3::TEXT IS NULL AND api_scan_task_enabled(t)
-                AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t)
+                AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$2)
                 AND user_scan_scanner_allowed(t,$2))) FOR UPDATE OF e;",
             &[&execution_id, &scanner_id, &origin.internal_task_source()],
         )
@@ -414,7 +414,7 @@ async fn save_scanner_results_inner(
              COALESCE(t.task_target::TEXT[],ARRAY[]::TEXT[]) AS targets, t.dns_targets, t.task_port, \
              COALESCE(s.name, e.assigned_scanner_id) AS scanner_name, \
              NOT e.cancel_requested AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) \
-                 AND monitor_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$2) AS authorized \
+                 AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$2) AND user_scan_scanner_allowed(t,$2) AS authorized \
              FROM scan_task t JOIN scan_task_execution e ON e.task_id = t.id \
              LEFT JOIN scanner_info s ON s.scanner_id = e.assigned_scanner_id \
              WHERE t.task_id = $1 AND e.assigned_scanner_id = $2 \

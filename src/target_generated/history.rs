@@ -98,7 +98,13 @@ pub fn backoff_ms(failures: i32, base_seconds: u64) -> i64 {
 /// Task-level receipt prevents repeated final uploads and multiple executions
 /// from advancing the refresh clock twice. Empty successful scans are valid.
 pub async fn record_result(tx: &Transaction<'_>, task: i32) -> Result<(), tokio_postgres::Error> {
-    let Some(row)=tx.query_opt("SELECT generation_key,task_status,address_family,task_target::TEXT[] AS targets,scan_profile,task_port,task_end_time, (SELECT asset_signature::TEXT FROM scan_task_execution WHERE task_id=scan_task.id AND execution_status='succeeded' ORDER BY id LIMIT 1) AS signature FROM scan_task WHERE id=$1 AND task_source='automatic'", &[&task]).await? else{return Ok(());};
+    let Some(row)=tx.query_opt("SELECT generation_binding_id,generation_metadata,generation_key,task_status,address_family,task_target::TEXT[] AS targets,scan_profile,task_port,task_end_time, (SELECT asset_signature::TEXT FROM scan_task_execution WHERE task_id=scan_task.id AND execution_status='succeeded' ORDER BY id LIMIT 1) AS signature FROM scan_task WHERE id=$1 AND task_source='automatic'", &[&task]).await? else{return Ok(());};
+    if row
+        .get::<_, Option<String>>("generation_binding_id")
+        .is_some()
+    {
+        return crate::task_generation::record_result(tx, task).await;
+    }
     let status: &str = row.get("task_status");
     if !matches!(status, "succeeded" | "failed") {
         return Ok(());
@@ -124,13 +130,19 @@ pub async fn record_result(tx: &Transaction<'_>, task: i32) -> Result<(), tokio_
     let now = row
         .get::<_, Option<i64>>("task_end_time")
         .unwrap_or_else(crate::clock::get_unix_epoch_ms);
-    let policy: Option<Value> = tx
-        .query_opt(
+    let snapshot = row
+        .get::<_, Option<Value>>("generation_metadata")
+        .and_then(|m| m.get("refresh_policy").cloned());
+    let policy: Option<Value> = if snapshot.is_some() {
+        snapshot
+    } else {
+        tx.query_opt(
             "SELECT document FROM runtime_configuration WHERE namespace='automatic_target'",
             &[],
         )
         .await?
-        .map(|r| r.get("document"));
+        .map(|r| r.get("document"))
+    };
     let base = policy
         .as_ref()
         .and_then(|p| p.get("failure_backoff_seconds"))

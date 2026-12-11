@@ -205,6 +205,12 @@ impl AutomaticTargetService {
         let mut client = pool.get().await?;
         let transaction = client.transaction().await?;
         transaction
+            .query_one(
+                "SELECT pg_advisory_xact_lock($1)",
+                &[&crate::task_generation::GENERATION_LOCK],
+            )
+            .await?;
+        transaction
             .execute(
                 "INSERT INTO automatic_target_state (strategy, policy_hash) VALUES ($1, $2) \
                  ON CONFLICT (strategy) DO NOTHING;",
@@ -238,7 +244,7 @@ impl AutomaticTargetService {
                 "SELECT COUNT(*)::BIGINT AS count FROM scan_task_execution e \
                  JOIN scan_task t ON t.id = e.task_id \
                  WHERE t.task_source = 'automatic' AND t.address_family = $1 \
-                   AND t.generation_strategy IS DISTINCT FROM 'automatic_domain' \
+                   AND t.generation_strategy IS DISTINCT FROM 'automatic_domain' AND t.generation_binding_id IS NULL \
                    AND t.scan_profile = $2 AND e.execution_status = 'pending';",
                 &[&generator.family, &scan_profile],
             )
@@ -333,6 +339,13 @@ impl AutomaticTargetService {
                 }
                 continue;
             }
+            let scanner_bound_active:bool=transaction.query_one(
+                "SELECT EXISTS(SELECT 1 FROM scan_task t WHERE t.generation_binding_id IS NOT NULL AND t.task_status IN ('pending','running') AND t.scan_profile=$2 AND scan_port_set(t.task_port)=scan_port_set($3) AND EXISTS(SELECT 1 FROM unnest(t.task_target) a(net) WHERE a.net && $1::TEXT::INET))",
+                &[&target.cidr,&scan_profile,&self.policy.common_ports]).await?.get(0);
+            if scanner_bound_active {
+                report.skipped_recent += 1;
+                continue;
+            }
             let recent_exists: bool = if self.policy.strategy == "smart_refresh" {
                 !history::eligible(
                     &transaction,
@@ -397,6 +410,7 @@ impl AutomaticTargetService {
             .get("id");
         let task_id = Uuid::now_v7().to_string();
         let metadata = json!({
+            "refresh_policy": {"repeat_after_seconds":self.policy.repeat_after_seconds,"failure_backoff_seconds":self.policy.failure_backoff_seconds,"change_refresh_seconds":self.policy.change_refresh_seconds},
             "strategy": self.policy.strategy,
             "address_family": generator.family,
             "pool": target.pool,
@@ -463,7 +477,7 @@ impl AutomaticTargetService {
                      COUNT(*) FILTER (WHERE e.execution_status = 'running')::BIGINT AS running \
                      FROM scan_task_execution e JOIN scan_task t ON t.id = e.task_id \
                      WHERE t.task_source = 'automatic' AND t.address_family = $1 \
-                       AND t.generation_strategy IS DISTINCT FROM 'automatic_domain' \
+                       AND t.generation_strategy IS DISTINCT FROM 'automatic_domain' AND t.generation_binding_id IS NULL \
                        AND t.scan_profile = $2;",
                     &[&generator.family, &scan_profile],
                 )
@@ -1132,6 +1146,7 @@ pub(crate) fn ready_scanner_exists_query(family: &str) -> String {
     format!(
         "SELECT EXISTS(SELECT 1 FROM scanner_info WHERE is_enable = true AND deleted_at IS NULL AND accepting_tasks \
         AND runtime_state <> 'stopping' AND last_seen_at >= NOW() - ({}) * INTERVAL '1 second' AND supports_{family} AND {family}_ready \
+        AND NOT EXISTS(SELECT 1 FROM scanner_generation_binding b WHERE b.scanner_id=scanner_info.scanner_id AND (b.mode='disabled' OR (b.mode='custom' AND NOT b.accept_global))) \
         AND ($1 = 'legacy' OR scan_capabilities->'profiles' ? $1) \
         {engine_gate}) AS available;",
         crate::scanner_health::seconds_sql(),
@@ -1144,6 +1159,7 @@ fn ready_scanner_count_query(family: &str) -> String {
     format!(
         "SELECT COUNT(*)::BIGINT AS count FROM scanner_info WHERE is_enable = true AND deleted_at IS NULL AND accepting_tasks \
         AND runtime_state <> 'stopping' AND last_seen_at >= NOW() - ({}) * INTERVAL '1 second' AND supports_{family} AND {family}_ready \
+        AND NOT EXISTS(SELECT 1 FROM scanner_generation_binding b WHERE b.scanner_id=scanner_info.scanner_id AND (b.mode='disabled' OR (b.mode='custom' AND NOT b.accept_global))) \
         AND ($1 = 'legacy' OR scan_capabilities->'profiles' ? $1) \
         {engine_gate};",
         crate::scanner_health::seconds_sql(),

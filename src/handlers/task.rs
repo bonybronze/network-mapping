@@ -1275,9 +1275,9 @@ pub(crate) async fn scanner_heartbeat_handler(
             .query_opt(
                 "UPDATE scan_task_execution e SET lease_expires_at = CASE \
                  WHEN e.maintenance_hold THEN NULL
-                 WHEN NOT e.cancel_requested AND api_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$3) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) THEN $1::bigint
+                 WHEN NOT e.cancel_requested AND api_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$3) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$3) THEN $1::bigint
                  ELSE e.lease_expires_at END, cancel_requested=e.cancel_requested OR NOT
-                 (api_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$3) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t)) FROM scan_task t \
+                 (api_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$3) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$3)) FROM scan_task t \
                  WHERE e.task_id = t.id AND t.task_id = $2 AND e.assigned_scanner_id = $3 \
                  AND e.execution_status = 'running' RETURNING e.maintenance_hold, e.lease_expires_at, e.cancel_requested;",
                 &[&lease_expires_at, &task_id.to_string(), &scanner_id],

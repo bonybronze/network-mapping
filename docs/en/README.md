@@ -3,6 +3,7 @@
 This is the English entry point for the server component. The first translated pages cover deployment and language support. Advanced topics currently remain in Chinese and are linked explicitly below.
 
 - [Deployment and verification](DEPLOYMENT.md)
+- [Task generation policies](task-generation.md)
 - [Language selection and documentation maintenance](LOCALIZATION.md)
 - [Complete Chinese documentation](https://github.com/wshijiang/network-mapping/blob/main/docs/README.md)
 - [Change log (Chinese)](https://github.com/wshijiang/network-mapping/blob/main/docs/CHANGELOG.md)

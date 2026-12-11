@@ -195,7 +195,7 @@ pub async fn placement_preview(
     let result: Result<Value, Error> = async {
         let client = pool.get().await?;
         let cfg = routing::config(&client).await?;
-        let mut nodes = routing::candidates(&client, &maxmind, &input.targets, family, &profile, &input.port, user.id, &resolvers, &required_services, &plan, &cfg).await?;
+        let mut nodes = routing::candidates(&client, &maxmind, &input.targets, family, &profile, &input.port, user.id, &resolvers, &required_services, &plan, "manual", &cfg).await?;
         if let Some(policy) = policy {
             nodes.retain(|node| Uuid::parse_str(&node.scanner_id).is_ok_and(|id| policy.allows_scanner(&id)));
             // Shared-node load and historical measurements are operational data.

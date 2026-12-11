@@ -13,6 +13,7 @@ plugins:
 nav:
   - Documentation: README.md
   - Deployment: DEPLOYMENT.md
+  - Task generation policies: task-generation.md
   - Languages and documentation: LOCALIZATION.md
 edit_uri: edit/main/docs/en/
 extra:

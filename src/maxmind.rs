@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use maxminddb::{Reader, geoip2};
+use maxminddb::{Reader, WithinOptions, geoip2};
 use serde::Serialize;
 use tracing::warn;
 
@@ -11,6 +13,14 @@ const CITY_DB: &str = "GeoLite2-City.mmdb";
 const COUNTRY_DB: &str = "GeoLite2-Country.mmdb";
 const ASN_DB: &str = "GeoLite2-ASN.mmdb";
 const REFRESH_BATCH_SIZE: i64 = 500;
+
+fn generation_requires_city(policy: &crate::task_generation::Policy) -> bool {
+    policy
+        .locations
+        .iter()
+        .chain(&policy.excluded_locations)
+        .any(|l| l.region.is_some() || l.city_id.is_some())
+}
 
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct IpIntel {
@@ -31,6 +41,21 @@ pub struct MaxMindState {
     city: Option<Reader<Vec<u8>>>,
     country: Option<Reader<Vec<u8>>>,
     asn: Option<Reader<Vec<u8>>>,
+    // Shared by previews and workers for this immutable database snapshot.
+    pub(crate) generation_catalogues:
+        std::sync::Mutex<crate::task_generation::resources::CatalogueCache>,
+    pub(crate) generation_catalogue_ready: tokio::sync::Notify,
+    generation_asns: OnceLock<Result<HashMap<u32, Vec<ipnet::IpNet>>, String>>,
+}
+
+/// Exact database-record boundaries used by generation, unlike display enrichment.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct GenerationIntel {
+    pub coverage: Vec<ipnet::IpNet>,
+    pub asn: Option<u32>,
+    pub country: Option<String>,
+    pub region: Option<String>,
+    pub city_id: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -41,12 +66,182 @@ pub struct RefreshIpIntelReport {
 }
 
 impl MaxMindState {
+    pub(crate) fn generation_asn_networks(
+        &self,
+        included: &[u32],
+        excluded: &[u32],
+    ) -> Result<Vec<ipnet::IpNet>, String> {
+        let index = self.generation_asns.get_or_init(|| {
+            let started = std::time::Instant::now();
+            let reader = self.asn.as_ref().ok_or("缺少 ASN 数据库")?;
+            let records = reader
+                .networks(WithinOptions::default().skip_empty_values())
+                .map_err(|_| "ASN 数据库遍历失败")?;
+            let mut index = HashMap::<u32, Vec<ipnet::IpNet>>::new();
+            // Many networks share a data record. Decode each record only once;
+            // this temporary map is dropped after building the snapshot index.
+            let mut decoded = HashMap::new();
+            let mut record_count = 0usize;
+            for record in records {
+                let record = record.map_err(|_| "ASN 数据库遍历失败")?;
+                record_count += 1;
+                let asn = match decoded.entry(record.offset()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let asn = record
+                            .decode_path::<u32>(&maxminddb::path!["autonomous_system_number"])
+                            .map_err(|_| "ASN 数据解码失败")?;
+                        *entry.insert(asn)
+                    }
+                };
+                let Some(asn) = asn else { continue };
+                let network = record.network().map_err(|_| "ASN 数据库网段无效")?;
+                let net = ipnet::IpNet::new(network.ip(), network.prefix())
+                    .map_err(|_| "ASN 数据库网段无效")?;
+                index.entry(asn).or_default().push(net);
+            }
+            for networks in index.values_mut() {
+                *networks = ipnet::IpNet::aggregate(networks);
+            }
+            tracing::info!(
+                event = "GenerationAsnIndexBuilt",
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                networks = record_count,
+                decoded_records = decoded.len(),
+                asns = index.len()
+            );
+            Ok(index)
+        });
+        let index = index.as_ref().map_err(Clone::clone)?;
+        let networks = included
+            .iter()
+            .filter(|asn| !excluded.contains(asn))
+            .filter_map(|asn| index.get(asn))
+            .flatten()
+            .copied()
+            .collect();
+        Ok(ipnet::IpNet::aggregate(&networks))
+    }
+
+    pub(crate) fn generation_database_presence(&self) -> [bool; 3] {
+        [
+            self.city.is_some(),
+            self.country.is_some(),
+            self.asn.is_some(),
+        ]
+    }
+    pub(crate) fn generation_versions(
+        &self,
+        policy: &crate::task_generation::Policy,
+    ) -> Result<serde_json::Value, String> {
+        let needs_asn = !policy.asns.is_empty() || !policy.excluded_asns.is_empty();
+        let locations = policy.locations.iter().chain(&policy.excluded_locations);
+        let needs_city = generation_requires_city(policy);
+        let needs_geo = locations.count() > 0;
+        let mut versions = serde_json::Map::new();
+        for (needed, kind, reader) in [
+            (needs_asn, "asn", self.asn.as_ref()),
+            (
+                needs_geo,
+                "location",
+                if needs_city {
+                    self.city.as_ref()
+                } else {
+                    self.country.as_ref().or(self.city.as_ref())
+                },
+            ),
+        ] {
+            if !needed {
+                continue;
+            }
+            let reader = reader.ok_or_else(|| format!("缺少 {kind} 地理/ASN 数据库"))?;
+            let now = crate::clock::get_unix_epoch_ms().max(0) as u64 / 1000;
+            if now.saturating_sub(reader.metadata.build_epoch)
+                > u64::from(policy.max_data_age_days) * 86400
+            {
+                return Err(format!("{kind} 数据库已超过策略允许的数据有效期"));
+            }
+            versions.insert(kind.into(), serde_json::json!({"database_type":reader.metadata.database_type,"build_epoch":reader.metadata.build_epoch}));
+        }
+        Ok(serde_json::Value::Object(versions))
+    }
+
+    pub(crate) fn generation_lookup(
+        &self,
+        ip: IpAddr,
+        policy: &crate::task_generation::Policy,
+    ) -> Result<GenerationIntel, String> {
+        let mut intel = GenerationIntel::default();
+        let mut boundary = |reader: &Reader<Vec<u8>>| -> Result<(), String> {
+            let result = reader.lookup(ip).map_err(|_| "目标归属数据库查询失败")?;
+            let network = result.network().map_err(|_| "目标归属数据库网段无效")?;
+            let net = ipnet::IpNet::new(network.ip(), network.prefix())
+                .map_err(|_| "目标归属数据库网段无效")?;
+            // An IPv6-only database can return ::/0 for an IPv4 miss.
+            if net.addr().is_ipv4() == ip.is_ipv4() {
+                intel.coverage.push(net);
+            }
+            Ok(())
+        };
+        if !policy.asns.is_empty() || !policy.excluded_asns.is_empty() {
+            let reader = self.asn.as_ref().ok_or("缺少 ASN 数据库")?;
+            boundary(reader)?;
+            intel.asn = reader
+                .lookup(ip)
+                .map_err(|_| "ASN 查询失败")?
+                .decode::<geoip2::Asn>()
+                .map_err(|_| "ASN 数据解码失败")?
+                .and_then(|a| a.autonomous_system_number);
+        }
+        if !policy.locations.is_empty() || !policy.excluded_locations.is_empty() {
+            // Country-only filters must not inherit every unrelated city
+            // boundary. Use City only for finer filters or as a fallback.
+            if let Some(reader) = self
+                .country
+                .as_ref()
+                .filter(|_| !generation_requires_city(policy))
+            {
+                boundary(reader)?;
+                if let Some(record) = reader
+                    .lookup(ip)
+                    .map_err(|_| "地理查询失败")?
+                    .decode::<geoip2::Country>()
+                    .map_err(|_| "地理数据解码失败")?
+                {
+                    intel.country = record.country.iso_code.map(str::to_owned);
+                }
+            } else if let Some(reader) = &self.city {
+                boundary(reader)?;
+                if let Some(record) = reader
+                    .lookup(ip)
+                    .map_err(|_| "地理查询失败")?
+                    .decode::<geoip2::City>()
+                    .map_err(|_| "地理数据解码失败")?
+                {
+                    intel.country = record.country.iso_code.map(str::to_owned);
+                    intel.region = record
+                        .subdivisions
+                        .first()
+                        .and_then(|s| s.iso_code)
+                        .map(str::to_owned);
+                    intel.city_id = record.city.geoname_id;
+                }
+            } else {
+                return Err("缺少地理数据库".into());
+            }
+        }
+        Ok(intel)
+    }
+
     pub fn from_directory(directory: impl AsRef<Path>) -> Self {
         let directory = directory.as_ref();
         Self {
             city: open_database(directory.join(CITY_DB)),
             country: open_database(directory.join(COUNTRY_DB)),
             asn: open_database(directory.join(ASN_DB)),
+            generation_catalogues: std::sync::Mutex::new(Default::default()),
+            generation_asns: OnceLock::new(),
+            generation_catalogue_ready: tokio::sync::Notify::new(),
         }
     }
 

@@ -164,7 +164,7 @@ pub(crate) async fn save_dns_scanner_results(
              e.id AS execution_id, e.execution_id AS public_execution_id, e.execution_status, t.task_source, \
              t.dns_targets, t.task_kind, t.scan_profile, \
              NOT e.cancel_requested AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) \
-                 AND monitor_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$2) AS authorized, \
+                 AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$2) AND user_scan_scanner_allowed(t,$2) AS authorized, \
              COALESCE(s.name, e.assigned_scanner_id) AS scanner_name \
              FROM scan_task t JOIN scan_task_execution e ON e.task_id = t.id \
              LEFT JOIN scanner_info s ON s.scanner_id = e.assigned_scanner_id \

@@ -38,6 +38,7 @@ pub mod network_proxy;
 pub mod notification;
 pub mod outbound_proxy;
 pub mod target_generated;
+pub mod task_generation;
 pub mod tls;
 pub mod trusted_proxy;
 
