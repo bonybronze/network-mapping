@@ -2,7 +2,7 @@
 use super::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tera::{Context, Tera};
+use tera::Context;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -60,7 +60,7 @@ pub fn context(
     // Legacy summary variables remain available alongside the shared event-specific mail fields.
     let mut c = Context::new();
     for (key, value) in [
-        ("system_name", "Network Mapping"),
+        ("system_name", "Cyberspace Mapping"),
         ("title", title),
         ("body", body),
         ("severity", severity),
@@ -438,7 +438,7 @@ pub fn render(provider: &str, source: &Source, c: &Context) -> Result<Rendered> 
     {
         return Err(Error::bad("标题须为 1–500 字符，正文须为 1–12 KiB"));
     }
-    let mut tera = Tera::default();
+    let mut tera = nm_report_renderer::template_engine();
     let body_name = if source.format != "text" {
         "body.html"
     } else {
@@ -465,7 +465,7 @@ pub fn render(provider: &str, source: &Source, c: &Context) -> Result<Rendered> 
     let footer = format!(
         "\n事件 ID：{}",
         c.get("event_id")
-            .and_then(Value::as_str)
+            .and_then(tera::Value::as_str)
             .unwrap_or_default()
     );
     let (html, plain, markdown) = if source.format != "text" {
@@ -502,11 +502,11 @@ pub fn render(provider: &str, source: &Source, c: &Context) -> Result<Rendered> 
     } else if source.format == "html" {
         let event = c
             .get("event_type")
-            .and_then(Value::as_str)
+            .and_then(tera::Value::as_str)
             .unwrap_or_default();
         let color = if event == "scanner.recovered" || event == "task.completed" {
             "green"
-        } else if c.get("severity").and_then(Value::as_str) == Some("critical") {
+        } else if c.get("severity").and_then(tera::Value::as_str) == Some("critical") {
             "red"
         } else if matches!(
             event,
@@ -594,7 +594,7 @@ mod tests {
             for provider in ["feishu", "telegram"] {
                 let rendered =
                     validate_source(provider, &event_default_source(event), event).unwrap();
-                assert!(rendered.text_body.contains("Network Mapping"));
+                assert!(rendered.text_body.contains("Cyberspace Mapping"));
                 if event == "user.login" {
                     assert!(rendered.text_body.contains("192.0.2.10"));
                 }

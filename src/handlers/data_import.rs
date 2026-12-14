@@ -186,7 +186,7 @@ pub(crate) async fn get_errors_csv(
         .insert_header(("Content-Type", "text/csv; charset=utf-8"))
         .insert_header((
             "Content-Disposition",
-            format!("attachment; filename=\"network-mapping-import-errors-{id}.csv\""),
+            format!("attachment; filename=\"cyberspace-mapping-import-errors-{id}.csv\""),
         ))
         .body(body)
 }
@@ -342,7 +342,10 @@ pub(crate) async fn create_task(
                 return bad(format!("上传解析失败：{error}"));
             }
         };
-        let disposition = field.content_disposition().clone();
+        let Some(disposition) = field.content_disposition() else {
+            let _ = tokio::fs::remove_file(&stored).await;
+            return bad("上传字段缺少 Content-Disposition");
+        };
         let name = disposition.get_name().unwrap_or("").to_owned();
         if name == "file" {
             has_file = true;
