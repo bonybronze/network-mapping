@@ -143,6 +143,7 @@ pub async fn get_server_config_h(
 
 #[get("/api/config/runtime/{namespace}")]
 async fn get_runtime_config_h(
+    req: HttpRequest,
     namespace: web::Path<String>,
     settings: web::Data<RuntimeSettings>,
     pool: web::Data<deadpool_postgres::Pool>,
@@ -160,12 +161,20 @@ async fn get_runtime_config_h(
                 Err(_) => HttpResponse::ServiceUnavailable().finish(),
             }
         }
+        crate::platform_capacity::NAMESPACE => {
+            let Ok(client) = pool.get().await else { return HttpResponse::ServiceUnavailable().finish() };
+            match crate::platform_capacity::read(&client).await {
+                Ok(value) => HttpResponse::Ok().json(json!({"success":true,"data":RuntimeConfigResponse {namespace:crate::platform_capacity::NAMESPACE,revision:value.revision,document:value.value}})),
+                Err(_) => HttpResponse::ServiceUnavailable().finish(),
+            }
+        }
         crate::sse_settings::NAMESPACE => {
             if crate::sse_settings::refresh(pool.get_ref(), &settings.sse).await.is_err() {
                 return HttpResponse::ServiceUnavailable().json(json!({"success": false, "message": "SSE 连接配置读取失败"}));
             }
             let value = settings.sse.get().await;
-            HttpResponse::Ok().json(json!({"success": true, "data": RuntimeConfigResponse { namespace: crate::sse_settings::NAMESPACE, revision: value.revision, document: value.value }}))
+            let usage = req.app_data::<web::Data<crate::realtime::ResourceEvents>>().map(|events| events.usage());
+            HttpResponse::Ok().json(json!({"success": true, "data": {"namespace": crate::sse_settings::NAMESPACE, "revision": value.revision, "document": value.value, "usage":usage}}))
         }
         STATISTICS_CACHE_NAMESPACE => {
             let client = match pool.get().await { Ok(c)=>c, Err(_)=>return HttpResponse::ServiceUnavailable().finish() };
@@ -269,6 +278,7 @@ pub(crate) async fn runtime_config_history(
         namespace.as_str(),
         MONITOR_NAMESPACE
             | SCANNER_HEALTH_NAMESPACE
+            | crate::platform_capacity::NAMESPACE
             | STATISTICS_CACHE_NAMESPACE
             | SYSLOG_NAMESPACE
             | DOMAIN_DISCOVERY_NAMESPACE
@@ -361,6 +371,12 @@ async fn save_runtime_config_h(
             crate::limits::NAMESPACE,
             crate::limits::parse,
             limits,
+            |_| {}
+        ),
+        crate::platform_capacity::NAMESPACE => publish!(
+            crate::platform_capacity::NAMESPACE,
+            crate::platform_capacity::parse,
+            platform_capacity,
             |_| {}
         ),
         crate::sse_settings::NAMESPACE => publish!(

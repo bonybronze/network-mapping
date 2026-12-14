@@ -117,6 +117,71 @@ fn ip_input(targets: &[&str]) -> rules::RuleInput {
 
 #[tokio::test]
 #[ignore = "requires disposable NOTIFICATION_TEST_DATABASE_URL"]
+async fn monitor_accepts_large_recipient_lists() {
+    let (pool, schema) = database().await;
+    pool.get()
+        .await
+        .unwrap()
+        .batch_execute(
+            "INSERT INTO users(id,username,password,role)
+         SELECT i,'member'||i,'test',2 FROM generate_series(3,4000) AS i",
+        )
+        .await
+        .unwrap();
+    use actix_web::{App, HttpMessage, dev::Service, test, web};
+    let ids: Vec<i32> = (1..=4000).collect();
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(pool.clone()))
+            .app_data(web::Data::new(settings(&pool).await))
+            .wrap_fn(|req, srv| {
+                req.extensions_mut().insert(user(1, 1));
+                srv.call(req)
+            })
+            .configure(super::routes::configure),
+    )
+    .await;
+    let payload = json!({"name":"large list","targets":["192.0.2.1"],"interval_seconds":3600,"recipient_ids":ids});
+    assert!(serde_json::to_vec(&payload).unwrap().len() > 16384);
+    let result: serde_json::Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/target-monitor/rules")
+            .set_json(payload)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(result["data"]["recipient_ids"], json!(ids));
+    let mut client = pool.get().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    crate::notification::enqueue_with_context(
+        &tx,
+        "monitor.change",
+        "warning",
+        "monitor:large",
+        "monitor",
+        "test",
+        None,
+        json!({"recipient_ids":ids}),
+    )
+    .await
+    .unwrap();
+    let count: i64 = tx
+        .query_one(
+            "SELECT COUNT(DISTINCT user_id) FROM notification_inbox WHERE category='monitor'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, ids.len() as i64);
+    tx.commit().await.unwrap();
+    drop(client);
+    cleanup(pool, schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable NOTIFICATION_TEST_DATABASE_URL"]
 async fn rule_permissions_validation_and_revision_conflicts() {
     let (pool, schema) = database().await;
     let settings = settings(&pool).await;
