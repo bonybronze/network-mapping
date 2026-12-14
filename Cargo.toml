@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "cyberspace-mapping-server"
-version = "0.1.32"
+version = "0.1.33"
 default-run = "cyberspace-mapping-server"
 edition = "2024"
 description = "Cyberspace Mapping Server (experimental)"

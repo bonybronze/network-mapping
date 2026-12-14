@@ -8,10 +8,10 @@
 
 [快速开始](#快速开始) · [部署指南](https://docs.abdc.world/s/DEPLOYMENT/) · [功能指南](https://docs.abdc.world/s/FEATURES/) · [文档中心](https://docs.abdc.world/s/)
 
-## 版本与升级
 
-本次准备 **服务端 0.1.31**，配套服务端 **0.1.31**、扫描器 **0.1.22**、控制台 **0.1.25**。release PR 待审，tag 尚未推送；更新内容见[CHANGELOG](https://docs.abdc.world/s/CHANGELOG/)，升级顺序与合并后 tag 核对见[配套发布指南](https://docs.abdc.world/s/RELEASING/)。自 0.1.30 升级为幂等增量迁移，更旧版本须先完成传输端点迁移；模块套件使用 IPC **3**。
+## 本次版本
 
+服务端 **0.1.33**；配套服务端 **0.1.33**、扫描器 **0.1.24**、控制台 **0.1.27**。变更见[更新日志](CHANGELOG.md)，迁移发布次序见[配套发布指南](https://docs.abdc.world/s/RELEASING/)。
 ## 核心能力
 
 | 领域 | 能力 |
