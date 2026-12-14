@@ -3,7 +3,7 @@ import re
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
 
-REPO_URL = "https://github.com/wshijiang/network-mapping"
+REPO_URL = "https://github.com/wshijiang/cyberspace-mapping"
 BRANCH = "main"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LINK_RE = re.compile(r'(?<!!)\]\(([^)\s]+)(\s+"[^"]*")?\)')
