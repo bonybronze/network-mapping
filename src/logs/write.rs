@@ -181,6 +181,7 @@ pub fn error_logs_error(
     operation: &str,
     error_value: &(dyn StdError + 'static),
 ) {
+    let retryable = crate::db::retryable_error(error_value);
     let diagnostics = error_diagnostics(error_value);
     let operation = effective_operation(event, operation);
     let error_code = format!("{operation}_failed");
@@ -197,7 +198,7 @@ pub fn error_logs_error(
             error_chain = %diagnostics.error_chain,
             root_cause = %diagnostics.root_cause,
             error_truncated = diagnostics.error_truncated,
-            retryable = false,
+            retryable,
             outcome = "request_failed",
             sqlstate = database.sqlstate,
             db_severity = database.severity,
@@ -228,7 +229,7 @@ pub fn error_logs_error(
             error_chain = %diagnostics.error_chain,
             root_cause = %diagnostics.root_cause,
             error_truncated = diagnostics.error_truncated,
-            retryable = false,
+            retryable,
             outcome = "request_failed",
             client_ip = get_conn_ip(req),
             method = %req.method(),

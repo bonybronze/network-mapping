@@ -24,7 +24,8 @@ const UPDATE_WEB: &str = r#"
         ctx._source.service_observed_at_ms == params.observed_at &&
         ctx._source.service == params.service && ctx._source.banner == params.banner;
     boolean importLocked = ctx._source.web != null && ctx._source.web.inference_scope == 'csv_import';
-    if (!importLocked && (matches || legacy) && (ctx._source.web == null ||
+    if (!importLocked && (matches || legacy) && (ctx._source.web == null || ctx._source.web.status == 'pending' ||
+        (ctx._source.web.inference_scope == 'federation' && params.reference.task_source != 'federation')) && (ctx._source.web == null ||
         ctx._source.web.ruleset_revision == null || ctx._source.web.ruleset_revision <= params.revision)) {
         def previous = ctx._source.web;
         def web = new HashMap(params.web);
@@ -52,69 +53,89 @@ const UPDATE_WEB: &str = r#"
 "#;
 
 impl ElasticsearchService {
-    /// A legacy endpoint has no stable service identity. Timestamp and banner
-    /// equality cannot distinguish observations from different executions, so
-    /// only enable that fallback when no other service observation exists at
-    /// the same user's endpoint and service time. Ignore content equality:
-    /// rejecting more old matches is preferable to installing the wrong ref.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn web_legacy_evidence_is_unique(
+    /// Check a bounded page together. Each bucket preserves the former exact
+    /// user/endpoint/time/transport and observation-ID exclusion predicates.
+    /// The outer terms only prune documents that cannot match any bucket.
+    async fn web_legacy_evidence_unique(
         &self,
         user_id: i32,
-        ip: &str,
-        port: u16,
-        protocol: &str,
-        at: i64,
-        observation_id: &str,
-    ) -> Result<bool, String> {
-        let transport = if protocol == "unknown" {
-            json!({"bool":{"must_not":{"terms":{"protocol":["tcp","udp"]}}}})
-        } else {
-            json!({"term":{"protocol":protocol}})
-        };
-        let query = json!({
-            "size": 1, "track_total_hits": false, "_source": false,
-            "query": {"bool": {
-                "filter": [
-                    {"term": {"user_id": user_id}},
-                    {"term": {"ip_address": ip}},
-                    {"term": {"port": port}},
-                    transport,
-                    {"term": {"kind": "service"}},
-                    {"term": {"observed_at": at}}
-                ],
-                "must_not": [{"ids": {"values": [observation_id]}}]
-            }}
-        });
-        let result = self
-            .scan_query(ScanQueryIndex::Observations, &query)
-            .await?;
-        let hits = result
-            .pointer("/hits/hits")
-            .and_then(Value::as_array)
-            .ok_or("Web legacy evidence uniqueness search missing hits")?;
-        Ok(hits.is_empty())
-    }
-
-    /// Backfills old successful executions in bounded slices. A new rule
-    /// revision creates new jobs without changing immutable observations.
-    async fn enqueue_web_backfill(&self, pool: &Pool) -> Result<(), String> {
-        let mut connection = pool.get().await.map_err(|e| e.to_string())?;
-        let transaction = connection.transaction().await.map_err(|e| e.to_string())?;
-        transaction
-            .batch_execute("SET LOCAL statement_timeout='5s'; SET LOCAL lock_timeout='1500ms';")
-            .await
-            .map_err(|e| e.to_string())?;
-        transaction.execute("INSERT INTO web_detection_backfill(ruleset_revision,last_execution_id) VALUES($1,0) ON CONFLICT DO NOTHING", &[&RULESET_REVISION]).await.map_err(|e|e.to_string())?;
-        let cursor: i32 = transaction.query_one("SELECT last_execution_id FROM web_detection_backfill WHERE ruleset_revision=$1 FOR UPDATE", &[&RULESET_REVISION]).await.map_err(|e|e.to_string())?.get(0);
-        let rows = transaction.query("SELECT p.execution_id FROM scan_projection_outbox p JOIN scan_task_execution e ON e.id=p.execution_id WHERE p.execution_id>$1 AND e.execution_status='succeeded' ORDER BY p.execution_id LIMIT 100", &[&cursor]).await.map_err(|e|e.to_string())?;
-        let ids: Vec<i32> = rows.iter().map(|r| r.get(0)).collect();
-        if let Some(last) = ids.last() {
-            transaction.execute("INSERT INTO web_detection_outbox(execution_id,ruleset_revision) SELECT UNNEST($1::INTEGER[]),$2 ON CONFLICT DO NOTHING", &[&ids,&RULESET_REVISION]).await.map_err(|e|e.to_string())?;
-            transaction.execute("UPDATE web_detection_backfill SET last_execution_id=$2 WHERE ruleset_revision=$1", &[&RULESET_REVISION,last]).await.map_err(|e|e.to_string())?;
+        hits: &[Value],
+    ) -> Result<Vec<bool>, String> {
+        if hits.is_empty() {
+            return Ok(Vec::new());
         }
-        transaction.commit().await.map_err(|e| e.to_string())?;
-        Ok(())
+        if hits.len() > 64 {
+            return Err("Web legacy evidence page exceeds 64 observations".into());
+        }
+        let mut filters = Vec::with_capacity(hits.len());
+        let mut ips = BTreeSet::new();
+        let mut ports = BTreeSet::new();
+        let mut times = BTreeSet::new();
+        for hit in hits {
+            let source = hit.get("_source").ok_or("Web evidence missing source")?;
+            let id = hit
+                .get("_id")
+                .and_then(Value::as_str)
+                .ok_or("Web evidence missing id")?;
+            let ip = source
+                .get("ip_address")
+                .and_then(Value::as_str)
+                .ok_or("Web evidence missing IP")?;
+            let port = source
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or("Web evidence invalid port")?;
+            let at = source
+                .get("observed_at")
+                .and_then(Value::as_i64)
+                .ok_or("Web evidence missing timestamp")?;
+            let protocol = endpoint_protocol(source);
+            let transport = if protocol == "unknown" {
+                json!({"bool":{"must_not":{"terms":{"protocol":["tcp","udp"]}}}})
+            } else {
+                json!({"term":{"protocol":protocol}})
+            };
+            ips.insert(ip);
+            ports.insert(port);
+            times.insert(at);
+            filters.push(json!({"bool": {
+                "filter": [
+                    {"term": {"ip_address": ip}}, {"term": {"port": port}},
+                    transport, {"term": {"observed_at": at}}
+                ],
+                "must_not": [{"ids": {"values": [id]}}]
+            }}));
+        }
+        let result = self
+            .scan_query(
+                ScanQueryIndex::Observations,
+                &json!({
+                    "size": 0, "track_total_hits": false,
+                    "query": {"bool": {"filter": [
+                        {"term": {"user_id": user_id}}, {"term": {"kind": "service"}},
+                        {"terms": {"ip_address": ips}}, {"terms": {"port": ports}},
+                        {"terms": {"observed_at": times}}
+                    ]}},
+                    "aggs": {"legacy_matches": {"filters": {"filters": filters}}}
+                }),
+            )
+            .await?;
+        let buckets = result
+            .pointer("/aggregations/legacy_matches/buckets")
+            .and_then(Value::as_array)
+            .filter(|buckets| buckets.len() == hits.len())
+            .ok_or("Web legacy evidence uniqueness response incomplete")?;
+        buckets
+            .iter()
+            .map(|bucket| {
+                bucket
+                    .get("doc_count")
+                    .and_then(Value::as_u64)
+                    .map(|count| count == 0)
+                    .ok_or_else(|| "Web legacy evidence uniqueness count missing".to_owned())
+            })
+            .collect()
     }
 
     async fn claim_web_job(&self, pool: &Pool) -> Result<Option<WebJob>, String> {
@@ -125,7 +146,7 @@ impl ElasticsearchService {
              JOIN scan_task_execution e ON e.id = o.execution_id \
              JOIN scan_projection_outbox p ON p.execution_id=o.execution_id \
              WHERE o.ruleset_revision = $1 AND o.processed_at IS NULL \
-               AND e.execution_status = 'succeeded' AND p.processed_at IS NOT NULL AND o.available_at <= clock_timestamp() \
+               AND o.job_source = 'live' AND e.execution_status = 'succeeded' AND p.processed_at IS NOT NULL AND o.available_at <= clock_timestamp() \
                AND (o.lease_expires_at IS NULL OR o.lease_expires_at <= clock_timestamp()) \
              ORDER BY o.available_at, o.execution_id FOR UPDATE OF o SKIP LOCKED LIMIT 1) \
              UPDATE web_detection_outbox o SET claim_token = $2, attempts = attempts + 1, \
@@ -167,7 +188,6 @@ impl ElasticsearchService {
     }
 
     pub(super) async fn process_web_detection_outbox(&self, pool: &Pool) -> Result<bool, String> {
-        self.enqueue_web_backfill(pool).await?;
         let Some(job) = self.claim_web_job(pool).await? else {
             return Ok(false);
         };
@@ -252,7 +272,10 @@ impl ElasticsearchService {
         }
         let mut body = String::new();
         let mut count = 0;
-        for hit in hits {
+        let legacy_unique = self
+            .web_legacy_evidence_unique(job.context.user_id, hits)
+            .await?;
+        for (hit, allow_legacy) in hits.iter().zip(legacy_unique) {
             let source = hit.get("_source").ok_or("Web evidence missing source")?;
             let id = hit
                 .get("_id")
@@ -285,16 +308,6 @@ impl ElasticsearchService {
                 Some(&reference),
                 excerpt_bytes,
             );
-            let allow_legacy = self
-                .web_legacy_evidence_is_unique(
-                    job.context.user_id,
-                    ip,
-                    port,
-                    endpoint_protocol(source),
-                    at,
-                    id,
-                )
-                .await?;
             let reference = service_evidence_reference(&job.context, id, at, Some(index));
             let params = json!({"reference":reference,"max_technologies":MAX_TECHNOLOGIES,"allow_legacy":allow_legacy,"execution_id":job.context.execution_id,"user_id":job.context.user_id,"observed_at":at,"service":service,"banner":banner,"revision":RULESET_REVISION,"web":web});
             let mut targets = vec![(
@@ -375,6 +388,129 @@ impl ElasticsearchService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+    async fn default_enrichment_does_not_claim_pre_upgrade_history() {
+        let (pool, schema) = super::super::storage_tests::isolated_pool_with_size(1).await;
+        super::super::storage_tests::seed_execution(&pool).await;
+        let fixture = super::super::storage_tests::EsFixture::start();
+        let service = fixture.service();
+        {
+            let client = pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    "UPDATE scan_task_execution SET execution_status='succeeded' WHERE id=1;
+                INSERT INTO scan_projection_outbox(execution_id,processed_at) VALUES(1,NOW());",
+                )
+                .await
+                .unwrap();
+            for (kind, revision, sql) in [
+                (
+                    "web",
+                    RULESET_REVISION,
+                    include_str!("../../source/database/migrate_web_detection.sql"),
+                ),
+                (
+                    "os",
+                    crate::os_detection::RULESET_REVISION,
+                    include_str!("../../source/database/migrate_os_detection.sql"),
+                ),
+            ] {
+                client.execute(&format!("INSERT INTO {kind}_detection_outbox(execution_id,ruleset_revision) VALUES(1,$1)"),&[&revision]).await.unwrap();
+                // Simulate the schema and pending row from an earlier server.
+                client
+                    .batch_execute(&format!(
+                        "ALTER TABLE {kind}_detection_outbox DROP COLUMN job_source CASCADE"
+                    ))
+                    .await
+                    .unwrap();
+                client.batch_execute(sql).await.unwrap();
+                client.batch_execute(sql).await.unwrap();
+                let row=client.query_one(&format!("SELECT job_source,processed_at IS NULL,attempts FROM {kind}_detection_outbox"),&[]).await.unwrap();
+                assert_eq!(row.get::<_, String>(0), "legacy");
+                assert!(row.get::<_, bool>(1));
+                assert_eq!(row.get::<_, i32>(2), 0);
+            }
+        }
+        assert!(!service.process_web_detection_outbox(&pool).await.unwrap());
+        assert!(!service.process_os_detection_outbox(&pool).await.unwrap());
+        assert!(fixture.state.lock().unwrap().requests.is_empty());
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_page_rejects_incomplete_counts_and_preserves_transport_scope() {
+        let fixture = super::super::storage_tests::EsFixture::start();
+        let service = fixture.service();
+        service.open_api_test_ready();
+        let hits = vec![
+            json!({"_id":"a", "_source":{"ip_address":"192.0.2.1","port":443,"protocol":"tcp","observed_at":1000}}),
+            json!({"_id":"b", "_source":{"ip_address":"192.0.2.2","port":53,"observed_at":2000}}),
+        ];
+        assert!(
+            service
+                .web_legacy_evidence_unique(7, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for response in [
+            json!({"aggregations":{"legacy_matches":{"buckets":[{"doc_count":0}]}}}),
+            json!({"aggregations":{"legacy_matches":{"buckets":[{"doc_count":0},{}]}}}),
+            json!({"timed_out":true,"aggregations":{"legacy_matches":{"buckets":[{"doc_count":0},{"doc_count":0}]}}}),
+            json!({"_shards":{"failed":1}}),
+        ] {
+            fixture
+                .state
+                .lock()
+                .unwrap()
+                .search_responses
+                .push_back(response);
+            assert!(service.web_legacy_evidence_unique(7, &hits).await.is_err());
+        }
+        fixture
+            .state
+            .lock()
+            .unwrap()
+            .search_responses
+            .push_back(json!({
+                "aggregations":{"legacy_matches":{"buckets":[{"doc_count":0},{"doc_count":1}]}}
+            }));
+        assert_eq!(
+            service.web_legacy_evidence_unique(7, &hits).await.unwrap(),
+            vec![true, false]
+        );
+        let state = fixture.state.lock().unwrap();
+        let query = &state.query_bodies.last().unwrap().1;
+        assert_eq!(
+            query["query"]["bool"]["filter"][0],
+            json!({"term":{"user_id":7}})
+        );
+        assert_eq!(
+            query["query"]["bool"]["filter"][1],
+            json!({"term":{"kind":"service"}})
+        );
+        let filters = &query["aggs"]["legacy_matches"]["filters"]["filters"];
+        assert_eq!(
+            filters[0]["bool"]["filter"][2],
+            json!({"term":{"protocol":"tcp"}})
+        );
+        assert_eq!(
+            filters[1]["bool"]["filter"][2],
+            json!({"bool":{"must_not":{"terms":{"protocol":["tcp","udp"]}}}})
+        );
+        assert_eq!(
+            filters[1]["bool"]["must_not"][0],
+            json!({"ids":{"values":["b"]}})
+        );
+    }
+
     #[tokio::test]
     async fn paged_web_enrichment_does_not_force_index_refreshes() {
         let fixture = super::super::storage_tests::EsFixture::start();
@@ -396,10 +532,9 @@ mod tests {
         };
         fixture.state.lock().unwrap().search_responses = [
             json!({"hits":{"hits":[hit(22),hit(2222)]},"_shards":{"failed":0}}),
-            json!({"hits":{"hits":[]},"_shards":{"failed":0}}),
-            json!({"hits":{"hits":[]},"_shards":{"failed":0}}),
+            json!({"aggregations":{"legacy_matches":{"buckets":[{"doc_count":0},{"doc_count":1}]}},"_shards":{"failed":0}}),
             json!({"hits":{"hits":[hit(2223)]},"_shards":{"failed":0}}),
-            json!({"hits":{"hits":[]},"_shards":{"failed":0}}),
+            json!({"aggregations":{"legacy_matches":{"buckets":[{"doc_count":0}]}},"_shards":{"failed":0}}),
         ]
         .into();
         let mut job = WebJob {
@@ -437,16 +572,17 @@ mod tests {
             .unwrap();
         assert!(done);
         let state = fixture.state.lock().unwrap();
-        assert_eq!(state.query_bodies.len(), 5);
-        assert_eq!(state.query_bodies[3].1["search_after"], job.cursor.unwrap());
+        assert_eq!(state.query_bodies.len(), 4);
+        assert_eq!(state.query_bodies[2].1["search_after"], job.cursor.unwrap());
         let uniqueness = &state.query_bodies[1].1;
-        assert_eq!(uniqueness["size"], 1);
+        assert_eq!(uniqueness["size"], 0);
         assert_eq!(
             uniqueness["query"]["bool"]["filter"][0]["term"]["user_id"],
             1
         );
         assert_eq!(
-            uniqueness["query"]["bool"]["must_not"][0]["ids"]["values"][0],
+            uniqueness["aggs"]["legacy_matches"]["filters"]["filters"][0]["bool"]["must_not"][0]["ids"]
+                ["values"][0],
             "service-22"
         );
         assert_eq!(
@@ -481,8 +617,16 @@ mod tests {
             c.execute("INSERT INTO web_detection_outbox(execution_id,ruleset_revision,processed_at) VALUES(1,$1,NOW())", &[&prior_revision]).await.unwrap();
             c.execute("INSERT INTO web_detection_backfill(ruleset_revision,last_execution_id) VALUES($1,1)", &[&prior_revision]).await.unwrap();
         }
-        service.enqueue_web_backfill(&pool).await.unwrap();
-        service.enqueue_web_backfill(&pool).await.unwrap();
+        assert!(!service.process_web_detection_outbox(&pool).await.unwrap());
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO web_detection_outbox(execution_id,ruleset_revision) VALUES(1,$1)",
+                &[&RULESET_REVISION],
+            )
+            .await
+            .unwrap();
         assert!(service.claim_web_job(&pool).await.unwrap().is_none());
         pool.get()
             .await
@@ -522,11 +666,14 @@ mod tests {
         );
         assert_eq!(
             connection
-                .query_one("SELECT last_execution_id FROM web_detection_backfill WHERE ruleset_revision=$1", &[&RULESET_REVISION])
+                .query_one(
+                    "SELECT COUNT(*) FROM web_detection_backfill WHERE ruleset_revision=$1",
+                    &[&RULESET_REVISION]
+                )
                 .await
                 .unwrap()
-                .get::<_, i32>(0),
-            1
+                .get::<_, i64>(0),
+            0
         );
         connection
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -567,6 +714,7 @@ mod tests {
                     UPDATE scan_task SET api_client_id=77 WHERE id=1;
                     INSERT INTO scan_projection_outbox(execution_id) VALUES(1);").await.map_err(|e|e.to_string())?;
             }
+            pool.get().await.map_err(|e|e.to_string())?.execute("INSERT INTO web_detection_outbox(execution_id,ruleset_revision) VALUES(1,$1)",&[&RULESET_REVISION]).await.map_err(|e|e.to_string())?;
             let mut context={let c=pool.get().await.map_err(|e|e.to_string())?;load_scan_batch_context(&c,1).await?};
             context.is_final=false;
             let observation=json!({"observation_key":"http-1","endpoint_id":"endpoint","kind":"service","ip_address":"192.0.2.1","ip_network":"192.0.2.1/32","port":2222,"protocol":"tcp","service":"http","banner":"HTTP/1.1 200 OK","source":"zgrab2","data":{"schema_version":2,"evidence":[{"module":"http","result":{"response":{"headers":{"server":"nginx/1.26.2"},"body":"<script src=\"/jquery-3.7.1.min.js\"></script>"}}}]},"observed_at":at,"tags":[]});
@@ -589,6 +737,19 @@ mod tests {
             let hits=results.pointer("/hits/hits").and_then(Value::as_array).ok_or("missing enriched hits")?;
             assert_eq!(hits.len(),3);
             for hit in hits {assert_eq!(hit["_source"]["web"]["status"],"identified"); assert_eq!(hit["_source"]["web"]["technologies"].as_array().unwrap().len(),2);}
+            // Replaying an older observation with newer rules must preserve an
+            // existing conclusion, including one made by an earlier evaluator.
+            let preserved_id=hits[0]["_id"].as_str().ok_or("missing endpoint ID")?;
+            let mut preserved_web=hits[0]["_source"]["web"].clone();
+            preserved_web["ruleset_revision"]=json!(1);
+            preserved_web["technologies"][0]["name"]=json!("Preserved prior conclusion");
+            service.send_json_request(ElasticsearchOperation::IndexAdmin,Method::POST,
+                &format!("/{}/_update/{preserved_id}",service.inner.config.current_endpoint_index),
+                |r|r.json(&json!({"doc":{"web":preserved_web}}))).await?;
+            service.enrich_web_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES).await?;
+            let preserved=service.send_json_request(ElasticsearchOperation::ScanQuery,Method::GET,
+                &format!("/{}/_doc/{preserved_id}",service.inner.config.current_endpoint_index),|r|r).await?;
+            assert_eq!(preserved["_source"]["web"],preserved_web);
             assert_eq!(before,scan_batch_payload_checksum(&context,std::slice::from_ref(&observation))?);
             let receipt=pool.get().await.map_err(|e|e.to_string())?.query_one("SELECT processed_at IS NOT NULL FROM web_detection_outbox WHERE execution_id=1",&[]).await.map_err(|e|e.to_string())?;
             assert!(receipt.get::<_,bool>(0));
@@ -865,3 +1026,6 @@ mod tests {
         assert!(cleanup_error.is_none(), "{cleanup_error:?}");
     }
 }
+
+#[cfg(test)]
+mod benchmarks;

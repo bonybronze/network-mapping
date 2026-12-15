@@ -306,8 +306,7 @@ impl SaveScannerResultsError {
 
     pub fn retryable(&self) -> bool {
         matches!(self, Self::Storage(_) | Self::BatchBusy { .. })
-            || matches!(self, Self::Database(error) if error.downcast_ref::<deadpool_postgres::PoolError>()
-                .is_some_and(|error| matches!(error, deadpool_postgres::PoolError::Timeout(_))))
+            || matches!(self, Self::Database(error) if crate::db::retryable_error(error.as_ref()))
     }
 
     pub fn http_status(&self) -> u16 {

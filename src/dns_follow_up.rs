@@ -50,6 +50,9 @@ impl DnsFollowUpConfig {
     }
 
     pub fn allows(&self, ip: IpAddr) -> bool {
+        if !safe_automatic_address(ip) {
+            return false;
+        }
         let authorized = self.authorized_cidrs.iter().any(|value| {
             value
                 .parse::<IpNet>()
@@ -79,6 +82,60 @@ impl DnsFollowUpConfig {
         })
     }
 }
+
+/// DNS answers may contain sinkhole or local-service addresses even when a
+/// broad CIDR is authorized. Keep this floor in sync with dns_scan_ip_safe().
+/// Private unicast addresses still require the configured authorization.
+pub(crate) fn safe_automatic_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            a != 0 && a != 127 && !(a == 169 && b == 254) && a < 224
+        }
+        IpAddr::V6(ip) => {
+            let bytes = ip.octets();
+            !(ip.is_unspecified()
+                || ip.is_loopback()
+                || bytes[0] == 0xff
+                || bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80
+                || ip.to_ipv4_mapped().is_some())
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) const AUTOMATIC_ADDRESS_CASES: &[(&str, bool)] = &[
+    ("0.0.0.0", false),
+    ("0.0.0.1", false),
+    ("0.255.255.255", false),
+    ("1.0.0.0", true),
+    ("126.255.255.255", true),
+    ("127.0.0.1", false),
+    ("127.255.255.255", false),
+    ("128.0.0.0", true),
+    ("169.253.255.255", true),
+    ("169.254.0.1", false),
+    ("169.255.0.0", true),
+    ("223.255.255.255", true),
+    ("224.0.0.1", false),
+    ("239.255.255.255", false),
+    ("240.0.0.1", false),
+    ("255.255.255.255", false),
+    ("10.1.2.3", true),
+    ("172.16.1.1", true),
+    ("192.168.1.1", true),
+    ("192.0.2.5", true),
+    ("2001:db8::5", true),
+    ("fc00::5", true),
+    ("::", false),
+    ("::1", false),
+    ("::ffff:192.0.2.5", false),
+    ("fe7f::1", true),
+    ("fe80::1", false),
+    ("febf::1", false),
+    ("fec0::1", true),
+    ("ff02::1", false),
+];
 
 fn deserialize_exclusions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     use serde::de::Error;
@@ -129,7 +186,7 @@ fn reject_overlapping_cidrs(
 
 #[cfg(test)]
 mod tests {
-    use super::DnsFollowUpConfig;
+    use super::{AUTOMATIC_ADDRESS_CASES, DnsFollowUpConfig};
 
     #[test]
     fn domain_exclusions_are_exact_or_descendants_and_fail_closed() {
@@ -279,6 +336,18 @@ mod tests {
         assert!(config.allows("192.0.2.10".parse().unwrap()));
         assert!(config.allows("2001:db8::10".parse().unwrap()));
         assert!(!config.allows("198.51.100.10".parse().unwrap()));
+    }
+
+    #[test]
+    fn broad_authorization_cannot_admit_sinkholes_or_local_service_addresses() {
+        let config = DnsFollowUpConfig {
+            enabled: true,
+            authorized_cidrs: vec!["0.0.0.0/0".into(), "::/0".into()],
+            ..Default::default()
+        };
+        for &(ip, expected) in AUTOMATIC_ADDRESS_CASES {
+            assert_eq!(config.allows(ip.parse().unwrap()), expected, "{ip}");
+        }
     }
 
     #[test]

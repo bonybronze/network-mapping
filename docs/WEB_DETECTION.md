@@ -87,7 +87,8 @@ has_endpoint(port = 8443 AND tech = nextjs)
 完整字段目录见 [外部 API](OPEN_API.md)。
 
 先部署后端，再部署控制台。服务端启动时幂等创建 Web 派生队列表，并为已有端点索引
-添加 `web` mapping；历史成功执行会分批入队，正常服务不向 PostgreSQL 写扫描事实。
+添加 `web` mapping；默认仅识别新完成的观测，不因升级自动遍历历史或覆盖已有结论。
+升级前遗留的自动补录队列保留记录并停止自动领取，正常服务不向 PostgreSQL 写扫描事实。
 不需要升级扫描器。原始 observation、上传回执和 checksum 保持不变。
 
 当前结果仍使用 IP 端点视角。关于证据解析、规则组合和历史回填，见 [开发与维护](WEB_DETECTION_DEVELOPMENT.md)。

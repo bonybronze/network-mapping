@@ -80,13 +80,99 @@ pub fn canonical_domain(value: &str) -> Result<String, String> {
     canonical_name(value, false)
 }
 
-// DNS RDATA names are not scan targets: underscores occur in real responses,
-// and the root name denotes an unavailable service (notably null MX).
+// DNS presentation names may contain escaped octets that are not hostname
+// characters. Decode before applying wire limits, and emit one stable, escaped
+// representation. Such evidence must not widen the scan-target grammar.
 fn canonical_record_domain(value: &str) -> Result<String, String> {
-    if value.trim() == "." {
+    let value = value.trim_start();
+    let trimmed = value.trim_end();
+    // A final escaped space is part of the last DNS label, rather than outer
+    // formatting whitespace. Canonical output uses its decimal octet escape.
+    let escaped_tail = trimmed
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'\\')
+        .count()
+        % 2
+        == 1;
+    let value = if escaped_tail && trimmed.len() < value.len() {
+        &value[..trimmed.len()
+            + value[trimmed.len()..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8)]
+    } else {
+        trimmed
+    };
+    if value == "." {
         return Ok(".".into());
     }
-    canonical_name(value, true)
+    if value.is_empty() || value.len() > 1020 {
+        return Err("DNS record name exceeds presentation bounds".into());
+    }
+    let bytes = value.as_bytes();
+    let mut labels = Vec::new();
+    let mut label = Vec::new();
+    let mut position = 0;
+    let mut wire_length = 1;
+    while position < bytes.len() {
+        let mut byte = bytes[position];
+        position += 1;
+        if byte == b'.' {
+            if label.is_empty() {
+                return Err("DNS record name contains an empty label".into());
+            }
+            wire_length += label.len() + 1;
+            labels.push(std::mem::take(&mut label));
+            continue;
+        }
+        if byte == b'\\' {
+            byte = *bytes
+                .get(position)
+                .ok_or("DNS record name ends with an escape")?;
+            position += 1;
+            if byte.is_ascii_digit() {
+                let digits = bytes
+                    .get(position - 1..position + 2)
+                    .filter(|digits| digits.iter().all(u8::is_ascii_digit))
+                    .ok_or("DNS record name requires a three-digit octet escape")?;
+                let octet = u16::from(digits[0] - b'0') * 100
+                    + u16::from(digits[1] - b'0') * 10
+                    + u16::from(digits[2] - b'0');
+                byte = u8::try_from(octet).map_err(|_| "DNS record octet escape exceeds 255")?;
+                position += 2;
+            } else if !byte.is_ascii_graphic() && byte != b' ' {
+                return Err("DNS record name contains an invalid escape".into());
+            }
+        } else if !byte.is_ascii_alphanumeric() && !matches!(byte, b'-' | b'_') {
+            return Err("DNS record name contains an unescaped octet".into());
+        }
+        label.push(byte.to_ascii_lowercase());
+        if label.len() > 63 {
+            return Err("DNS record label exceeds 63 octets".into());
+        }
+    }
+    if !label.is_empty() {
+        wire_length += label.len() + 1;
+        labels.push(label);
+    }
+    if wire_length > 255 {
+        return Err("DNS record name exceeds 255 wire octets".into());
+    }
+    let mut canonical = String::new();
+    for label in labels {
+        if !canonical.is_empty() {
+            canonical.push('.');
+        }
+        for byte in label {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+                canonical.push(char::from(byte));
+            } else {
+                canonical.push_str(&format!("\\{byte:03}"));
+            }
+        }
+    }
+    Ok(canonical)
 }
 
 fn canonical_name(value: &str, allow_underscore: bool) -> Result<String, String> {
@@ -297,7 +383,7 @@ fn canonical_rdata(
         }
         "CNAME" | "NS" | "PTR" => {
             let target = canonical_record_domain(&answer.value)?;
-            let target_domain = (target != ".").then(|| target.clone());
+            let target_domain = canonical_name(&target, true).ok();
             Ok((target.clone(), target, None, target_domain))
         }
         "MX" => {
@@ -305,7 +391,7 @@ fn canonical_rdata(
                 .priority
                 .ok_or_else(|| "MX record requires priority".to_owned())?;
             let target = canonical_record_domain(&answer.value)?;
-            let target_domain = (target != ".").then(|| target.clone());
+            let target_domain = canonical_name(&target, true).ok();
             Ok((
                 target.clone(),
                 format!("priority={priority};target={target}"),
@@ -324,7 +410,7 @@ fn canonical_rdata(
                 .port
                 .ok_or_else(|| "SRV record requires port".to_owned())?;
             let target = canonical_record_domain(&answer.value)?;
-            let target_domain = (target != ".").then(|| target.clone());
+            let target_domain = canonical_name(&target, true).ok();
             Ok((
                 target.clone(),
                 format!("priority={priority};weight={weight};port={port};target={target}"),
@@ -393,6 +479,56 @@ mod tests {
         }
         assert!(canonical_record_domain(&format!("{}.example", "a".repeat(64))).is_err());
         assert!(canonical_record_domain(&format!("{}.example", "a".repeat(254))).is_err());
+    }
+
+    #[test]
+    fn escaped_record_names_are_evidence_and_do_not_expand_hostname_targets() {
+        for (value, expected, target) in [
+            (r"\~", r"\126", None),
+            (r"\126.", r"\126", None),
+            (r"a\.b.Example.", r"a\046b.example", None),
+            (r"\000.Example", r"\000.example", None),
+            (r"\255.Example", r"\255.example", None),
+            (r"a\ b.Example", r"a\032b.example", None),
+            (r"a\ ", r"a\032", None),
+            (
+                r"\065PI.Example.COM.",
+                "api.example.com",
+                Some("api.example.com"),
+            ),
+        ] {
+            for kind in ["CNAME", "NS", "PTR", "MX", "SRV"] {
+                let mut answer = DnsAnswer {
+                    record_type: kind.into(),
+                    value: value.into(),
+                    ttl: 60,
+                    priority: Some(0),
+                    weight: Some(0),
+                    port: Some(0),
+                };
+                normalize_answer(&mut answer).unwrap();
+                assert_eq!(answer.value, expected);
+                normalize_answer(&mut answer).unwrap();
+                let record = CanonicalDnsRecord::from_answer(
+                    "default",
+                    "resolver",
+                    "example.com",
+                    "IN",
+                    &answer,
+                )
+                .unwrap();
+                assert_eq!(record.value, expected);
+                assert_eq!(record.target_domain.as_deref(), target);
+                if target.is_none() {
+                    assert!(canonical_scan_domain(&record.value).is_err());
+                }
+            }
+        }
+        for invalid in [r"bad\", r"bad\12", r"bad\256", r"bad\1xx", "bad..name"] {
+            assert!(canonical_record_domain(invalid).is_err(), "{invalid}");
+        }
+        assert!(canonical_record_domain(&r"\126".repeat(63)).is_ok());
+        assert!(canonical_record_domain(&r"\126".repeat(64)).is_err());
     }
 
     #[test]

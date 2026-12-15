@@ -5043,19 +5043,16 @@ fn append_projection_update(
                 ctx._source.web = sameEvidence && web != null && web.status != 'pending' && (params.doc.web == null || params.doc.web.status == 'pending' || web.ruleset_revision >= params.doc.web.ruleset_revision) ? web : params.doc.web;
                 if (preferLocalService) { mergeFederationWeb(ctx._source, web, params.max_technologies); }
             }
-            def oldEvaluator = productIdentification == null || productIdentification.evaluator_revision == null ? 0 : productIdentification.evaluator_revision;
-            def incomingEvaluator = incomingProductIdentification == null || incomingProductIdentification.evaluator_revision == null ? 0 : incomingProductIdentification.evaluator_revision;
+            // Replaying the same evidence with a newer evaluator/ruleset is
+            // not authorization to rewrite an existing conclusion. Explicit
+            // rule backfill uses its separate UPDATE_PRODUCTS path.
+            boolean differentEvidence = serviceReference != null && params.doc.service_observation_ref != null &&
+                serviceReference.id != params.doc.service_observation_ref.id;
             boolean replaceProducts = incomingProductIdentification != null && (
                 preferLocalService || productIdentification == null ||
                 incomingProductIdentification.observed_at > productIdentification.observed_at ||
                 (incomingProductIdentification.observed_at == productIdentification.observed_at &&
-                    (incomingEvaluator > oldEvaluator ||
-                        (incomingEvaluator == oldEvaluator &&
-                            (productIdentification.ruleset_revision == null ||
-                                incomingProductIdentification.ruleset_revision > productIdentification.ruleset_revision ||
-                                (incomingProductIdentification.ruleset_revision == productIdentification.ruleset_revision &&
-                                    (productIdentification.ruleset_sha256 == null ||
-                                        incomingProductIdentification.ruleset_sha256 == productIdentification.ruleset_sha256)))))));
+                    replaceService && differentEvidence));
             ctx._source.products = replaceProducts ? params.doc.products : (products != null ? products : []);
             ctx._source.product_identification = replaceProducts ? incomingProductIdentification : productIdentification;
             def selectedIdentification = ctx._source.product_identification;

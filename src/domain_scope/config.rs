@@ -416,7 +416,8 @@ impl ScopeConfig {
     }
 
     pub fn ip_authorized(&self, ip: std::net::IpAddr) -> bool {
-        self.authorized_cidrs.iter().any(|net| net.contains(&ip))
+        crate::dns_follow_up::safe_automatic_address(ip)
+            && self.authorized_cidrs.iter().any(|net| net.contains(&ip))
             && !self.excluded_cidrs.iter().any(|net| net.contains(&ip))
     }
 

@@ -124,10 +124,24 @@ LANGUAGE SQL STABLE AS $$
     SELECT domain_scope_names_allowed(config, ARRAY[candidate]);
 $$;
 
+-- A policy may authorize /0; DNS sinkholes and local/multicast destinations
+-- must still never become automatic port tasks. Check overlap, so a broad
+-- network cannot conceal an unsafe destination. Mirrors safe_automatic_address.
+CREATE OR REPLACE FUNCTION dns_scan_ip_safe(ip INET) RETURNS BOOLEAN
+LANGUAGE SQL IMMUTABLE AS $$
+    SELECT COALESCE(NOT (
+        ip && '0.0.0.0/8'::INET OR ip && '127.0.0.0/8'::INET
+        OR ip && '169.254.0.0/16'::INET OR ip && '224.0.0.0/3'::INET
+        OR ip && '::/128'::INET OR ip && '::1/128'::INET
+        OR ip && 'fe80::/10'::INET OR ip && 'ff00::/8'::INET
+        OR ip && '::ffff:0:0/96'::INET
+    ), FALSE);
+$$;
+
 CREATE OR REPLACE FUNCTION domain_scope_ip_allowed(config JSONB, policy JSONB, ip INET) RETURNS BOOLEAN
 LANGUAGE SQL IMMUTABLE AS $$
     SELECT COALESCE(policy->>'enabled' = 'true', FALSE)
-        AND NOT (ip <<= '::ffff:0:0/96'::INET)
+        AND dns_scan_ip_safe(ip)
         AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(config->'authorized_cidrs') n WHERE ip <<= n::INET)
         AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(config->'excluded_cidrs') n WHERE ip <<= n::INET)
         AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(policy->'authorized_cidrs') n WHERE ip <<= n::INET)
@@ -233,6 +247,9 @@ CREATE OR REPLACE FUNCTION dns_scan_task_enabled(task scan_task) RETURNS BOOLEAN
 LANGUAGE SQL STABLE AS $$
     SELECT NOT EXISTS (
         SELECT 1 FROM unnest(task.dns_targets) d WHERE dns_domain_excluded(d)
+    ) AND NOT EXISTS (
+        SELECT 1 FROM unnest(task.task_target) ip
+        WHERE task.generation_strategy = 'dns_resolution' AND NOT dns_scan_ip_safe(ip)
     ) AND NOT EXISTS (
         SELECT 1 FROM scan_task_lineage l JOIN scan_task p ON p.id=l.parent_task_id,
             LATERAL unnest(p.dns_targets) d

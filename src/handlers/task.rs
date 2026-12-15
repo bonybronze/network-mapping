@@ -918,6 +918,16 @@ fn vulnerability_response(source: &Value) -> Value {
     Value::Object(finding)
 }
 
+fn scanner_heartbeat_database_failure(error: &(dyn std::error::Error + 'static)) -> HttpResponse {
+    if crate::db::retryable_error(error) {
+        HttpResponse::ServiceUnavailable()
+            .insert_header(("Retry-After", "1"))
+            .finish()
+    } else {
+        HttpResponse::InternalServerError().finish()
+    }
+}
+
 #[post("/api/scanner/heartbeat")]
 pub(crate) async fn scanner_heartbeat_handler(
     req: HttpRequest,
@@ -999,7 +1009,7 @@ pub(crate) async fn scanner_heartbeat_handler(
                     "hash_scanner_token",
                     &error,
                 );
-                return HttpResponse::InternalServerError().finish();
+                return scanner_heartbeat_database_failure(&error);
             }
         };
 
@@ -1013,7 +1023,7 @@ pub(crate) async fn scanner_heartbeat_handler(
                 "acquire_connection",
                 &error,
             );
-            return HttpResponse::InternalServerError().finish();
+            return scanner_heartbeat_database_failure(&error);
         }
     };
     let scanner_transaction = match connection.transaction().await {
@@ -1025,7 +1035,7 @@ pub(crate) async fn scanner_heartbeat_handler(
                 "begin_transaction",
                 &error,
             );
-            return HttpResponse::InternalServerError().finish();
+            return scanner_heartbeat_database_failure(&error);
         }
     };
     if let Err(error) = scanner_transaction
@@ -1153,7 +1163,7 @@ pub(crate) async fn scanner_heartbeat_handler(
                 "update_scanner_state",
                 &error,
             );
-            return HttpResponse::InternalServerError().finish();
+            return scanner_heartbeat_database_failure(&error);
         }
     }
     let diagnostic_health = heartbeat
@@ -1171,7 +1181,7 @@ pub(crate) async fn scanner_heartbeat_handler(
         &[&scanner_id, &serde_json::json!(heartbeat.diagnostics), &accepting_tasks, &diagnostic_health, &(heartbeat.diagnostic_health.as_ref().map(|h| h.dropped_events).unwrap_or(0).min(i64::MAX as u64) as i64), &heartbeat.local_config_check.as_ref().map(|report| serde_json::json!(report))],
     ).await {
         error_logs_error(&req, "ScannerDiagnosticHealthError", "update_diagnostic_health", &error);
-        return HttpResponse::InternalServerError().finish();
+        return scanner_heartbeat_database_failure(&error);
     }
     let configuration =
         match crate::scanner_config::load_configuration(&scanner_transaction, &scanner_id).await {
@@ -1184,7 +1194,7 @@ pub(crate) async fn scanner_heartbeat_handler(
                     "load_configuration",
                     error.as_ref(),
                 );
-                return HttpResponse::InternalServerError().finish();
+                return scanner_heartbeat_database_failure(error.as_ref());
             }
         };
     if !heartbeat.config_state.supported_schema_versions.is_empty()
@@ -1207,7 +1217,7 @@ pub(crate) async fn scanner_heartbeat_handler(
             "update_configuration_state",
             &error,
         );
-        return HttpResponse::InternalServerError().finish();
+        return scanner_heartbeat_database_failure(&error);
     }
     let configuration_notice = heartbeat
         .config_state
@@ -1228,7 +1238,7 @@ pub(crate) async fn scanner_heartbeat_handler(
             "record_scanner_recovery",
             &error,
         );
-        return HttpResponse::InternalServerError().finish();
+        return scanner_heartbeat_database_failure(&error);
     }
     // 扫描器状态行与任务执行行使用两个短事务。过去这里会在等待任务租约锁时一直
     // 持有 scanner_info 行锁，导致同一扫描器后续心跳形成分钟级锁队列。
@@ -1239,7 +1249,7 @@ pub(crate) async fn scanner_heartbeat_handler(
             "commit_scanner_state",
             &error,
         );
-        return HttpResponse::InternalServerError().finish();
+        return scanner_heartbeat_database_failure(&error);
     }
     let lease_started = std::time::Instant::now();
     let mut lease = None;
@@ -3306,6 +3316,42 @@ mod tests {
     use chrono::Utc;
     use serde_json::json;
     use uuid::Uuid;
+
+    #[tokio::test]
+    #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+    async fn transient_database_failures_are_retryable_for_heartbeat_and_upload() {
+        let config: tokio_postgres::Config = std::env::var("STORAGE_TEST_DATABASE_URL")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(async move { connection.await.unwrap() });
+        for (code, retryable) in [
+            ("55P03", true),
+            ("57014", true),
+            ("40001", true),
+            ("40P01", true),
+            ("23505", false),
+            ("28P01", false),
+            ("42601", false),
+        ] {
+            let error = client.batch_execute(&format!("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE='{code}', MESSAGE='test database failure'; END $$")).await.unwrap_err();
+            let response = super::scanner_heartbeat_database_failure(&error);
+            assert_eq!(
+                response.status().as_u16(),
+                if retryable { 503 } else { 500 },
+                "{code}"
+            );
+            assert_eq!(response.headers().contains_key("Retry-After"), retryable);
+            let upload = crate::result_ingest::SaveScannerResultsError::Database(Box::new(error));
+            assert_eq!(upload.retryable(), retryable, "upload {code}");
+            assert_eq!(upload.http_status(), if retryable { 503 } else { 500 });
+        }
+        let response = super::scanner_heartbeat_database_failure(
+            &deadpool_postgres::PoolError::Timeout(deadpool::managed::TimeoutType::Wait),
+        );
+        assert_eq!(response.status().as_u16(), 503);
+    }
 
     #[test]
     fn vulnerability_search_uses_sortable_stable_tie_breaker() {
