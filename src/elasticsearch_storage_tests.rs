@@ -2507,8 +2507,12 @@ async fn live_elasticsearch_service_products_preserve_clocks_and_query_exact_ver
             .as_object_mut()
             .unwrap()
             .remove("evaluator_revision");
+        let mut prior = successful.clone();
+        prior["product_identification"]["ruleset_revision"] = json!(1);
+        prior["product_identification"]["evaluator_revision"] = json!(1);
+        prior["products"][0]["name"] = json!("Prior saved match");
         for (id, document) in [
-            ("endpoint", &legacy),
+            ("endpoint", &prior),
             ("retired-only", &legacy),
             ("endpoint", &successful),
             ("endpoint", &port_only),
@@ -2529,6 +2533,10 @@ async fn live_elasticsearch_service_products_preserve_clocks_and_query_exact_ver
                 |request| request,
             )
             .await?;
+        if current["_source"]["products"] != prior["products"] ||
+            current["_source"]["product_identification"]["ruleset_revision"] != 1 {
+            return Err("default projection replay rewrote an existing product conclusion".into());
+        }
         let view = crate::service_products::view(&current["_source"], 2000, false);
         if current["_source"]["products"].as_array().map(Vec::len) != Some(1)
             || view.products.first().map(|product| product.id.as_str()) != Some("cobalt_strike")

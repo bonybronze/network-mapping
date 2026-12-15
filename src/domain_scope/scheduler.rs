@@ -159,11 +159,12 @@ async fn revoke(pool: &Pool) -> Result<(), Error> {
         .query(
             "WITH revoked AS (
                  SELECT e.id FROM scan_task t JOIN scan_task_execution e ON e.task_id = t.id
-                 WHERE t.generation_strategy = $2 AND t.task_status IN ('pending','running')
+                 WHERE (t.generation_strategy = $2 OR t.generation_strategy = 'dns_resolution')
+                   AND t.task_status IN ('pending','running')
                    AND (e.execution_status = 'pending'
                      OR (e.execution_status = 'running' AND NOT e.cancel_requested))
                    AND NOT dns_scan_task_enabled(t)
-                 FOR UPDATE OF e SKIP LOCKED
+                 ORDER BY e.id FOR UPDATE OF e SKIP LOCKED LIMIT 250
              )
              UPDATE scan_task_execution e
              SET execution_status = CASE WHEN e.execution_status = 'pending' THEN 'cancelled'
@@ -1328,6 +1329,30 @@ mod tests {
                 .await
                 .unwrap()
                 .get(0);
+            let broad = json!({"enabled": true, "authorized_cidrs": ["0.0.0.0/0", "::/0"], "excluded_cidrs": []});
+            for &(ip, expected) in crate::dns_follow_up::AUTOMATIC_ADDRESS_CASES {
+                let row = client.query_one(
+                    "SELECT dns_scan_ip_safe($1::TEXT::INET), domain_scope_ip_allowed($2,$2,$1::TEXT::INET)",
+                    &[&ip, &broad],
+                ).await.unwrap();
+                assert_eq!(row.get::<_, bool>(0), expected, "SQL floor {ip}");
+                assert_eq!(row.get::<_, bool>(1), expected, "SQL authorization {ip}");
+            }
+            let safe_batch: Vec<String> = client.query(
+                "SELECT host(ip) FROM unnest($1::TEXT[]) value, LATERAL (SELECT value::INET AS ip) v
+                 WHERE family(ip)=4 AND domain_scope_ip_allowed($2,$2,ip)",
+                &[&vec!["0.0.0.0", "192.0.2.5", "0.0.0.1", "127.0.0.1"], &broad],
+            ).await.unwrap().iter().map(|row| row.get(0)).collect();
+            assert_eq!(safe_batch, vec!["192.0.2.5"]);
+            for ip in ["0.0.0.0/0", "::/0", "126.0.0.0/7"] {
+                assert!(
+                    !client
+                        .query_one("SELECT dns_scan_ip_safe($1::TEXT::INET)", &[&ip])
+                        .await
+                        .unwrap()
+                        .get::<_, bool>(0)
+                );
+            }
             for (ip, expected) in [
                 ("192.0.2.5", true),
                 ("192.0.2.9", false),
@@ -1392,6 +1417,28 @@ mod tests {
             assert!(enabled(dns).await && enabled(port).await);
             assert!(!enabled(bad_dns).await && !enabled(bad_port).await);
 
+            // Legacy DNS follow-up tasks must be cancelled, rather than remain
+            // permanently pending behind the new dispatch safety guard.
+            let mut legacy_follow_ups = Vec::new();
+            for ip in ["0.0.0.1", "192.0.2.5"] {
+                let task = client.query_one(
+                    "INSERT INTO scan_task(user_id,task_id,task_initiator,task_target,task_port,
+                        scan_profile,task_source,generation_strategy)
+                     VALUES(42,$1,'system',ARRAY[$2::TEXT::INET],'80','port_only','dns_follow_up','dns_resolution') RETURNING id",
+                    &[&Uuid::now_v7().to_string(), &ip],
+                ).await.unwrap().get::<_,i32>(0);
+                client
+                    .execute(
+                        "INSERT INTO scan_task_execution(execution_id,task_id) VALUES($1,$2)",
+                        &[&Uuid::now_v7().to_string(), &task],
+                    )
+                    .await
+                    .unwrap();
+                legacy_follow_ups.push(task);
+            }
+            assert!(!enabled(legacy_follow_ups[0]).await);
+            assert!(enabled(legacy_follow_ups[1]).await);
+
             // Scheduling: one crt.sh job per suffix plus one job per scope-wide module, no duplicates.
             schedule_jobs(&pool, &Default::default()).await.unwrap();
             schedule_jobs(&pool, &Default::default()).await.unwrap();
@@ -1444,7 +1491,38 @@ mod tests {
                     .await
                     .unwrap();
             }
+            client
+                .batch_execute(
+                    "WITH tasks AS (
+                    INSERT INTO scan_task(user_id,task_id,task_initiator,task_target,task_port,
+                        scan_profile,task_source,generation_strategy,generation_key)
+                    SELECT 42,gen_random_uuid()::TEXT,'system',ARRAY['0.0.0.1'::INET],'80',
+                        'port_only','dns_follow_up','dns_resolution','revoke-batch-'||n
+                    FROM generate_series(1,260) n RETURNING id
+                 ) INSERT INTO scan_task_execution(execution_id,task_id)
+                   SELECT gen_random_uuid()::TEXT,id FROM tasks",
+                )
+                .await
+                .unwrap();
             revoke(&pool).await.unwrap();
+            let remaining = client.query_one(
+                "SELECT COUNT(*) FROM scan_task WHERE generation_key LIKE 'revoke-batch-%' AND task_status='pending'",&[]
+            ).await.unwrap().get::<_,i64>(0);
+            assert_eq!(
+                remaining, 13,
+                "a sweep must bound its work and resume the remainder"
+            );
+            let legacy_statuses: Vec<String> = client
+                .query(
+                    "SELECT task_status FROM scan_task WHERE id=ANY($1) ORDER BY id",
+                    &[&legacy_follow_ups],
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            assert_eq!(legacy_statuses, vec!["cancelled", "pending"]);
             let cancelled: i64 = client
                 .query_one("SELECT COUNT(*) FROM domain_discovery_job WHERE scope_id=$1 AND status='cancelled'", &[&id])
                 .await
@@ -1462,6 +1540,10 @@ mod tests {
                 .map(|row| row.get(0))
                 .collect();
             assert_eq!(statuses, vec!["cancelled", "cancelled"]);
+            revoke(&pool).await.unwrap();
+            assert_eq!(client.query_one(
+                "SELECT COUNT(*) FROM scan_task WHERE generation_key LIKE 'revoke-batch-%' AND task_status='pending'",&[]
+            ).await.unwrap().get::<_,i64>(0),0);
         };
         let outcome = tokio::spawn(result).await;
         admin

@@ -94,6 +94,7 @@ nav:
       - 运行时配置: RUNTIME_CONFIGURATION.md
       - 慢检测与掉线策略: monitoring-policies.md
       - 健康监控与告警: HEALTH_ALERT.md
+      - 健康告警修复与性能验证: health-alert-performance.md
       - 统一通知渠道: NOTIFICATIONS.md
       - 渠道通知模板: NOTIFICATION_TEMPLATES.md
       - 扫描器错误与日志: SCANNER_DIAGNOSTICS.md

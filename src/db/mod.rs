@@ -9,6 +9,29 @@ use tracing::{debug, error, info};
 
 use crate::logs::write::error_diagnostics;
 
+/// Retry only transient connection failures and database-aborted transactions.
+/// Constraints, authentication and malformed SQL remain permanent failures.
+pub(crate) fn retryable_error(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if error
+            .downcast_ref::<deadpool_postgres::PoolError>()
+            .is_some_and(|error| matches!(error, deadpool_postgres::PoolError::Timeout(_)))
+        {
+            return true;
+        }
+        if let Some(error) = error.downcast_ref::<tokio_postgres::Error>() {
+            return error.is_closed()
+                || error.code().is_some_and(|code| {
+                    matches!(code.code(), "55P03" | "57014" | "40001" | "40P01")
+                });
+        }
+        match error.source() {
+            Some(source) => error = source,
+            None => return false,
+        }
+    }
+}
+
 /// Instrument only write-path leases, without logging SQL, payloads or credentials.
 pub(crate) struct WriteConnection {
     connection: deadpool_postgres::Object,

@@ -45,7 +45,7 @@ const UPDATE_OS: &str = r#"
         ctx._source.service_observed_at_ms == params.observed_at &&
         ctx._source.service == params.service && ctx._source.banner == params.banner;
     boolean importLocked = ctx._source.os != null && ctx._source.os.inference_scope == 'csv_import';
-    if (!importLocked && (matches || legacy) && (ctx._source.os == null ||
+    if (!importLocked && (matches || legacy) && (ctx._source.os == null || ctx._source.os.status == 'pending') && (ctx._source.os == null ||
         ctx._source.os.ruleset_revision == null || ctx._source.os.ruleset_revision <= params.revision)) {
         ctx._source.os = params.os;
         ctx._source.service_observation_ref = params.reference;
@@ -53,27 +53,6 @@ const UPDATE_OS: &str = r#"
 "#;
 
 impl ElasticsearchService {
-    /// Backfills old successful executions in bounded slices. A new rule
-    /// revision creates new jobs without changing immutable observations.
-    async fn enqueue_os_backfill(&self, pool: &Pool) -> Result<(), String> {
-        let mut connection = pool.get().await.map_err(|e| e.to_string())?;
-        let transaction = connection.transaction().await.map_err(|e| e.to_string())?;
-        transaction
-            .batch_execute("SET LOCAL statement_timeout='5s'; SET LOCAL lock_timeout='1500ms';")
-            .await
-            .map_err(|e| e.to_string())?;
-        transaction.execute("INSERT INTO os_detection_backfill(ruleset_revision,last_execution_id) VALUES($1,0) ON CONFLICT DO NOTHING", &[&RULESET_REVISION]).await.map_err(|e|e.to_string())?;
-        let cursor: i32 = transaction.query_one("SELECT last_execution_id FROM os_detection_backfill WHERE ruleset_revision=$1 FOR UPDATE", &[&RULESET_REVISION]).await.map_err(|e|e.to_string())?.get(0);
-        let rows = transaction.query("SELECT p.execution_id FROM scan_projection_outbox p JOIN scan_task_execution e ON e.id=p.execution_id WHERE p.execution_id>$1 AND e.execution_status='succeeded' ORDER BY p.execution_id LIMIT 100", &[&cursor]).await.map_err(|e|e.to_string())?;
-        let ids: Vec<i32> = rows.iter().map(|r| r.get(0)).collect();
-        if let Some(last) = ids.last() {
-            transaction.execute("INSERT INTO os_detection_outbox(execution_id,ruleset_revision) SELECT UNNEST($1::INTEGER[]),$2 ON CONFLICT DO NOTHING", &[&ids,&RULESET_REVISION]).await.map_err(|e|e.to_string())?;
-            transaction.execute("UPDATE os_detection_backfill SET last_execution_id=$2 WHERE ruleset_revision=$1", &[&RULESET_REVISION,last]).await.map_err(|e|e.to_string())?;
-        }
-        transaction.commit().await.map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
     async fn claim_os_job(&self, pool: &Pool) -> Result<Option<OsJob>, String> {
         let token = Uuid::new_v4();
         let connection = pool.get().await.map_err(|e| e.to_string())?;
@@ -82,7 +61,7 @@ impl ElasticsearchService {
              JOIN scan_task_execution e ON e.id = o.execution_id \
              JOIN scan_projection_outbox p ON p.execution_id=o.execution_id \
              WHERE o.ruleset_revision = $1 AND o.processed_at IS NULL \
-               AND e.execution_status = 'succeeded' AND p.processed_at IS NOT NULL AND o.available_at <= clock_timestamp() \
+               AND o.job_source = 'live' AND e.execution_status = 'succeeded' AND p.processed_at IS NOT NULL AND o.available_at <= clock_timestamp() \
                AND (o.lease_expires_at IS NULL OR o.lease_expires_at <= clock_timestamp()) \
              ORDER BY o.available_at, o.execution_id FOR UPDATE OF o SKIP LOCKED LIMIT 1) \
              UPDATE os_detection_outbox o SET claim_token = $2, attempts = attempts + 1, \
@@ -124,7 +103,6 @@ impl ElasticsearchService {
     }
 
     pub(super) async fn process_os_detection_outbox(&self, pool: &Pool) -> Result<bool, String> {
-        self.enqueue_os_backfill(pool).await?;
         let Some(job) = self.claim_os_job(pool).await? else {
             return Ok(false);
         };
@@ -415,8 +393,16 @@ mod tests {
                 INSERT INTO scan_result_batch(execution_id,upload_id,batch_index,is_final,observation_count) VALUES(1,'upload',0,true,0);
                 INSERT INTO scan_projection_outbox(execution_id) VALUES(1);").await.unwrap();
         }
-        service.enqueue_os_backfill(&pool).await.unwrap();
-        service.enqueue_os_backfill(&pool).await.unwrap();
+        assert!(!service.process_os_detection_outbox(&pool).await.unwrap());
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO os_detection_outbox(execution_id,ruleset_revision) VALUES(1,$1)",
+                &[&RULESET_REVISION],
+            )
+            .await
+            .unwrap();
         assert!(service.claim_os_job(&pool).await.unwrap().is_none());
         pool.get()
             .await
@@ -453,11 +439,11 @@ mod tests {
         );
         assert_eq!(
             connection
-                .query_one("SELECT last_execution_id FROM os_detection_backfill", &[])
+                .query_one("SELECT COUNT(*) FROM os_detection_backfill", &[])
                 .await
                 .unwrap()
-                .get::<_, i32>(0),
-            1
+                .get::<_, i64>(0),
+            0
         );
         connection
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -498,6 +484,7 @@ mod tests {
                     UPDATE scan_task SET api_client_id=77 WHERE id=1;
                     INSERT INTO scan_projection_outbox(execution_id) VALUES(1);").await.map_err(|e|e.to_string())?;
             }
+            pool.get().await.map_err(|e|e.to_string())?.execute("INSERT INTO os_detection_outbox(execution_id,ruleset_revision) VALUES(1,$1)",&[&RULESET_REVISION]).await.map_err(|e|e.to_string())?;
             let mut context={let c=pool.get().await.map_err(|e|e.to_string())?;load_scan_batch_context(&c,1).await?};
             context.is_final=false;
             let observation=json!({"observation_key":"ssh-1","endpoint_id":"endpoint","kind":"service","ip_address":"192.0.2.1","ip_network":"192.0.2.1/32","port":2222,"protocol":"tcp","service":"ssh","banner":"SSH-2.0-OpenSSH_9.6 Ubuntu-3ubuntu0.11","source":"zgrab2","data":{"schema_version":2,"evidence":[]},"observed_at":at,"tags":[]});

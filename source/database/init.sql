@@ -1807,6 +1807,7 @@ SELECT notification_transfer_legacy_mail();
 CREATE TABLE IF NOT EXISTS os_detection_outbox (
     execution_id INTEGER NOT NULL REFERENCES scan_task_execution(id) ON DELETE CASCADE,
     ruleset_revision BIGINT NOT NULL CHECK (ruleset_revision > 0),
+    job_source TEXT NOT NULL DEFAULT 'live' CHECK (job_source IN ('live','legacy')),
     attempts INTEGER NOT NULL DEFAULT 0,
     available_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     claim_token UUID,
@@ -1857,6 +1858,7 @@ ALTER TABLE report_run ADD COLUMN IF NOT EXISTS notification_context JSONB;
 CREATE TABLE IF NOT EXISTS web_detection_outbox (
     execution_id INTEGER NOT NULL REFERENCES scan_task_execution(id) ON DELETE CASCADE,
     ruleset_revision BIGINT NOT NULL CHECK (ruleset_revision > 0),
+    job_source TEXT NOT NULL DEFAULT 'live' CHECK (job_source IN ('live','legacy')),
     attempts INTEGER NOT NULL DEFAULT 0,
     available_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     claim_token UUID,
