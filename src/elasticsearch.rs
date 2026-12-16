@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 
 mod asset_domains;
+mod export_read;
+pub(crate) use export_read::ExportReadPlan;
 mod domain_assets;
 pub(crate) use domain_assets::reversed_domain;
 mod domain_discovery;
@@ -777,6 +779,27 @@ impl ElasticsearchService {
             .await?;
         self.mark_success();
         Ok(result)
+    }
+
+    pub(crate) async fn dns_task_observations_page(
+        &self,
+        task_id: &str,
+        after: Option<Value>,
+    ) -> Result<Value, String> {
+        if !self.can_read() {
+            return Err("Elasticsearch DNS read path is not ready".into());
+        }
+        let mut body = json!({"size":0,"query":{"term":{"scan.task_id":task_id}},"aggs":{"questions":{"composite":{"size":20,"sources":[{"name":{"terms":{"field":"dns.question.name"}}},{"type":{"terms":{"field":"dns.question.type"}}}]},"aggs":{"resolvers":{"terms":{"field":"resolver.id","size":1000,"missing":"system"},"aggs":{"latest":{"top_hits":{"size":1,"sort":[{"@timestamp":"desc"},{"event_id":"asc"}]}}}}}}}});
+        if let Some(after) = after {
+            body["aggs"]["questions"]["composite"]["after"] = after;
+        }
+        self.send_json_request(
+            ElasticsearchOperation::ScanQuery,
+            Method::POST,
+            &format!("{}/_search", self.inner.config.dns_observation_data_stream),
+            |request| request.json(&body),
+        )
+        .await
     }
 
     pub(crate) async fn scan_asset_exists(&self, ip: &str) -> Result<bool, String> {
@@ -2331,12 +2354,13 @@ impl ElasticsearchService {
         search_after: Option<&Value>,
         size: i64,
         track_total: bool,
+        plan: &mut ExportReadPlan,
     ) -> Result<(Vec<ElasticsearchSearchItem>, i64, Option<Value>, String), String> {
         let mut body = json!({
             "size": size,
             "track_total_hits": track_total,
             "pit": {"id": pit_id, "keep_alive": "5m"},
-            "_source": {"excludes": ["http_body", "favicon.data_base64"]},
+            "_source": {"includes": plan.source_fields},
             "query": {
                 "bool": {
                     "filter": [
@@ -2353,34 +2377,63 @@ impl ElasticsearchService {
                 .expect("export search body is an object")
                 .insert("search_after".to_owned(), after.clone());
         }
-        let result = self
-            .send_json_request(
-                ElasticsearchOperation::AssetSearch,
-                Method::POST,
-                "/_search?allow_partial_search_results=false",
-                |request| request.json(&body),
-            )
-            .await
-            .inspect_err(|message| self.mark_error(message))?;
-        validate_scan_search_response(&result)?;
-        let total = result
-            .pointer("/hits/total/value")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let hits = result
-            .pointer("/hits/hits")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "Elasticsearch 导出响应缺少 hits.hits".to_owned())?;
-        let next = hits.last().and_then(|hit| hit.get("sort")).cloned();
-        // ES 可能在每次 PIT 搜索时轮换 pit_id；后续批次与清理必须使用最新 id。
-        let refreshed_pit = result
-            .get("pit_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| pit_id.to_owned());
-        let items = parse_search_hits(hits)?;
-        self.mark_success();
-        Ok((items, total, next, refreshed_pit))
+        if plan.doc_values {
+            body["_source"] = json!(false);
+            body["stored_fields"] = json!("_none_");
+            body["docvalue_fields"] = json!(["ip", "port", "endpoint_key", {"field":"last_seen", "format":"strict_date_optional_time_nanos"}]);
+        }
+        loop {
+            let result = self
+                .send_json_request(
+                    ElasticsearchOperation::AssetSearch,
+                    Method::POST,
+                    "/_search?allow_partial_search_results=false",
+                    |request| request.json(&body),
+                )
+                .await
+                .inspect_err(|message| self.mark_error(message))?;
+            validate_scan_search_response(&result)?;
+            let total = result
+                .pointer("/hits/total/value")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let hits = result
+                .pointer("/hits/hits")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "Elasticsearch 导出响应缺少 hits.hits".to_owned())?;
+            let next = hits.last().and_then(|hit| hit.get("sort")).cloned();
+            let refreshed_pit = result
+                .get("pit_id")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| {
+                    body.pointer("/pit/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(pit_id)
+                })
+                .to_owned();
+            let items = if plan.doc_values {
+                if let Some(items) = export_read::parse_docvalue_hits(hits) {
+                    items
+                } else {
+                    // Retry precisely this page with the latest PIT and original cursor.
+                    // Once disabled, this task never retries the fast path on later pages.
+                    plan.doc_values = false;
+                    body["_source"] = json!({"includes": plan.source_fields});
+                    body["pit"]["id"] = json!(refreshed_pit);
+                    body.as_object_mut()
+                        .expect("export body is an object")
+                        .remove("stored_fields");
+                    body.as_object_mut()
+                        .expect("export body is an object")
+                        .remove("docvalue_fields");
+                    continue;
+                }
+            } else {
+                parse_search_hits(hits)?
+            };
+            self.mark_success();
+            return Ok((items, total, next, refreshed_pit));
+        }
     }
 
     pub(crate) async fn close_search_pit(&self, id: &str) {
@@ -5374,6 +5427,56 @@ mod tests {
     use crate::config::ElasticsearchConfig;
     use std::collections::BTreeSet;
     use std::time::Duration;
+
+    #[test]
+    fn export_source_projection_preserves_every_csv_column() {
+        use crate::data_export::fields::{self, FormatCtx};
+        use serde_json::{Value, json};
+        let source = json!({
+            "ip":"192.0.2.1", "port":443, "last_seen":"2026-12-16T00:00:00Z",
+            "protocol":"tcp", "service":"https", "banner":"nginx", "title":"Example",
+            "tls_mode":"implicit", "tls_version":"TLSv1.3", "tls_cipher_suite":"AES",
+            "tls_subject":"CN=example.invalid", "tls_issuer":"CA", "tls_names":["example.invalid"],
+            "tls_serial_number":"01", "tls_not_before":"2026-01-01T00:00:00Z",
+            "tls_not_after":"2027-01-01T00:00:00Z", "tls_fingerprint_sha256":"abc", "tls_self_signed":false,
+            "icon_md5":"icon", "favicon_url":"https://example.invalid/icon", "js_name":["app.js"], "js_md5":["js"],
+            "asn":"1234", "as_org":"Example Org", "isp":"Example ISP", "country_name":"China",
+            "country_code":"CN", "region_name":"Shanghai", "city_name":"Shanghai",
+            "tags":[{"id":1,"name":"prod","kind":"manual","description":null}],
+            "os":crate::os_detection::OsInference {
+                status: "identified".into(), family: Some("Linux".into()),
+                distribution: Some("Debian".into()), version: Some("12".into()),
+                observed_at: Some(1797379200000), ..Default::default()
+            },
+            "web":crate::web_detection::WebInference::pending(1797379200000),
+            "http_body":"x".repeat(256 * 1024), "service_fingerprint":{"raw":"x".repeat(64 * 1024)}
+        });
+        let ctx = FormatCtx::new("Asia/Shanghai");
+        let full = super::parse_search_hits(&[json!({"_source":source})]).unwrap();
+        for field in fields::CATALOG {
+            let keys = fields::source_fields(&[field]);
+            let projected: serde_json::Map<String, Value> = source
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(key, _)| keys.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            let items = super::parse_search_hits(&[json!({"_source":projected})]).unwrap();
+            assert_eq!(
+                (field.extract)(&full[0], &ctx),
+                (field.extract)(&items[0], &ctx),
+                "{}",
+                field.key
+            );
+        }
+        let keys = fields::source_fields(&fields::CATALOG.iter().collect::<Vec<_>>());
+        assert!(!keys.contains(&"http_body"));
+        assert!(!keys.contains(&"service_fingerprint"));
+        assert!(!keys.contains(&"favicon"));
+        let minimal = fields::source_fields(&[fields::find("ip").unwrap()]);
+        assert_eq!(minimal, vec!["ip", "last_seen", "port"]);
+    }
 
     #[test]
     fn search_sort_uses_a_stable_tie_breaker_and_rejects_unknown_fields() {

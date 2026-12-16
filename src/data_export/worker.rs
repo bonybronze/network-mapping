@@ -25,6 +25,35 @@ use super::settings::{self, Plan};
 use super::storage::{Object, Storage};
 use super::task::{self, Result, Task};
 
+/// Keep each ES response within its default window, even for larger logical batches.
+pub(super) struct ReadBatch {
+    size: u32,
+    pending: u32,
+}
+
+impl ReadBatch {
+    pub(super) fn new(size: u32) -> Self {
+        Self {
+            size: size.clamp(1, settings::MAX_BATCH_SIZE),
+            pending: 0,
+        }
+    }
+
+    pub(super) fn next_size(&self) -> u32 {
+        (self.size - self.pending).min(10_000)
+    }
+
+    pub(super) fn advance(&mut self, rows: usize, finished: bool) -> bool {
+        self.pending += rows as u32;
+        if finished || self.pending >= self.size {
+            self.pending = 0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub async fn run_worker(
     pool: Pool,
     config: DataExportConfig,
@@ -365,7 +394,13 @@ async fn run_export(
             exported += 1;
         }
     } else {
+        let mut batch = ReadBatch::new(batch_size);
+        let mut read_plan = elasticsearch
+            .prepare_export_read(fields::source_fields(fields))
+            .await;
         let mut pit_id = elasticsearch.open_search_pit().await?;
+        elasticsearch.verify_export_read(&mut read_plan).await;
+        info!(event="DataExportReadMode", task_id=%task.id, mode=read_plan.mode_name());
         let result: Result<Option<i64>> = async {
             let mut search_after: Option<serde_json::Value> = None;
             let mut total: Option<i64> = None;
@@ -374,6 +409,8 @@ async fn run_export(
                     return Ok(None);
                 }
                 let query_started = Instant::now();
+                let size = batch.next_size();
+                let previous_mode = read_plan.mode_name();
                 let (items, batch_total, next, refreshed_pit) = elasticsearch
                     .search_export_page(
                         &pit_id,
@@ -382,11 +419,15 @@ async fn run_export(
                         filter,
                         sort,
                         search_after.as_ref(),
-                        i64::from(batch_size),
+                        i64::from(size),
                         total.is_none(),
+                        &mut read_plan,
                     )
                     .await?;
                 query_ms += query_started.elapsed().as_millis() as u64;
+                if previous_mode != read_plan.mode_name() {
+                    info!(event="DataExportReadFallback", task_id=%task.id, mode=read_plan.mode_name());
+                }
                 pit_id = refreshed_pit;
                 if total.is_none() {
                     if batch_total > config.max_rows as i64 {
@@ -402,10 +443,13 @@ async fn run_export(
                     writer.write_row(item, fields, ctx).await?;
                     exported += 1;
                 }
-                task::checkpoint(pool, task.id, attempt, exported, total).await?;
-                let exhausted = items.len() < batch_size as usize || next.is_none();
+                let exhausted = items.len() < size as usize || next.is_none();
                 search_after = next;
-                if exhausted || exported >= config.max_rows as i64 {
+                let finished = exhausted || exported >= config.max_rows as i64;
+                if batch.advance(items.len(), finished) {
+                    task::checkpoint(pool, task.id, attempt, exported, total).await?;
+                }
+                if finished {
                     break;
                 }
             }
@@ -430,3 +474,38 @@ async fn run_export(
         query_ms,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ReadBatch;
+
+    #[test]
+    fn large_logical_batches_stream_bounded_pages_without_losing_rows() {
+        for size in [1, 2000, 10_000, 10_001, 25_001, 100_000] {
+            for total in [0_u32, 1, 9999, 10_000, 10_001, 100_001] {
+                let mut batch = ReadBatch::new(size);
+                let mut exported = 0;
+                let mut checkpoints = Vec::new();
+                loop {
+                    let requested = batch.next_size();
+                    assert!((1..=10_000).contains(&requested));
+                    let rows = requested.min(total - exported);
+                    exported += rows;
+                    let finished = rows < requested;
+                    if batch.advance(rows as usize, finished) {
+                        checkpoints.push(exported);
+                    }
+                    if finished {
+                        break;
+                    }
+                }
+                assert_eq!(exported, total);
+                assert_eq!(checkpoints.last(), Some(&total));
+                assert!(checkpoints.windows(2).all(|pair| pair[1] - pair[0] <= size));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod benchmarks;
