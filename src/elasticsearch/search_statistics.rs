@@ -15,6 +15,8 @@ pub(crate) enum SearchStatisticsGroup {
     Port,
     Protocol,
     Country,
+    Asn,
+    Isp,
     Tech,
 }
 
@@ -25,6 +27,8 @@ impl SearchStatisticsGroup {
             Self::Port => Field::Port,
             Self::Protocol => Field::Protocol,
             Self::Country => Field::Country,
+            Self::Asn => Field::Asn,
+            Self::Isp => Field::Isp,
             Self::Tech => Field::Technology,
         }
     }
@@ -34,6 +38,8 @@ impl SearchStatisticsGroup {
 pub(super) struct SearchStatisticsBucket {
     key: String,
     count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    isp: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -85,6 +91,12 @@ fn request_body(
 ) -> Value {
     let field = es_field(group_by.field());
     let mut groups = json!({"terms": {"field": field, "size": TOP_LIMIT, "shard_size": 100}});
+    if matches!(group_by, SearchStatisticsGroup::Asn) {
+        groups["terms"]["collect_mode"] = json!("breadth_first");
+        groups["aggs"] = json!({
+            "isp": {"terms": {"field": es_field(Field::Isp), "size": 1, "exclude": [""]}}
+        });
+    }
     let missing = match group_by.field().nested_search_path() {
         Some(path) => {
             // Report parent endpoints. The indexed tech list normally has one entry per ID.
@@ -154,7 +166,17 @@ fn parse_response(
                 .pointer(count_path)
                 .and_then(Value::as_u64)
                 .ok_or_else(invalid)?;
-            Ok(SearchStatisticsBucket { key, count })
+            let isp = if matches!(group_by, SearchStatisticsGroup::Asn) {
+                bucket
+                    .pointer("/isp/buckets/0/key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            Ok(SearchStatisticsBucket { key, count, isp })
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(SearchStatistics {
@@ -186,6 +208,12 @@ mod tests {
         assert_eq!(body["aggs"]["groups"]["terms"]["field"], "country_code");
         assert_eq!(body["aggs"]["groups"]["terms"]["size"], TOP_LIMIT);
         assert_eq!(body["aggs"]["missing"]["missing"]["field"], "country_code");
+        for field in ["asn", "isp"] {
+            let group = serde_json::from_value::<SearchStatisticsGroup>(json!(field)).unwrap();
+            let body = request_body("user", 7, json!({"match_all": {}}), group);
+            assert_eq!(body["aggs"]["groups"]["terms"]["field"], field);
+            assert_eq!(body["aggs"]["missing"]["missing"]["field"], field);
+        }
         assert!(serde_json::from_value::<SearchStatisticsGroup>(json!("banner")).is_err());
     }
 
@@ -215,6 +243,41 @@ mod tests {
         response["_shards"]["failed"] = json!(0);
         response["timed_out"] = json!(true);
         assert!(parse_response(&response, SearchStatisticsGroup::Port).is_err());
+    }
+
+    #[test]
+    fn asn_statistics_return_isp_labels_without_changing_bucket_counts() {
+        let group = SearchStatisticsGroup::Asn;
+        let body = request_body("user", 7, json!({"match_all": {}}), group);
+        let groups = &body["aggs"]["groups"];
+        assert_eq!(groups["terms"]["collect_mode"], "breadth_first");
+        assert_eq!(
+            groups["aggs"]["isp"]["terms"],
+            json!({"field": "isp", "size": 1, "exclude": [""]}),
+        );
+
+        let response = json!({
+            "timed_out": false, "_shards": {"failed": 0},
+            "hits": {"total": {"value": 8, "relation": "eq"}},
+            "aggregations": {
+                "groups": {"doc_count_error_upper_bound": 0, "buckets": [
+                    {"key": "64512", "doc_count": 5, "isp": {"buckets": [
+                        {"key": "Example ISP", "doc_count": 3}
+                    ]}},
+                    {"key": "64513", "doc_count": 2, "isp": {"buckets": []}}
+                ]},
+                "missing": {"doc_count": 1}
+            }
+        });
+        let statistics = parse_response(&response, group).unwrap();
+        assert_eq!(
+            serde_json::to_value(&statistics.buckets).unwrap(),
+            json!([
+                {"key": "64512", "count": 5, "isp": "Example ISP"},
+                {"key": "64513", "count": 2}
+            ]),
+        );
+        assert_eq!(statistics.missing_count, 1);
     }
 
     #[test]
