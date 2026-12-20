@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-pub(crate) const RULESET_REVISION: i64 = 9;
-pub(crate) const RULESET_VERSION: &str = "2026-12-06.9";
+pub(crate) const RULESET_REVISION: i64 = 10;
+pub(crate) const RULESET_VERSION: &str = "2026-12-19.10";
 const MAX_BODY: usize = 256 * 1024;
 const MAX_FEATURES: usize = 512;
 const MAX_TEXT: usize = 4096;
@@ -108,6 +108,10 @@ struct Rule {
     any: Vec<Condition>,
     #[serde(default, rename = "not")]
     exclusions: Vec<Condition>,
+    #[serde(default)]
+    cdn_provider: Option<String>,
+    #[serde(default)]
+    cdn_strength: Option<String>,
 }
 
 struct CompiledCondition {
@@ -278,6 +282,19 @@ fn compile_rules(input: &str) -> Result<Vec<CompiledRule>, String> {
             }) {
                 return Err("protocol parse failure cannot prove a negative condition".into());
             }
+            if let Some(strength) = &rule.cdn_strength
+                && !matches!(strength.as_str(), "strong" | "medium" | "weak")
+            {
+                return Err("invalid cdn_strength metadata".into());
+            }
+            if let Some(provider) = &rule.cdn_provider
+                && (provider.is_empty()
+                    || !provider
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+            {
+                return Err("invalid cdn_provider metadata".into());
+            }
             let compile = |items: &[Condition]| {
                 items
                     .iter()
@@ -300,6 +317,82 @@ static RULES: LazyLock<Vec<CompiledRule>> = LazyLock::new(|| {
     compile_rules(include_str!("web_detection/rules.json"))
         .expect("embedded Web rules must be valid")
 });
+
+static CDN_RULE_META: LazyLock<BTreeMap<&'static str, (&'static str, &'static str, &'static str)>> =
+    LazyLock::new(|| {
+        RULES
+            .iter()
+            .filter_map(|compiled| {
+                let provider = compiled.rule.cdn_provider.as_deref()?;
+                let strength = compiled.rule.cdn_strength.as_deref().unwrap_or("medium");
+                Some((
+                    compiled.rule.id.as_str(),
+                    (provider, compiled.rule.category.as_str(), strength),
+                ))
+            })
+            .collect()
+    });
+
+/// Return `(provider, category, strength)` metadata for CDN/WAF web detection rules.
+pub(crate) fn cdn_rule_metadata(
+    rule_id: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    CDN_RULE_META.get(rule_id).copied()
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CdnMarkerRuleView {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub category: String,
+    pub strength: String,
+    pub conditions: Vec<String>,
+}
+
+fn format_web_condition(c: &Condition) -> String {
+    if c.field.is_empty() {
+        format!("{}: {}", c.source, c.pattern)
+    } else if c.source == "header_name" {
+        format!("header_name: {}", c.field)
+    } else {
+        format!("{}[{}]: {}", c.source, c.field, c.pattern)
+    }
+}
+
+/// List all built-in web detection rules tagged with `cdn_provider` for rule inspection UI.
+pub(crate) fn cdn_marker_rules() -> Vec<CdnMarkerRuleView> {
+    RULES
+        .iter()
+        .filter_map(|compiled| {
+            let provider = compiled.rule.cdn_provider.as_deref()?;
+            let strength = compiled
+                .rule
+                .cdn_strength
+                .as_deref()
+                .unwrap_or("medium")
+                .to_owned();
+            let mut conditions = Vec::new();
+            if let Some(primary) = &compiled.primary {
+                conditions.push(format_web_condition(&primary.condition));
+            }
+            for c in &compiled.all {
+                conditions.push(format!("ALL {}", format_web_condition(&c.condition)));
+            }
+            for c in &compiled.any {
+                conditions.push(format_web_condition(&c.condition));
+            }
+            Some(CdnMarkerRuleView {
+                id: compiled.rule.id.clone(),
+                name: compiled.rule.name.clone(),
+                provider: provider.to_owned(),
+                category: compiled.rule.category.clone(),
+                strength,
+                conditions,
+            })
+        })
+        .collect()
+}
 
 struct Hit {
     path: String,

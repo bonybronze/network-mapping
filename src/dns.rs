@@ -34,6 +34,8 @@ pub struct DnsObservation {
     #[serde(default)]
     pub resolver_port: Option<u16>,
     pub resolver_transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_subnet: Option<String>,
     pub latency_ms: Option<u32>,
 }
 
@@ -291,6 +293,20 @@ impl DnsObservation {
         {
             return Err("unsupported DNS resolver transport".to_owned());
         }
+        self.client_subnet = match self
+            .client_subnet
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw) => {
+                let net: ipnet::IpNet = raw
+                    .parse()
+                    .map_err(|_| format!("invalid DNS client_subnet CIDR: {raw}"))?;
+                Some(net.trunc().to_string())
+            }
+            None => None,
+        };
         for answer in self
             .answers
             .iter_mut()
@@ -563,6 +579,7 @@ mod tests {
             resolver_label: Some("Resolver A".into()),
             resolver_port: Some(53),
             resolver_transport: Some("UDP".into()),
+            client_subnet: None,
             latency_ms: Some(23),
         }
         .normalize()
@@ -603,6 +620,65 @@ mod tests {
         assert!(canonical_scan_domain(&oversized_name).is_err());
         assert!(canonical_scan_domain(&format!("{}.example", "a".repeat(64))).is_err());
         assert!(canonical_scan_domain("a.example..").is_err());
+        for bad in [
+            "",
+            "   ",
+            "\0.example",
+            "a b.example",
+            "中文.example",
+            "*.example.com",
+        ] {
+            assert!(
+                canonical_scan_domain(bad).is_err(),
+                "expected {bad:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn client_subnet_normalizes_empty_and_rejects_invalid_values() {
+        let base = DnsObservation {
+            observed_at: 1_700_000_000_000,
+            question: DnsQuestion {
+                name: "cdn.example.com".into(),
+                record_type: "A".into(),
+                class: "IN".into(),
+            },
+            response_code: "NOERROR".into(),
+            authoritative: false,
+            truncated: false,
+            dnssec_authenticated: false,
+            answers: vec![],
+            authority: vec![],
+            additional: vec![],
+            resolver_ip: Some("8.8.8.8".into()),
+            resolver_id: Some("google".into()),
+            resolver_label: Some("Google".into()),
+            resolver_port: Some(53),
+            resolver_transport: Some("udp".into()),
+            client_subnet: Some("   ".into()),
+            latency_ms: Some(10),
+        };
+        assert_eq!(base.clone().normalize().unwrap().client_subnet, None);
+
+        let mut valid = base.clone();
+        valid.client_subnet = Some("114.114.114.55/24".into());
+        assert_eq!(
+            valid.normalize().unwrap().client_subnet.as_deref(),
+            Some("114.114.114.0/24")
+        );
+
+        for invalid in [
+            "not-a-cidr",
+            "999.1.1.1/24",
+            "1.1.1.1/99",
+            "1.1.1.0/24;drop",
+            "中文/24",
+        ] {
+            let mut bad = base.clone();
+            bad.client_subnet = Some(invalid.into());
+            assert!(bad.normalize().is_err(), "expected {invalid:?} to fail");
+        }
     }
 
     #[test]

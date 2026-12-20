@@ -320,8 +320,12 @@ struct SearchSource {
     js_name: Vec<String>,
     #[serde(default)]
     js_md5: Vec<String>,
+    #[serde(default)]
     os: Option<crate::os_detection::OsInference>,
+    #[serde(default)]
     web: Option<crate::web_detection::WebInference>,
+    #[serde(default)]
+    cdn: Option<crate::cdn::CdnInference>,
     #[serde(default)]
     products: Option<Vec<crate::service_products::Product>>,
     product_identification: Option<crate::service_products::Identification>,
@@ -364,6 +368,7 @@ pub(crate) struct ElasticsearchSearchItem {
     pub(crate) js_md5s: Vec<String>,
     pub(crate) os: Option<crate::os_detection::OsInference>,
     pub(crate) web: Option<crate::web_detection::WebInference>,
+    pub(crate) cdn: Option<crate::cdn::CdnInference>,
     pub(crate) products: Vec<crate::service_products::Product>,
     pub(crate) product_identification: Option<crate::service_products::Identification>,
     pub(crate) scanner_name: Option<String>,
@@ -416,6 +421,7 @@ impl ElasticsearchSearchItem {
             js_md5s: Vec::new(),
             os: None,
             web: None,
+            cdn: None,
             products: Vec::new(),
             product_identification: None,
             scanner_name: None,
@@ -1038,6 +1044,53 @@ impl ElasticsearchService {
         });
     }
 
+    pub(crate) fn current_endpoint_index_name(&self) -> String {
+        self.inner.config.current_endpoint_index.clone()
+    }
+
+    pub(crate) fn dns_observation_data_stream_name(&self) -> String {
+        self.inner.config.dns_observation_data_stream.clone()
+    }
+
+    pub(crate) async fn raw_search(&self, index: &str, body: &Value) -> Result<Value, String> {
+        self.send_json_request(
+            ElasticsearchOperation::AssetSearch,
+            Method::POST,
+            &format!("{index}/_search"),
+            |request| request.json(body),
+        )
+        .await
+    }
+
+    pub(crate) async fn cdn_rebuild_search(
+        &self,
+        index: &str,
+        body: &Value,
+    ) -> Result<Value, String> {
+        let result = self
+            .send_json_request(
+                ElasticsearchOperation::AssetSearch,
+                Method::POST,
+                &format!("/{index}/_search?allow_partial_search_results=false"),
+                |request| request.json(body),
+            )
+            .await?;
+        validate_scan_search_response(&result)?;
+        Ok(result)
+    }
+
+    pub(crate) async fn raw_bulk(&self, body: &str) -> Result<Value, String> {
+        self.send_bulk_with_retry(
+            &format!(
+                "/_bulk?wait_for_active_shards={}",
+                self.inner.config.write_wait_for_active_shards
+            ),
+            body,
+            false,
+        )
+        .await
+    }
+
     async fn send_bulk_with_retry(
         &self,
         path: &str,
@@ -1116,6 +1169,11 @@ impl ElasticsearchService {
             }
             Err(_) => Some("bulk_request"),
         };
+        let item_error = result
+            .as_ref()
+            .ok()
+            .filter(|_| failure_kind == Some("bulk_items"))
+            .and_then(|value| first_bulk_item_error(value, create_conflict_is_success));
         info!(event = "ElasticsearchBulkCompleted", trace_id = %trace_id,
             duration_ms = started.elapsed().as_millis() as u64,
             queue_wait_ms = if timing.acquired { timing.queue_wait_ms } else { started.elapsed().as_millis() as u64 },
@@ -1123,6 +1181,7 @@ impl ElasticsearchService {
             attempts = timing.attempts, request_bytes = body.len(),
             operations,
             es_took_ms = result.as_ref().ok().and_then(|value| value.get("took")).and_then(serde_json::Value::as_i64),
+            item_error = item_error.as_deref(),
             success = failure_kind.is_none());
         self.observe_elasticsearch(
             ElasticsearchOperation::BulkWrite,
@@ -1364,7 +1423,18 @@ impl ElasticsearchService {
             ElasticsearchOperation::IndexAdmin,
             Method::PUT,
             &format!("{}/_mapping", self.inner.config.dns_observation_data_stream),
-            |request| request.json(&json!({"properties": {"resolver": dns_resolver_mapping()}})),
+            |request| {
+                request.json(&json!({
+                    "properties": {
+                        "resolver": dns_resolver_mapping(),
+                        "dns": {
+                            "properties": {
+                                "client_subnet": {"type": "keyword"}
+                            }
+                        }
+                    }
+                }))
+            },
         )
         .await?;
         self.ensure_named_index(
@@ -1713,6 +1783,7 @@ impl ElasticsearchService {
                     "authoritative": observation.authoritative,
                     "truncated": observation.truncated,
                     "dnssec_authenticated": observation.dnssec_authenticated,
+                    "client_subnet": observation.client_subnet,
                     "answers": observation.answers,
                     "authority": observation.authority,
                     "additional": observation.additional
@@ -3469,6 +3540,7 @@ fn parse_search_hits(hits: &[Value]) -> Result<Vec<ElasticsearchSearchItem>, Str
                 source.last_seen.timestamp_millis(),
                 Utc::now().timestamp_millis(),
             ),
+            cdn: source.cdn,
             products,
             product_identification: product_identification.map(|mut value| {
                 value.stale =
@@ -3993,9 +4065,56 @@ fn bulk_response_is_retryable(result: &Value, create_conflict_is_success: bool) 
         if !is_retryable_bulk_status(status) {
             return false;
         }
+        // A 429 cluster_block_exception (e.g. flood-stage disk watermark read-only block)
+        // is deterministic until the block is cleared and should not burn retry backoff.
+        if status == StatusCode::TOO_MANY_REQUESTS
+            && action.pointer("/error/type").and_then(Value::as_str)
+                == Some("cluster_block_exception")
+        {
+            return false;
+        }
         saw_retryable = true;
     }
     saw_retryable
+}
+
+fn first_bulk_item_error(result: &Value, create_conflict_is_success: bool) -> Option<String> {
+    for action in result
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(|item| item.values())
+    {
+        let status = action.get("status").and_then(Value::as_u64);
+        if status.is_some_and(|s| s < 300 || (create_conflict_is_success && s == 409)) {
+            continue;
+        }
+        let err_type = action
+            .pointer("/error/type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let reason = action
+            .pointer("/error/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut msg = format!(
+            "status={} type={} reason={}",
+            status.map_or_else(|| "none".to_owned(), |s| s.to_string()),
+            err_type,
+            reason
+        );
+        if msg.len() > 256 {
+            let mut end = 256;
+            while end > 0 && !msg.is_char_boundary(end) {
+                end -= 1;
+            }
+            msg.truncate(end);
+        }
+        return Some(msg);
+    }
+    None
 }
 
 fn bulk_retry_delay(initial_ms: u64, attempt: u32) -> Duration {
@@ -4344,6 +4463,7 @@ fn scan_observation_template(prefix: &str, replicas: u32) -> Value {
                     "tags": {"type": "object", "properties": scan_observation_tag_mapping_properties()},
                     "os": crate::os_detection::mapping(),
                     "web": crate::web_detection::mapping(),
+                    "cdn": crate::cdn::mapping(),
                     "c2_fingerprint": {"type": "object", "enabled": false},
                     "import_policy": {"type": "keyword"}
                 }
@@ -4370,6 +4490,7 @@ fn scan_observation_compatibility_mapping() -> Value {
         "tags": {"properties": scan_observation_tag_mapping_properties()},
         "os": crate::os_detection::mapping(),
         "web": crate::web_detection::mapping(),
+        "cdn": crate::cdn::mapping(),
         "c2_fingerprint": {"type": "object", "enabled": false},
         "import_policy": {"type": "keyword"}
     }})
@@ -4418,6 +4539,7 @@ fn dns_observation_template(data_stream: &str, replicas: u32, retention_days: u1
                         }},
                         "response_code": {"type": "keyword"}, "authoritative": {"type": "boolean"},
                         "truncated": {"type": "boolean"}, "dnssec_authenticated": {"type": "boolean"},
+                        "client_subnet": {"type": "keyword"},
                         "answers": {"type": "object", "properties": {
                             "type": {"type": "keyword"}, "value": {"type": "keyword", "ignore_above": 4096},
                             "ttl": {"type": "integer"}, "priority": {"type": "integer"},
@@ -4683,6 +4805,7 @@ fn scan_endpoint_index_definition(replicas: u32) -> Value {
                 "service_observation_ref": {"type": "object", "enabled": false},
                 "os": crate::os_detection::mapping(),
             "web": crate::web_detection::mapping(),
+                "cdn": crate::cdn::mapping(),
                 "c2_fingerprint": service_fingerprint_mapping(),
             "products": crate::service_products::mapping(),
             "product_identification": {"type":"object", "enabled":false},
@@ -4693,6 +4816,7 @@ fn scan_endpoint_index_definition(replicas: u32) -> Value {
                 "import_policy": {"type": "keyword"},
                 "asn": {"type": "keyword", "normalizer": "lowercase_normalizer"},
                 "asn_number": {"type": "long"},
+                "cdn_input_keys": {"type": "keyword", "ignore_above": 512},
                 "isp": {"type": "wildcard"},
                 "as_org": {"type": "wildcard"},
                 "country_code": {"type": "keyword", "normalizer": "lowercase_normalizer"},
@@ -4794,7 +4918,11 @@ fn endpoint_projection_document(
         .expect("observed_at was validated")
         .to_rfc3339();
     let asn = observation.get("asn").cloned().unwrap_or(Value::Null);
-    let asn_number = asn.as_str().and_then(parse_asn);
+    let asn_number = asn
+        .as_str()
+        .and_then(crate::cdn::parse_asn_number)
+        .map(i64::from)
+        .or_else(|| asn.as_str().and_then(parse_asn));
     let tags = observation
         .get("tags")
         .and_then(Value::as_array)
@@ -4841,6 +4969,45 @@ fn endpoint_projection_document(
     } else {
         (None, Value::Null)
     };
+    let web_value = observation
+        .get("web")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .unwrap_or_else(|| {
+            if is_service {
+                json!(crate::web_detection::WebInference::pending(observed_at_ms))
+            } else {
+                Value::Null
+            }
+        });
+    let web_parsed: Option<crate::web_detection::WebInference> =
+        serde_json::from_value(web_value.clone()).ok();
+    let tls_names: Vec<String> = observation
+        .get("tls_names")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let http_headers = crate::cdn::extract_http_headers(observation.get("data"));
+    let tls_default_cert = crate::cdn::extract_tls_default_cert(observation.get("data"));
+    let cdn_inference = crate::cdn::infer_endpoint(
+        &crate::cdn::EndpointInput {
+            ip: ip.as_str().and_then(|s| s.parse().ok()),
+            asn: asn.as_str(),
+            tls_names: &tls_names,
+            tls_issuer: observation.get("tls_issuer").and_then(Value::as_str),
+            tls_default_cert,
+            http_headers: &http_headers,
+            web: web_parsed.as_ref(),
+            ip_reverse_hint: None,
+            evaluated_at: observed_at_ms,
+        },
+        &crate::cdn::active_matcher(),
+    );
     json!({
         "scope_type": "execution",
         "scope_id": 0,
@@ -4885,7 +5052,9 @@ fn endpoint_projection_document(
         "service_observed_at_ms": if is_service { json!(observed_at_ms) } else { Value::Null },
         "service_observation_ref": if is_service { service_observation_reference(context, observation, observed_at_ms) } else { Value::Null },
         "os": observation.get("os").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| if is_service { json!(crate::os_detection::OsInference::pending(observed_at_ms)) } else { Value::Null }),
-        "web": observation.get("web").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| if is_service { json!(crate::web_detection::WebInference::pending(observed_at_ms)) } else { Value::Null }),
+        "web": web_value,
+        "cdn": cdn_inference,
+        "cdn_input_keys": crate::cdn::endpoint_input_keys(&http_headers, tls_default_cert),
         "products": product_detection.as_ref().map(|value| &value.products).cloned().unwrap_or_default(),
         "product_identification": product_detection.as_ref().map(|value| &value.product_identification),
         "product_rules_stamp":product_detection.as_ref().and_then(|p|p.product_identification.ruleset_sha256.as_ref().map(|sha|format!("{}:{}:{}",p.product_identification.evaluator_revision,p.product_identification.ruleset_revision,sha))),
@@ -5062,6 +5231,7 @@ fn append_projection_update(
             def serviceObserved = ctx._source.service_observed_at_ms;
             def os = ctx._source.os;
             def web = ctx._source.web;
+            def cdn = ctx._source.cdn;
             def products = ctx._source.products;
             def productIdentification = ctx._source.product_identification;
             def incomingProductIdentification = params.doc.product_identification;
@@ -5081,6 +5251,7 @@ fn append_projection_update(
                 }
             } else {
                 ctx._source.putAll(params.doc);
+                ctx._source.cdn_input_keys = params.doc.cdn_input_keys;
                 if (!preferLocalService || (firstSeenMs != null && firstSeenMs < params.doc.first_seen_ms)) {
                     ctx._source.first_seen = firstSeen;
                     ctx._source.first_seen_ms = firstSeenMs;
@@ -5106,6 +5277,7 @@ fn append_projection_update(
                     ctx._source.service_observation_ref = serviceReference;
                     ctx._source.os = os;
                     ctx._source.web = web;
+                    ctx._source.cdn = cdn;
                 }
             }
             if (replaceService) {
@@ -5130,6 +5302,7 @@ fn append_projection_update(
                 boolean sameEvidence = serviceReference != null && params.doc.service_observation_ref != null && serviceReference.id == params.doc.service_observation_ref.id;
                 ctx._source.os = sameEvidence && os != null && os.status != 'pending' && (params.doc.os == null || params.doc.os.status == 'pending' || os.ruleset_revision >= params.doc.os.ruleset_revision) ? os : params.doc.os;
                 ctx._source.web = sameEvidence && web != null && web.status != 'pending' && (params.doc.web == null || params.doc.web.status == 'pending' || web.ruleset_revision >= params.doc.web.ruleset_revision) ? web : params.doc.web;
+                ctx._source.cdn = sameEvidence && cdn != null && params.doc.cdn != null && cdn.range_revision != null && params.doc.cdn.range_revision != null && cdn.rule_revision != null && params.doc.cdn.rule_revision != null && cdn.web_ruleset_revision != null && params.doc.cdn.web_ruleset_revision != null && cdn.range_revision >= params.doc.cdn.range_revision && cdn.rule_revision >= params.doc.cdn.rule_revision && cdn.web_ruleset_revision >= params.doc.cdn.web_ruleset_revision ? cdn : params.doc.cdn;
                 if (preferLocalService) { mergeFederationWeb(ctx._source, web, params.max_technologies); }
             }
             // Replaying the same evidence with a newer evaluator/ruleset is
@@ -5196,6 +5369,8 @@ fn index_mapping_update() -> Value {
             "service_observation_ref": {"type":"object", "enabled":false},
             "os": crate::os_detection::mapping(),
             "web": crate::web_detection::mapping(),
+            "cdn": crate::cdn::mapping(),
+            "asn_number": {"type": "long"},
             "c2_fingerprint": service_fingerprint_mapping(),
             "products": crate::service_products::mapping(),
             "product_identification": {"type":"object", "enabled":false},
@@ -5217,6 +5392,7 @@ fn index_mapping_update() -> Value {
             "tls_not_after": {"type": "date"},
             "tls_fingerprint_sha256": {"type": "keyword", "normalizer": "lowercase_normalizer", "ignore_above": 128},
             "tls_self_signed": {"type": "boolean"},
+            "cdn_input_keys": {"type": "keyword", "ignore_above": 512},
             "tags": {"properties": tag_mapping_properties()}
         }
     });
@@ -5782,6 +5958,23 @@ mod tests {
         });
         assert!(!bulk_response_is_retryable(&existing, true));
         assert!(!bulk_response_is_retryable(&existing, false));
+
+        let disk_block = serde_json::json!({
+            "errors": true,
+            "items": [{
+                "update": {
+                    "status": 429,
+                    "error": {
+                        "type": "cluster_block_exception",
+                        "reason": "disk usage exceeded flood-stage watermark"
+                    }
+                }
+            }]
+        });
+        assert!(!bulk_response_is_retryable(&disk_block, false));
+        let summary = super::first_bulk_item_error(&disk_block, false).expect("item error");
+        assert!(summary.contains("429"));
+        assert!(summary.contains("cluster_block_exception"));
     }
 
     #[test]

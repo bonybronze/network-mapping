@@ -584,6 +584,8 @@ async fn skip_resolutions(
             addresses: Vec::new(),
             cname: None,
             authorized: false,
+            cdn: None,
+            cdn_fronting: "none".to_owned(),
         })
         .collect();
     let next =
@@ -720,7 +722,30 @@ async fn refill_ports(
                 domains.push(domain.clone());
             }
             let targets: Vec<String> = targets.into_iter().take(batch).collect();
-            let port = if scope.config.ports.is_empty() {
+            let parsed_targets: Vec<std::net::IpAddr> =
+                targets.iter().filter_map(|s| s.parse().ok()).collect();
+            let cdn_settings = crate::cdn::settings::read(pool).await;
+            let cdn_matcher = crate::cdn::active_matcher();
+            let cdn_decision = crate::cdn::policy::apply_ip_policy(
+                &parsed_targets,
+                cdn_settings.scan_policy.domain_scope,
+                &cdn_matcher,
+            );
+            let effective_targets: Vec<String> = match cdn_settings.scan_policy.domain_scope {
+                crate::cdn::settings::ScanPolicyMode::Full => targets.clone(),
+                crate::cdn::settings::ScanPolicyMode::Skip => cdn_decision
+                    .normal_ips
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                crate::cdn::settings::ScanPolicyMode::WebPorts => targets.clone(),
+            };
+            if effective_targets.is_empty() {
+                tx.rollback().await?;
+                defer_ports(es, scope, family, &domains).await?;
+                continue;
+            }
+            let base_port = if scope.config.ports.is_empty() {
                 common_ports
                     .clone()
                     .filter(|ports| !ports.is_empty())
@@ -728,9 +753,23 @@ async fn refill_ports(
             } else {
                 scope.config.ports.clone()
             };
+            let port = if cdn_settings.scan_policy.domain_scope
+                == crate::cdn::settings::ScanPolicyMode::WebPorts
+                && cdn_decision.normal_ips.is_empty()
+                && cdn_decision.downgraded_count > 0
+            {
+                if !cdn_decision.cloudflare_ips.is_empty() {
+                    crate::cdn::policy::CLOUDFLARE_WEB_PORTS.to_owned()
+                } else {
+                    crate::cdn::policy::CDN_WEB_PORTS.to_owned()
+                }
+            } else {
+                base_port
+            };
             let task_id = Uuid::now_v7().to_string();
             let mut meta = metadata(scope, "port");
             meta["domain_scope"]["domains"] = json!(domains.len());
+            meta["cdn_policy_applied"] = cdn_decision.applied_summary();
             let id: i32 = tx
                 .query_one(
                     "INSERT INTO scan_task (
@@ -742,7 +781,7 @@ async fn refill_ports(
                     &[
                         &scope.owner_id,
                         &task_id,
-                        &targets,
+                        &effective_targets,
                         &port,
                         &PORT_PROFILE,
                         &plan,
@@ -827,13 +866,31 @@ pub(crate) fn resolutions(
             _ => {}
         }
     }
+    let matcher = crate::cdn::active_matcher();
+    let now_ms = Utc::now().timestamp_millis();
     by_domain
         .into_iter()
-        .map(|(domain, (addresses, cname))| DnsResolution {
-            domain: domain.to_owned(),
-            authorized: addresses.iter().any(|ip| config.ip_authorized(*ip)),
-            addresses: addresses.into_iter().collect(),
-            cname,
+        .map(|(domain, (addresses, cname))| {
+            let addrs: Vec<std::net::IpAddr> = addresses.into_iter().collect();
+            let cname_chain: Vec<String> = cname.iter().cloned().collect();
+            let (cdn, fronting) = crate::cdn::infer_domain(
+                domain,
+                &cname_chain,
+                &addrs,
+                &std::collections::BTreeMap::new(),
+                &matcher,
+                now_ms,
+            );
+            DnsResolution {
+                domain: domain.to_owned(),
+                authorized: addrs.iter().any(|ip| {
+                    config.ip_authorized(*ip) && !matcher.is_dedicated_non_self_operated_cdn_ip(*ip)
+                }),
+                addresses: addrs,
+                cname,
+                cdn: Some(cdn),
+                cdn_fronting: fronting.as_str().to_owned(),
+            }
         })
         .collect()
 }
@@ -846,7 +903,8 @@ async fn reconcile(pool: &Pool, es: &ElasticsearchService) -> Result<(), Error> 
                     t.task_status, t.task_create_time, t.address_family, s.config, s.owner_id
              FROM domain_scope_task st JOIN scan_task t ON t.id = st.task_id
              JOIN domain_scope s ON s.id = st.scope_id
-             WHERE st.reconciled_at IS NULL AND t.task_status NOT IN ('pending','running')
+             WHERE st.reconciled_at IS NULL AND st.stage IN ('enum','dns','port')
+               AND t.task_status NOT IN ('pending','running')
              ORDER BY st.created_at LIMIT $1",
             &[&RECONCILE_PER_TICK],
         )

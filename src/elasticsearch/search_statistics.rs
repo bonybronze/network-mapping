@@ -18,6 +18,7 @@ pub(crate) enum SearchStatisticsGroup {
     Asn,
     Isp,
     Tech,
+    CdnProvider,
 }
 
 impl SearchStatisticsGroup {
@@ -30,6 +31,7 @@ impl SearchStatisticsGroup {
             Self::Asn => Field::Asn,
             Self::Isp => Field::Isp,
             Self::Tech => Field::Technology,
+            Self::CdnProvider => Field::CdnProvider,
         }
     }
 }
@@ -208,6 +210,18 @@ mod tests {
         assert_eq!(body["aggs"]["groups"]["terms"]["field"], "country_code");
         assert_eq!(body["aggs"]["groups"]["terms"]["size"], TOP_LIMIT);
         assert_eq!(body["aggs"]["missing"]["missing"]["field"], "country_code");
+        let asn = serde_json::from_value::<SearchStatisticsGroup>(json!("asn")).unwrap();
+        let body = request_body("user", 7, json!({"term": {"cdn.is_cdn": true}}), asn);
+        assert_eq!(
+            body["query"]["bool"]["filter"][2],
+            json!({"term": {"cdn.is_cdn": true}})
+        );
+        assert_eq!(body["aggs"]["groups"]["terms"]["field"], "asn");
+        assert_eq!(body["aggs"]["missing"]["missing"]["field"], "asn");
+        assert_eq!(
+            body["aggs"]["groups"]["aggs"]["isp"]["terms"]["field"],
+            "isp"
+        );
         for field in ["asn", "isp"] {
             let group = serde_json::from_value::<SearchStatisticsGroup>(json!(field)).unwrap();
             let body = request_body("user", 7, json!({"match_all": {}}), group);
@@ -243,6 +257,106 @@ mod tests {
         response["_shards"]["failed"] = json!(0);
         response["timed_out"] = json!(true);
         assert!(parse_response(&response, SearchStatisticsGroup::Port).is_err());
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires a disposable SEARCH_STATISTICS_TEST_ES_URL"]
+    async fn cdn_asn_statistics_keep_the_filter_scope_and_isp_label() {
+        use crate::admin::UserBaseI;
+        use crate::config::ElasticsearchConfig;
+        use actix_web::{App, HttpMessage, http::StatusCode, test as actix_test, web};
+        use std::fmt::Write;
+        use uuid::Uuid;
+
+        let url = std::env::var("SEARCH_STATISTICS_TEST_ES_URL").unwrap();
+        let index = format!("search-stats-test-{}", Uuid::new_v4().simple());
+        let es = ElasticsearchService::new(ElasticsearchConfig {
+            url: url.clone(),
+            current_endpoint_index: index.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        es.ensure_named_index(
+            &index,
+            &crate::elasticsearch::scan_endpoint_index_definition(0),
+        )
+        .await
+        .unwrap();
+        let mut bulk = String::new();
+        for (id, (scope, cdn, asn, isp)) in [
+            (7, true, Some("64512"), Some("Example ISP")),
+            (7, true, Some("64512"), Some("")),
+            (7, true, Some("64513"), None),
+            (7, true, None, None),
+            (7, false, Some("64512"), Some("Excluded ISP")),
+            (8, true, Some("64512"), Some("Private ISP")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            writeln!(
+                &mut bulk,
+                "{}",
+                json!({"index": {"_index": index, "_id": id.to_string()}})
+            )
+            .unwrap();
+            writeln!(
+                &mut bulk,
+                "{}",
+                json!({
+                    "scope_type": "user", "scope_id": scope, "cdn": {"is_cdn": cdn},
+                    "asn": asn, "isp": isp
+                })
+            )
+            .unwrap();
+        }
+        let indexed = es.raw_bulk(&bulk).await.unwrap();
+        assert_eq!(indexed["errors"], false, "{indexed}");
+        let http = reqwest::Client::new();
+        http.post(format!("{url}/{index}/_refresh"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        es.open_api_test_ready();
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(web::Data::new(es))
+                .service(crate::handlers::search::search_statistics),
+        )
+        .await;
+        let request = actix_test::TestRequest::post()
+            .uri("/api/search/statistics")
+            .set_json(json!({"query": "cdn.is_cdn = true", "group_by": "asn"}))
+            .to_request();
+        request.extensions_mut().insert(UserBaseI {
+            id: 7,
+            username: "fixture".to_owned(),
+            role: 2,
+            email: None,
+            limit_login: false,
+            enable_2fa: false,
+        });
+        let response = actix_test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = actix_test::read_body_json(response).await;
+        assert_eq!(body["group_by"], "asn");
+        assert_eq!(body["data"]["total"], 4);
+        assert_eq!(body["data"]["missing_count"], 1);
+        assert_eq!(
+            body["data"]["buckets"],
+            json!([
+                {"key": "64512", "count": 2, "isp": "Example ISP"},
+                {"key": "64513", "count": 1}
+            ])
+        );
+        http.delete(format!("{url}/{index}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
     }
 
     #[test]

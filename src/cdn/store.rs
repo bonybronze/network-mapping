@@ -1,0 +1,1352 @@
+//! PostgreSQL persistence for CDN providers, datasets, custom rules, and rebuild jobs.
+use super::install_matcher;
+use super::matcher::{CdnMatcher, RebuildSelector, builtin_providers, builtin_rules};
+use super::model::{CdnKind, CdnSignal, EvidenceStrength, ProviderDef, RuleDef};
+use chrono::{DateTime, Utc};
+use deadpool_postgres::{GenericClient, Pool, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct DatasetSummary {
+    pub id: i64,
+    pub source: String,
+    pub status: String,
+    pub sha256: String,
+    pub entry_count: i32,
+    pub diff_summary: Value,
+    pub fetched_at: DateTime<Utc>,
+    pub activated_at: Option<DateTime<Utc>>,
+    pub activated_by: Option<i32>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct UnifiedRuleView {
+    pub id: String,
+    pub custom_id: Option<i64>,
+    pub provider_id: String,
+    pub kind: String,
+    pub signal: String,
+    pub strength: String,
+    pub dedicated: bool,
+    pub values: Vec<String>,
+    pub value_count: usize,
+    pub source: String,
+    pub override_rule_id: Option<String>,
+    pub enabled: bool,
+    pub disabled_by_override: bool,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CustomRuleRecord {
+    pub id: i64,
+    pub provider_id: String,
+    pub signal: String,
+    pub strength: String,
+    pub dedicated: bool,
+    pub value: String,
+    pub override_rule_id: Option<String>,
+    pub enabled: bool,
+    pub note: Option<String>,
+    pub created_by: Option<i32>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct CustomRuleInput {
+    pub provider_id: String,
+    pub signal: String,
+    pub strength: String,
+    #[serde(default)]
+    pub dedicated: bool,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub override_rule_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CustomRuleBatch {
+    #[serde(flatten)]
+    pub rule: CustomRuleInput,
+    pub values: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CustomRuleBatchResult {
+    pub created: Vec<CustomRuleRecord>,
+    pub failed: Vec<RuleBatchFailure>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RuleBatchFailure {
+    value: String,
+    message: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ProviderInput {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub self_operated: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ProviderUpdateInput {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub self_operated: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn validate_provider_id(raw: &str) -> Result<String, String> {
+    let id = raw.trim().to_ascii_lowercase();
+    if id.len() < 2 || id.len() > 64 {
+        return Err("厂商 ID 长度需在 2-64 字符之间".into());
+    }
+    let mut chars = id.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let rest_ok =
+        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if !first_ok || !rest_ok {
+        return Err("厂商 ID 仅支持小写字母、数字、下划线和连字符，且须以字母或数字开头".into());
+    }
+    Ok(id)
+}
+
+fn validate_provider_fields(name: &str, kind: &str) -> Result<(String, CdnKind), String> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() || trimmed_name.len() > 128 {
+        return Err("厂商名称不能为空且不超过 128 字符".into());
+    }
+    let parsed_kind = CdnKind::parse(kind).ok_or_else(|| format!("无效的厂商类型: {kind}"))?;
+    Ok((trimmed_name.to_owned(), parsed_kind))
+}
+
+impl CustomRuleInput {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.provider_id.trim().is_empty() || self.provider_id.len() > 64 {
+            return Err("provider_id 无效".into());
+        }
+        let signal = CdnSignal::parse(&self.signal)
+            .ok_or_else(|| format!("不支持的 signal: {}", self.signal))?;
+        if !matches!(
+            signal,
+            CdnSignal::IpRange
+                | CdnSignal::Asn
+                | CdnSignal::CnameSuffix
+                | CdnSignal::Header
+                | CdnSignal::TlsName
+                | CdnSignal::TlsIssuer
+                | CdnSignal::PortProfile
+        ) {
+            return Err("自定义规则不支持该 signal".into());
+        }
+        EvidenceStrength::parse(&self.strength)
+            .ok_or_else(|| format!("无效的 strength: {}", self.strength))?;
+        let value = self.value.trim();
+        let is_disable_only = self
+            .override_rule_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && value.is_empty();
+        if !is_disable_only {
+            if value.is_empty() || value.len() > 512 {
+                return Err("value 不能为空且不超过 512 字符".into());
+            }
+            match signal {
+                CdnSignal::IpRange => {
+                    value
+                        .parse::<ipnet::IpNet>()
+                        .map_err(|_| format!("无效 CIDR: {value}"))?;
+                }
+                CdnSignal::Asn => {
+                    super::matcher::parse_asn_number(value)
+                        .ok_or_else(|| format!("无效 ASN: {value}"))?;
+                }
+                CdnSignal::Header => {
+                    super::matcher::parse_header_rule(value).ok_or_else(|| {
+                        format!(
+                            "无效请求头/响应头规则: {value}（示例：cf-ray、x-akamai-* 或 server: *cloudflare*）"
+                        )
+                    })?;
+                }
+                _ => {}
+            }
+        }
+        if let Some(note) = &self.note
+            && note.len() > 1000
+        {
+            return Err("note 不能超过 1000 字符".into());
+        }
+        Ok(())
+    }
+}
+
+/// Seed built-in providers and compile the active matcher snapshot from PG.
+pub(crate) async fn initialize(pool: &Pool) -> Result<(), String> {
+    let client = pool.get().await.map_err(|e| e.to_string())?;
+    // Ensure existing databases accept the `header` signal in `cdn_custom_rule`
+    // and the `cdn_probe` stage in `domain_scope_task`.
+    let _ = client
+        .batch_execute(
+            "ALTER TABLE cdn_custom_rule DROP CONSTRAINT IF EXISTS cdn_custom_rule_signal_check; \
+             ALTER TABLE cdn_custom_rule ADD CONSTRAINT cdn_custom_rule_signal_check \
+             CHECK (signal IN ('ip_range', 'asn', 'cname_suffix', 'header', 'tls_name', 'tls_issuer', 'port_profile')); \
+             ALTER TABLE domain_scope_task DROP CONSTRAINT IF EXISTS domain_scope_task_stage_check; \
+             ALTER TABLE domain_scope_task ADD CONSTRAINT domain_scope_task_stage_check \
+             CHECK (stage IN ('dns', 'port', 'enum', 'cdn_probe'));",
+        )
+        .await;
+    for provider in builtin_providers() {
+        client
+            .execute(
+                "INSERT INTO cdn_provider (id, name, kind, builtin, self_operated, enabled) \
+                 VALUES ($1, $2, $3, TRUE, $4, $5) \
+                 ON CONFLICT (id) DO NOTHING",
+                &[
+                    &provider.id,
+                    &provider.name,
+                    &provider.kind.as_str(),
+                    &provider.self_operated,
+                    &provider.enabled,
+                ],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    drop(client);
+    initialize_matcher(pool).await?;
+    Ok(())
+}
+
+async fn initialize_matcher(pool: &Pool) -> Result<(), String> {
+    let mut client = pool.get().await.map_err(|error| error.to_string())?;
+    let tx = client
+        .transaction()
+        .await
+        .map_err(|error| error.to_string())?;
+    let revision = locked_revision(&tx).await?;
+    let first_upgrade = tx
+        .execute(
+            "UPDATE cdn_matcher_revision SET official_feed_precedence_applied = TRUE \
+             WHERE singleton AND NOT official_feed_precedence_applied",
+            &[],
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        != 0;
+    let mut matcher = compile_from_db(&tx, revision).await?;
+    if first_upgrade {
+        // Reconcile materialized evidence written when official feeds were additive.
+        let old = compile_matcher(&tx, revision, false).await?;
+        let selectors = old.changed_selectors(&matcher);
+        if !selectors.is_empty() {
+            let revision = bump_revision(&tx).await?;
+            enqueue_diff_jobs(&tx, revision, selectors).await?;
+            matcher.range_revision = revision;
+            matcher.rule_revision = revision;
+        }
+    }
+    tx.commit().await.map_err(|error| error.to_string())?;
+    install_matcher(Arc::new(matcher));
+    Ok(())
+}
+
+async fn locked_revision(tx: &Transaction<'_>) -> Result<i64, String> {
+    tx.query_one(
+        "SELECT revision FROM cdn_matcher_revision WHERE singleton FOR UPDATE",
+        &[],
+    )
+    .await
+    .map(|row| row.get(0))
+    .map_err(|error| error.to_string())
+}
+
+async fn matcher_before_write(tx: &Transaction<'_>) -> Result<Arc<CdnMatcher>, String> {
+    let revision = locked_revision(tx).await?;
+    let active = super::active_matcher();
+    if revision == active.rule_revision {
+        return Ok(active);
+    }
+    Ok(Arc::new(compile_from_db(tx, revision).await?))
+}
+
+pub(crate) async fn refresh_matcher(pool: &Pool, force: bool) -> Result<(), String> {
+    let mut client = pool.get().await.map_err(|error| error.to_string())?;
+    let revision: i64 = client
+        .query_one(
+            "SELECT revision FROM cdn_matcher_revision WHERE singleton",
+            &[],
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .get(0);
+    if force || revision > super::active_matcher().rule_revision {
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|error| error.to_string())?;
+        let revision = locked_revision(&tx).await?;
+        let matcher = compile_from_db(&tx, revision).await?;
+        tx.commit().await.map_err(|error| error.to_string())?;
+        install_matcher(Arc::new(matcher));
+    }
+    Ok(())
+}
+
+async fn publish_matcher(tx: Transaction<'_>, old: Arc<CdnMatcher>) -> Result<(), String> {
+    let revision = bump_revision(&tx).await?;
+    let new = Arc::new(compile_from_db(&tx, revision).await?);
+    enqueue_diff_jobs(&tx, revision, old.changed_selectors(&new)).await?;
+    tx.commit().await.map_err(|error| error.to_string())?;
+    install_matcher(new);
+    Ok(())
+}
+
+async fn bump_revision(tx: &Transaction<'_>) -> Result<i64, String> {
+    tx
+        .query_one("UPDATE cdn_matcher_revision SET revision = revision + 1 WHERE singleton RETURNING revision", &[])
+        .await
+        .map(|row| row.get(0))
+        .map_err(|error| error.to_string())
+}
+
+async fn compile_from_db(client: &impl GenericClient, revision: i64) -> Result<CdnMatcher, String> {
+    compile_matcher(client, revision, true).await
+}
+
+fn load_dataset_rules(source: &str, content: &[u8], apply_precedence: bool) -> Vec<RuleDef> {
+    let Ok(mut rules) = serde_json::from_slice::<Vec<RuleDef>>(content) else {
+        return Vec::new();
+    };
+    if !apply_precedence {
+        return rules;
+    }
+    for rule in &mut rules {
+        let (snapshot, ipv6) = match (source, rule.id.as_str(), rule.provider.as_str()) {
+            ("cloudflare_ipv4", "cloudflare_ipv4", "cloudflare") => {
+                ("cloudflare-ipv4-official", Some(false))
+            }
+            ("cloudflare_ipv6", "cloudflare_ipv6", "cloudflare") => {
+                ("cloudflare-ipv6-official", Some(true))
+            }
+            ("aws_ip_ranges", "aws-cloudfront-feed", "cloudfront") => {
+                ("cloudfront-ip-snapshot", None)
+            }
+            ("fastly_ips", "fastly-feed", "fastly") => ("fastly-ip-snapshot", None),
+            _ => continue,
+        };
+        if rule.enabled
+            && rule.signal == CdnSignal::IpRange
+            && rule.override_rule_id.is_none()
+            && !rule.values.is_empty()
+            && rule.values.iter().all(|value| {
+                value.parse::<ipnet::IpNet>().is_ok_and(|net| {
+                    ipv6.is_none_or(|expected| matches!(net, ipnet::IpNet::V6(_)) == expected)
+                })
+            })
+        {
+            rule.override_rule_id = Some(snapshot.to_owned());
+        }
+    }
+    rules
+}
+
+async fn compile_matcher(
+    client: &impl GenericClient,
+    revision: i64,
+    apply_precedence: bool,
+) -> Result<CdnMatcher, String> {
+    let mut providers: Vec<ProviderDef> = builtin_providers();
+    let provider_rows = client
+        .query(
+            "SELECT id, name, kind, builtin, self_operated, enabled FROM cdn_provider ORDER BY id",
+            &[],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if !provider_rows.is_empty() {
+        providers = provider_rows
+            .into_iter()
+            .filter_map(|row| {
+                let kind_str: String = row.get("kind");
+                let kind = CdnKind::parse(&kind_str)?;
+                Some(ProviderDef {
+                    id: row.get("id"),
+                    name: row.get("name"),
+                    kind,
+                    builtin: row.get("builtin"),
+                    self_operated: row.get("self_operated"),
+                    enabled: row.get("enabled"),
+                })
+            })
+            .collect();
+    }
+
+    let mut rules: Vec<RuleDef> = builtin_rules();
+
+    // Load active official/uploaded datasets and supersede corresponding builtin IP-range rules.
+    let dataset_rows = client
+        .query(
+            "SELECT source, content FROM cdn_dataset WHERE status = 'active' ORDER BY id ASC",
+            &[],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    for row in dataset_rows {
+        let source: String = row.get("source");
+        let content: Vec<u8> = row.get("content");
+        rules.extend(load_dataset_rules(&source, &content, apply_precedence));
+    }
+
+    // Load custom rules (enabled overrides or additions).
+    let custom_rows = client
+        .query(
+            "SELECT r.id, r.provider_id, p.kind, r.signal, r.strength, r.dedicated, r.value, \
+                    r.override_rule_id, r.enabled, r.note \
+             FROM cdn_custom_rule r JOIN cdn_provider p ON p.id = r.provider_id \
+             WHERE r.enabled = TRUE ORDER BY r.id ASC",
+            &[],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    for row in custom_rows {
+        let id: i64 = row.get("id");
+        let kind_str: String = row.get("kind");
+        let sig_str: String = row.get("signal");
+        let str_str: String = row.get("strength");
+        let (Some(kind), Some(signal), Some(strength)) = (
+            CdnKind::parse(&kind_str),
+            CdnSignal::parse(&sig_str),
+            EvidenceStrength::parse(&str_str),
+        ) else {
+            continue;
+        };
+        let value: String = row.get("value");
+        let values = if value.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![value]
+        };
+        rules.push(RuleDef {
+            id: format!("custom-{id}"),
+            provider: row.get("provider_id"),
+            kind,
+            signal,
+            strength,
+            dedicated: row.get("dedicated"),
+            values,
+            source: "custom".to_owned(),
+            note: row.get::<_, Option<String>>("note").unwrap_or_default(),
+            override_rule_id: row.get("override_rule_id"),
+            enabled: row.get("enabled"),
+        });
+    }
+
+    tokio::task::spawn_blocking(move || CdnMatcher::compile(&providers, &rules, revision, revision))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn list_providers(pool: &Pool) -> Result<Vec<ProviderDef>, String> {
+    let client = pool.get().await.map_err(|e| e.to_string())?;
+    let rows = client
+        .query(
+            "SELECT id, name, kind, builtin, self_operated, enabled FROM cdn_provider ORDER BY id",
+            &[],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let kind_str: String = row.get("kind");
+            Some(ProviderDef {
+                id: row.get("id"),
+                name: row.get("name"),
+                kind: CdnKind::parse(&kind_str)?,
+                builtin: row.get("builtin"),
+                self_operated: row.get("self_operated"),
+                enabled: row.get("enabled"),
+            })
+        })
+        .collect())
+}
+
+pub(crate) async fn create_provider(
+    pool: &Pool,
+    input: &ProviderInput,
+) -> Result<ProviderDef, String> {
+    let id = validate_provider_id(&input.id)?;
+    let (name, kind) = validate_provider_fields(&input.name, &input.kind)?;
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
+    let row = tx
+        .query_one(
+            "INSERT INTO cdn_provider (id, name, kind, builtin, self_operated, enabled) \
+             VALUES ($1, $2, $3, FALSE, $4, $5) \
+             RETURNING id, name, kind, builtin, self_operated, enabled",
+            &[
+                &id,
+                &name,
+                &kind.as_str(),
+                &input.self_operated,
+                &input.enabled,
+            ],
+        )
+        .await
+        .map_err(|e| {
+            if e.as_db_error()
+                .is_some_and(|db| db.code().code() == "23505")
+            {
+                format!("厂商 ID `{id}` 已存在")
+            } else {
+                e.to_string()
+            }
+        })?;
+    publish_matcher(tx, old_matcher).await?;
+    Ok(ProviderDef {
+        id: row.get("id"),
+        name: row.get("name"),
+        kind,
+        builtin: row.get("builtin"),
+        self_operated: row.get("self_operated"),
+        enabled: row.get("enabled"),
+    })
+}
+
+pub(crate) async fn update_provider(
+    pool: &Pool,
+    raw_id: &str,
+    input: &ProviderUpdateInput,
+) -> Result<Option<ProviderDef>, String> {
+    let id = raw_id.trim().to_ascii_lowercase();
+    let (name, kind) = validate_provider_fields(&input.name, &input.kind)?;
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
+    let row = tx
+        .query_opt(
+            "UPDATE cdn_provider \
+             SET name = $2, kind = $3, self_operated = $4, enabled = $5, updated_at = NOW() \
+             WHERE id = $1 \
+             RETURNING id, name, kind, builtin, self_operated, enabled",
+            &[
+                &id,
+                &name,
+                &kind.as_str(),
+                &input.self_operated,
+                &input.enabled,
+            ],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    publish_matcher(tx, old_matcher).await?;
+    Ok(Some(ProviderDef {
+        id: row.get("id"),
+        name: row.get("name"),
+        kind,
+        builtin: row.get("builtin"),
+        self_operated: row.get("self_operated"),
+        enabled: row.get("enabled"),
+    }))
+}
+
+pub(crate) async fn delete_provider(pool: &Pool, raw_id: &str) -> Result<bool, String> {
+    let id = raw_id.trim().to_ascii_lowercase();
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
+    let existing = tx
+        .query_opt("SELECT builtin FROM cdn_provider WHERE id = $1", &[&id])
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(existing) = existing else {
+        return Ok(false);
+    };
+    let builtin: bool = existing.get("builtin");
+    if builtin {
+        return Err("内置厂商不可删除，可将其停用".into());
+    }
+    let rule_count: i64 = tx
+        .query_one(
+            "SELECT COUNT(*) FROM cdn_custom_rule WHERE provider_id = $1",
+            &[&id],
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .get(0);
+    if rule_count > 0 {
+        return Err(format!(
+            "该厂商仍关联 {rule_count} 条自定义规则，请先删除关联规则"
+        ));
+    }
+    let deleted = tx
+        .execute("DELETE FROM cdn_provider WHERE id = $1", &[&id])
+        .await
+        .map_err(|e| e.to_string())?;
+    if deleted == 0 {
+        return Ok(false);
+    }
+    publish_matcher(tx, old_matcher).await?;
+    Ok(true)
+}
+
+pub(crate) async fn list_rules(pool: &Pool) -> Result<Vec<CustomRuleRecord>, String> {
+    let client = pool.get().await.map_err(|e| e.to_string())?;
+    let rows = client
+        .query(
+            "SELECT id, provider_id, signal, strength, dedicated, value, override_rule_id, \
+                    enabled, note, created_by, created_at, updated_at \
+             FROM cdn_custom_rule ORDER BY id DESC",
+            &[],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(row_to_rule).collect())
+}
+
+pub(crate) async fn list_all_rules(pool: &Pool) -> Result<Vec<UnifiedRuleView>, String> {
+    let custom_rules = list_rules(pool).await?;
+    let mut disabled_ids: HashSet<String> = custom_rules
+        .iter()
+        .filter(|r| r.enabled)
+        .filter_map(|r| r.override_rule_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    let providers_list = list_providers(pool)
+        .await
+        .unwrap_or_else(|_| builtin_providers());
+    let provider_map: std::collections::HashMap<String, ProviderDef> = providers_list
+        .into_iter()
+        .map(|p| (p.id.clone(), p))
+        .collect();
+
+    let mut out = Vec::new();
+
+    // 1. Custom rules first (most recently added/edited at top).
+    for r in custom_rules {
+        let kind = provider_map
+            .get(&r.provider_id)
+            .map_or("cdn", |p| p.kind.as_str())
+            .to_owned();
+        let values = if r.value.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![r.value.clone()]
+        };
+        out.push(UnifiedRuleView {
+            id: format!("custom-{}", r.id),
+            custom_id: Some(r.id),
+            provider_id: r.provider_id,
+            kind,
+            signal: r.signal,
+            strength: r.strength,
+            dedicated: r.dedicated,
+            value_count: values.len(),
+            values,
+            source: "custom".to_owned(),
+            override_rule_id: r.override_rule_id,
+            enabled: r.enabled,
+            disabled_by_override: false,
+            note: r.note.unwrap_or_default(),
+        });
+    }
+
+    // 2. Active official / uploaded dataset rules.
+    let client = pool.get().await.map_err(|e| e.to_string())?;
+    let dataset_rows = client
+        .query(
+            "SELECT source, content FROM cdn_dataset WHERE status = 'active' ORDER BY id DESC",
+            &[],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut dataset_rules = Vec::new();
+    for row in dataset_rows {
+        let ds_source: String = row.get("source");
+        let content: Vec<u8> = row.get("content");
+        for rule in load_dataset_rules(&ds_source, &content, true) {
+            if rule.enabled
+                && let Some(target) = rule.override_rule_id.as_deref()
+                && !target.trim().is_empty()
+            {
+                disabled_ids.insert(target.trim().to_owned());
+            }
+            dataset_rules.push((ds_source.clone(), rule));
+        }
+    }
+    for (ds_source, r) in dataset_rules {
+        let disabled_by_override = disabled_ids.contains(&r.id);
+        let kind = provider_map
+            .get(&r.provider)
+            .map_or(r.kind.as_str(), |p| p.kind.as_str())
+            .to_owned();
+        let value_count = r.values.len();
+        out.push(UnifiedRuleView {
+            id: r.id,
+            custom_id: None,
+            provider_id: r.provider,
+            kind,
+            signal: r.signal.as_str().to_owned(),
+            strength: r.strength.as_str().to_owned(),
+            dedicated: r.dedicated,
+            values: r.values,
+            value_count,
+            source: "official_feed".to_owned(),
+            override_rule_id: r.override_rule_id,
+            enabled: r.enabled && !disabled_by_override,
+            disabled_by_override,
+            note: if r.note.is_empty() {
+                format!("dataset:{ds_source}")
+            } else {
+                r.note
+            },
+        });
+    }
+
+    // 3. Built-in CDN rules (IP ranges, ASN, CNAME, TLS, headers).
+    for r in builtin_rules() {
+        let disabled_by_override = disabled_ids.contains(&r.id);
+        let kind = provider_map
+            .get(&r.provider)
+            .map_or(r.kind.as_str(), |p| p.kind.as_str())
+            .to_owned();
+        let value_count = r.values.len();
+        out.push(UnifiedRuleView {
+            id: r.id,
+            custom_id: None,
+            provider_id: r.provider,
+            kind,
+            signal: r.signal.as_str().to_owned(),
+            strength: r.strength.as_str().to_owned(),
+            dedicated: r.dedicated,
+            values: r.values,
+            value_count,
+            source: "builtin".to_owned(),
+            override_rule_id: r.override_rule_id,
+            enabled: r.enabled && !disabled_by_override,
+            disabled_by_override,
+            note: r.note,
+        });
+    }
+
+    // 4. Built-in web_detection CDN/WAF HTTP marker rules.
+    for wr in crate::web_detection::cdn_marker_rules() {
+        let kind = provider_map
+            .get(&wr.provider)
+            .map_or(if wr.category == "waf" { "waf" } else { "cdn" }, |p| {
+                p.kind.as_str()
+            })
+            .to_owned();
+        let enabled = provider_map.get(&wr.provider).is_none_or(|p| p.enabled);
+        let value_count = wr.conditions.len();
+        out.push(UnifiedRuleView {
+            id: wr.id,
+            custom_id: None,
+            provider_id: wr.provider,
+            kind,
+            signal: "header".to_owned(),
+            strength: wr.strength,
+            dedicated: false,
+            values: wr.conditions,
+            value_count,
+            source: "web_detection".to_owned(),
+            override_rule_id: None,
+            enabled,
+            disabled_by_override: false,
+            note: format!("Web 检测内置规则：{}", wr.name),
+        });
+    }
+
+    Ok(out)
+}
+
+fn row_to_rule(row: tokio_postgres::Row) -> CustomRuleRecord {
+    CustomRuleRecord {
+        id: row.get("id"),
+        provider_id: row.get("provider_id"),
+        signal: row.get("signal"),
+        strength: row.get("strength"),
+        dedicated: row.get("dedicated"),
+        value: row.get("value"),
+        override_rule_id: row.get("override_rule_id"),
+        enabled: row.get("enabled"),
+        note: row.get("note"),
+        created_by: row.get("created_by"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+pub(crate) async fn create_rule(
+    pool: &Pool,
+    input: &CustomRuleInput,
+    user_id: i32,
+) -> Result<CustomRuleRecord, String> {
+    input.validate()?;
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
+    let row = tx
+        .query_one(
+            "INSERT INTO cdn_custom_rule \
+             (provider_id, signal, strength, dedicated, value, override_rule_id, enabled, note, created_by) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             RETURNING id, provider_id, signal, strength, dedicated, value, override_rule_id, \
+                       enabled, note, created_by, created_at, updated_at",
+            &[
+                &input.provider_id.trim(),
+                &input.signal.trim().to_ascii_lowercase(),
+                &input.strength.trim().to_ascii_lowercase(),
+                &input.dedicated,
+                &input.value.trim(),
+                &input.override_rule_id,
+                &input.enabled,
+                &input.note,
+                &user_id,
+            ],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    publish_matcher(tx, old_matcher).await?;
+    Ok(row_to_rule(row))
+}
+
+pub(crate) async fn create_rule_batch(
+    pool: &Pool,
+    batch: CustomRuleBatch,
+    user_id: i32,
+) -> Result<CustomRuleBatchResult, String> {
+    let CustomRuleBatch { mut rule, values } = batch;
+    if values.is_empty() || values.len() > 500 {
+        return Err("每批需包含 1 到 500 条规则".into());
+    }
+    if !matches!(
+        CdnSignal::parse(&rule.signal),
+        Some(CdnSignal::IpRange | CdnSignal::Asn)
+    ) {
+        return Err("仅支持批量添加 IP 网段或 ASN 规则".into());
+    }
+    let mut seen = HashSet::new();
+    let mut valid = Vec::new();
+    let mut result = CustomRuleBatchResult {
+        created: Vec::new(),
+        failed: Vec::new(),
+    };
+    for value in values {
+        let value = value.trim();
+        if !seen.insert(value.to_owned()) {
+            continue;
+        }
+        value.clone_into(&mut rule.value);
+        // An empty value is only meaningful for the single-rule override API.
+        match rule.validate().and_then(|()| {
+            if value.is_empty() {
+                Err("value 不能为空".into())
+            } else {
+                Ok(())
+            }
+        }) {
+            Ok(()) => valid.push(value.to_owned()),
+            Err(message) => result.failed.push(RuleBatchFailure {
+                value: value.to_owned(),
+                message,
+            }),
+        }
+    }
+    if valid.is_empty() {
+        return Ok(result);
+    }
+
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old = matcher_before_write(&tx).await?;
+    let rows = tx.query(
+        "INSERT INTO cdn_custom_rule \
+           (provider_id, signal, strength, dedicated, value, override_rule_id, enabled, note, created_by) \
+         SELECT $1, $2, $3, $4, value, $6, $7, $8, $9 FROM unnest($5::text[]) WITH ORDINALITY AS input(value, pos) \
+         ORDER BY pos ON CONFLICT (provider_id, signal, value) DO NOTHING \
+         RETURNING id, provider_id, signal, strength, dedicated, value, override_rule_id, \
+                   enabled, note, created_by, created_at, updated_at",
+        &[
+            &rule.provider_id.trim(), &rule.signal.trim().to_ascii_lowercase(),
+            &rule.strength.trim().to_ascii_lowercase(), &rule.dedicated, &valid,
+            &rule.override_rule_id, &rule.enabled, &rule.note, &user_id,
+        ],
+    ).await.map_err(|error| error.to_string())?;
+    result.created = rows.into_iter().map(row_to_rule).collect();
+    let inserted: HashSet<&str> = result
+        .created
+        .iter()
+        .map(|record| record.value.as_str())
+        .collect();
+    result.failed.extend(
+        valid
+            .into_iter()
+            .filter(|value| !inserted.contains(value.as_str()))
+            .map(|value| RuleBatchFailure {
+                value,
+                message: "规则已存在".to_owned(),
+            }),
+    );
+    if !result.created.is_empty() {
+        publish_matcher(tx, old).await?;
+    }
+    Ok(result)
+}
+
+pub(crate) async fn update_rule(
+    pool: &Pool,
+    id: i64,
+    input: &CustomRuleInput,
+) -> Result<Option<CustomRuleRecord>, String> {
+    input.validate()?;
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
+    let row = tx
+        .query_opt(
+            "UPDATE cdn_custom_rule SET provider_id = $2, signal = $3, strength = $4, \
+             dedicated = $5, value = $6, override_rule_id = $7, enabled = $8, note = $9, \
+             updated_at = NOW() WHERE id = $1 \
+             RETURNING id, provider_id, signal, strength, dedicated, value, override_rule_id, \
+                       enabled, note, created_by, created_at, updated_at",
+            &[
+                &id,
+                &input.provider_id.trim(),
+                &input.signal.trim().to_ascii_lowercase(),
+                &input.strength.trim().to_ascii_lowercase(),
+                &input.dedicated,
+                &input.value.trim(),
+                &input.override_rule_id,
+                &input.enabled,
+                &input.note,
+            ],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    publish_matcher(tx, old_matcher).await?;
+    Ok(Some(row_to_rule(row)))
+}
+
+pub(crate) async fn delete_rule(pool: &Pool, id: i64) -> Result<bool, String> {
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
+    let count = tx
+        .execute("DELETE FROM cdn_custom_rule WHERE id = $1", &[&id])
+        .await
+        .map_err(|e| e.to_string())?;
+    if count == 0 {
+        return Ok(false);
+    }
+    publish_matcher(tx, old_matcher).await?;
+    Ok(true)
+}
+
+pub(crate) async fn list_datasets(pool: &Pool) -> Result<Vec<DatasetSummary>, String> {
+    let client = pool.get().await.map_err(|e| e.to_string())?;
+    let rows = client
+        .query(
+            "SELECT id, source, status, sha256, entry_count, diff_summary, fetched_at, \
+                    activated_at, activated_by \
+             FROM cdn_dataset ORDER BY fetched_at DESC, id DESC LIMIT 200",
+            &[],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(row_to_dataset).collect())
+}
+
+pub(crate) async fn stage_dataset(
+    pool: &Pool,
+    source: &str,
+    rules: &[RuleDef],
+    auto_activate: bool,
+    max_change_ratio: f64,
+    actor_user_id: Option<i32>,
+) -> Result<(DatasetSummary, bool), String> {
+    let content = serde_json::to_vec(rules).map_err(|e| e.to_string())?;
+    let sha256 = hex::encode(Sha256::digest(&content));
+    let entry_count: i32 = rules
+        .iter()
+        .map(|r| r.values.len())
+        .sum::<usize>()
+        .min(i32::MAX as usize) as i32;
+
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let active = client
+        .query_opt(
+            "SELECT id, source, status, sha256, entry_count, diff_summary, fetched_at, activated_at, activated_by \
+             FROM cdn_dataset WHERE source = $1 AND status = 'active'",
+            &[&source],
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .map(row_to_dataset);
+    if auto_activate && let Some(active) = active.as_ref().filter(|active| active.sha256 == sha256)
+    {
+        return Ok((active.clone(), false));
+    }
+    let prev = active.map(|active| active.entry_count);
+
+    let change_ratio = prev.and_then(|old| {
+        if old > 0 {
+            Some(((entry_count - old).unsigned_abs() as f64) / (old as f64))
+        } else {
+            None
+        }
+    });
+    let within_ratio = change_ratio.is_none_or(|ratio| ratio <= max_change_ratio);
+    let diff_summary = json!({
+        "previous_count": prev,
+        "new_count": entry_count,
+        "change_ratio": change_ratio,
+        "auto_activation_blocked": !within_ratio,
+    });
+
+    let row = client
+        .query_one(
+            "INSERT INTO cdn_dataset (source, status, sha256, entry_count, content, diff_summary) \
+             VALUES ($1, 'staged', $2, $3, $4, $5) \
+             RETURNING id, source, status, sha256, entry_count, diff_summary, fetched_at, \
+                       activated_at, activated_by",
+            &[&source, &sha256, &entry_count, &content, &diff_summary],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let dataset_id: i64 = row.get("id");
+    if auto_activate && within_ratio {
+        drop(client);
+        activate_dataset(pool, dataset_id, actor_user_id).await?;
+        client = pool.get().await.map_err(|e| e.to_string())?;
+        let updated = client
+            .query_one(
+                "SELECT id, source, status, sha256, entry_count, diff_summary, fetched_at, \
+                        activated_at, activated_by FROM cdn_dataset WHERE id = $1",
+                &[&dataset_id],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok((row_to_dataset(updated), true));
+    }
+
+    Ok((row_to_dataset(row), false))
+}
+
+fn row_to_dataset(row: tokio_postgres::Row) -> DatasetSummary {
+    DatasetSummary {
+        id: row.get("id"),
+        source: row.get("source"),
+        status: row.get("status"),
+        sha256: row.get("sha256"),
+        entry_count: row.get("entry_count"),
+        diff_summary: row.get("diff_summary"),
+        fetched_at: row.get("fetched_at"),
+        activated_at: row.get("activated_at"),
+        activated_by: row.get("activated_by"),
+    }
+}
+
+pub(crate) async fn activate_dataset(
+    pool: &Pool,
+    id: i64,
+    actor_user_id: Option<i32>,
+) -> Result<(), String> {
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
+    let Some(row) = tx
+        .query_opt(
+            "SELECT source, status FROM cdn_dataset WHERE id = $1 FOR UPDATE",
+            &[&id],
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("数据集不存在".into());
+    };
+    let source: String = row.get("source");
+    let status: String = row.get("status");
+    if status == "active" {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE cdn_dataset SET status = 'superseded' WHERE source = $1 AND status = 'active'",
+        &[&source],
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE cdn_dataset SET status = 'active', activated_at = NOW(), activated_by = $2 WHERE id = $1",
+        &[&id, &actor_user_id],
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    publish_matcher(tx, old_matcher).await?;
+    Ok(())
+}
+
+pub(crate) async fn reject_dataset(pool: &Pool, id: i64) -> Result<bool, String> {
+    let client = pool.get().await.map_err(|e| e.to_string())?;
+    let updated = client
+        .execute(
+            "UPDATE cdn_dataset SET status = 'rejected' WHERE id = $1 AND status = 'staged'",
+            &[&id],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(updated > 0)
+}
+
+pub(crate) async fn enqueue_full_rebuild(pool: &Pool) -> Result<bool, String> {
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let revision = locked_revision(&tx).await?;
+    let selectors = [RebuildSelector::All];
+    let pending: bool = tx
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM cdn_revision_job WHERE NOT done AND selectors = $1)",
+            &[&json!(selectors)],
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .get(0);
+    if pending {
+        return Ok(false);
+    }
+    insert_job(&tx, revision, "current_endpoint", &selectors).await?;
+    insert_job(&tx, revision, "domain_asset", &selectors).await?;
+    tx.commit().await.map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+async fn enqueue_diff_jobs(
+    client: &impl GenericClient,
+    revision: i64,
+    selectors: BTreeSet<RebuildSelector>,
+) -> Result<(), String> {
+    let mut endpoints = Vec::new();
+    let mut domains = Vec::new();
+    let mut networks = Vec::new();
+    for selector in selectors {
+        match selector {
+            RebuildSelector::Ip(cidr) => networks.push(
+                cidr.parse()
+                    .map_err(|error| format!("invalid compiled CDN CIDR {cidr}: {error}"))?,
+            ),
+            RebuildSelector::Cname(_) => domains.push(selector),
+            _ => endpoints.push(selector),
+        }
+    }
+    for network in ipnet::IpNet::aggregate(&networks) {
+        let selector = RebuildSelector::Ip(network.to_string());
+        endpoints.push(selector.clone());
+        domains.push(selector);
+    }
+    insert_job(client, revision, "current_endpoint", &endpoints).await?;
+    insert_job(client, revision, "domain_asset", &domains).await?;
+    Ok(())
+}
+
+async fn insert_job(
+    client: &impl GenericClient,
+    revision: i64,
+    target: &str,
+    selectors: &[RebuildSelector],
+) -> Result<(), String> {
+    if !selectors.is_empty() {
+        client.execute(
+            "INSERT INTO cdn_revision_job (kind, revision, target, selectors) VALUES ('rule', $1, $2, $3)",
+            &[&revision, &target, &json!(selectors)],
+        ).await.map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cdn::feeds::{parse_aws_cloudfront, parse_fastly_json, parse_plain_cidrs};
+
+    #[test]
+    fn official_feeds_replace_only_their_own_builtin_ranges() {
+        let rules = parse_plain_cidrs(
+            "173.245.48.0/21\n192.0.2.0/24",
+            "cloudflare_ipv4",
+            "cloudflare",
+            CdnKind::Cdn,
+        )
+        .unwrap();
+        let content = serde_json::to_vec(&rules).unwrap();
+        let compile = |source, apply_precedence| {
+            let mut rules = builtin_rules();
+            rules.extend(load_dataset_rules(source, &content, apply_precedence));
+            CdnMatcher::compile(&builtin_providers(), &rules, 1, 1)
+        };
+        let old = compile("cloudflare_ipv4", false);
+        let new = compile("cloudflare_ipv4", true);
+        let removed = "173.245.56.2".parse().unwrap();
+        assert!(old.match_ip(removed).is_some());
+        assert!(new.match_ip(removed).is_none());
+        assert!(compile("manual_upload", true).match_ip(removed).is_some());
+        assert_eq!(
+            new.match_ip("173.245.48.1".parse().unwrap()).unwrap().id,
+            "cloudflare_ipv4"
+        );
+        assert_eq!(
+            new.match_ip("2400:cb00::1".parse().unwrap()).unwrap().id,
+            "cloudflare-ipv6-official"
+        );
+        assert!(!new.match_asn(13335).is_empty());
+        assert!(
+            old.changed_selectors(&new)
+                .contains(&RebuildSelector::Ip("173.245.48.0/20".into()))
+        );
+        assert!(
+            new.changed_selectors(&compile("cloudflare_ipv4", true))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn existing_fastly_and_cloudfront_feeds_supersede_their_snapshots() {
+        let datasets = [
+            (
+                "fastly_ips",
+                parse_fastly_json(br#"{"addresses":["192.0.2.0/24"]}"#).unwrap(),
+                "23.235.32.1",
+            ),
+            (
+                "aws_ip_ranges",
+                parse_aws_cloudfront(
+                    br#"{"prefixes":[{"ip_prefix":"192.0.2.0/24","service":"CLOUDFRONT"}]}"#,
+                )
+                .unwrap(),
+                "13.32.0.1",
+            ),
+        ];
+        for (source, dataset, removed) in datasets {
+            let removed = removed.parse().unwrap();
+            let content = serde_json::to_vec(&dataset).unwrap();
+            let mut rules = builtin_rules();
+            rules.extend(load_dataset_rules(source, &content, true));
+            let matcher = CdnMatcher::compile(&builtin_providers(), &rules, 1, 1);
+            assert!(CdnMatcher::builtin().match_ip(removed).is_some());
+            assert!(matcher.match_ip(removed).is_none());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CDN_TEST_DATABASE_URL with permission to create a disposable schema"]
+    async fn upgrades_existing_feeds_once_without_a_full_rebuild() {
+        let mut pg: tokio_postgres::Config = std::env::var("CDN_TEST_DATABASE_URL")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let schema = format!("cdn_test_{}", uuid::Uuid::new_v4().simple());
+        pg.options(format!("-c search_path={schema}"));
+        let pool = Pool::builder(deadpool_postgres::Manager::new(pg, tokio_postgres::NoTls))
+            .max_size(4)
+            .build()
+            .unwrap();
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        client
+            .batch_execute(include_str!(
+                "../../source/database/migrate_cdn_identification.sql"
+            ))
+            .await
+            .unwrap();
+        let rules = parse_plain_cidrs(
+            "173.245.48.0/21",
+            "cloudflare_ipv4",
+            "cloudflare",
+            CdnKind::Cdn,
+        )
+        .unwrap();
+        let (dataset, _) = stage_dataset(&pool, "cloudflare_ipv4", &rules, false, 0.5, None)
+            .await
+            .unwrap();
+        client
+            .execute(
+                "UPDATE cdn_dataset SET status = 'active' WHERE id = $1",
+                &[&dataset.id],
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            initialize_matcher(&pool).await.unwrap();
+        }
+        let (_, activated) = stage_dataset(&pool, "cloudflare_ipv4", &rules, true, 0.5, None)
+            .await
+            .unwrap();
+        assert!(!activated);
+        let jobs = client
+            .query(
+                "SELECT target, revision, selectors FROM cdn_revision_job ORDER BY target",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 2);
+        let retired_ip: std::net::IpAddr = "173.245.56.1".parse().unwrap();
+        for (job, target) in jobs.iter().zip(["current_endpoint", "domain_asset"]) {
+            assert_eq!(job.get::<_, &str>("target"), target);
+            assert_eq!(job.get::<_, i64>("revision"), 2);
+            let selectors: Vec<RebuildSelector> =
+                serde_json::from_value(job.get("selectors")).unwrap();
+            assert!(
+                selectors
+                    .iter()
+                    .all(|selector| matches!(selector, RebuildSelector::Ip(_)))
+            );
+            assert!(selectors.iter().any(|selector| match selector {
+                RebuildSelector::Ip(cidr) =>
+                    cidr.parse::<ipnet::IpNet>().unwrap().contains(&retired_ip),
+                _ => false,
+            }));
+        }
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+    }
+}
