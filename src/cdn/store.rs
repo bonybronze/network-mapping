@@ -7,8 +7,76 @@ use deadpool_postgres::{GenericClient, Pool, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct CdnRebuildStatus {
+    pub active: bool,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_completed_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress_percent: Option<u8>,
+    pub visited: i64,
+    pub written: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_total: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_total: Option<i64>,
+    pub legacy_visited: i64,
+    pub pending_jobs: i64,
+    pub completed_jobs: i64,
+    pub total_jobs: i64,
+    pub targets: Vec<String>,
+    pub attempts: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+impl CdnRebuildStatus {
+    fn idle(last_completed_at: Option<DateTime<Utc>>) -> Self {
+        Self {
+            active: false,
+            status: "idle",
+            scope: None,
+            start_at: None,
+            end_at: None,
+            revision: None,
+            requested_at: None,
+            updated_at: None,
+            failed_at: None,
+            last_completed_at,
+            progress_percent: None,
+            visited: 0,
+            written: 0,
+            estimated_total: None,
+            legacy_total: None,
+            legacy_visited: 0,
+            pending_jobs: 0,
+            completed_jobs: 0,
+            total_jobs: 0,
+            targets: Vec::new(),
+            attempts: 0,
+            last_error: None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct DatasetSummary {
@@ -1134,14 +1202,40 @@ pub(crate) async fn reject_dataset(pool: &Pool, id: i64) -> Result<bool, String>
 }
 
 pub(crate) async fn enqueue_full_rebuild(pool: &Pool) -> Result<bool, String> {
+    enqueue_full_rebuild_with_range(pool, None, None).await
+}
+
+pub(crate) async fn enqueue_full_rebuild_with_range(
+    pool: &Pool,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
+) -> Result<bool, String> {
+    enqueue_manual_rebuild(pool, RebuildSelector::All, start_at, end_at).await
+}
+
+pub(crate) async fn enqueue_web_cdn_backfill(pool: &Pool) -> Result<bool, String> {
+    enqueue_manual_rebuild(pool, RebuildSelector::MissingWebCdn, None, None).await
+}
+
+async fn enqueue_manual_rebuild(
+    pool: &Pool,
+    selector: RebuildSelector,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
+) -> Result<bool, String> {
     let mut client = pool.get().await.map_err(|e| e.to_string())?;
     let tx = client.transaction().await.map_err(|e| e.to_string())?;
     let revision = locked_revision(&tx).await?;
-    let selectors = [RebuildSelector::All];
+    let full = selector == RebuildSelector::All;
+    let selectors = [selector];
     let pending: bool = tx
         .query_one(
-            "SELECT EXISTS (SELECT 1 FROM cdn_revision_job WHERE NOT done AND selectors = $1)",
-            &[&json!(selectors)],
+            "SELECT EXISTS (
+                SELECT 1 FROM cdn_revision_job
+                WHERE NOT done AND failed_at IS NULL AND cancelled_at IS NULL
+                  AND (selectors = $1 OR ($2 AND selectors = $3 AND start_at IS NULL AND end_at IS NULL))
+            )",
+            &[&json!(selectors), &!full, &json!([RebuildSelector::All])],
         )
         .await
         .map_err(|error| error.to_string())?
@@ -1149,9 +1243,493 @@ pub(crate) async fn enqueue_full_rebuild(pool: &Pool) -> Result<bool, String> {
     if pending {
         return Ok(false);
     }
-    insert_job(&tx, revision, "current_endpoint", &selectors).await?;
-    insert_job(&tx, revision, "domain_asset", &selectors).await?;
+    tx.execute(
+        "UPDATE cdn_revision_job
+         SET cancelled_at = clock_timestamp(), updated_at = clock_timestamp()
+         WHERE failed_at IS NOT NULL AND cancelled_at IS NULL AND ($1 OR selectors = $2)",
+        &[&full, &json!(selectors)],
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let batch_id = Uuid::new_v4();
+    insert_job(
+        &tx,
+        revision,
+        "current_endpoint",
+        &selectors,
+        batch_id,
+        start_at,
+        end_at,
+    )
+    .await?;
+    if full {
+        insert_job(
+            &tx,
+            revision,
+            "domain_asset",
+            &selectors,
+            batch_id,
+            start_at,
+            end_at,
+        )
+        .await?;
+    }
     tx.commit().await.map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+#[derive(Clone, Debug)]
+struct RebuildJobSnapshot {
+    revision: i64,
+    target: String,
+    selectors: Vec<RebuildSelector>,
+    cursor_offset: usize,
+    cursor_total_chunks: Option<usize>,
+    cursor_chunk_visited: i64,
+    cursor_chunk_total: Option<i64>,
+    legacy_total: Option<i64>,
+    legacy_visited: i64,
+    done: bool,
+    visited: i64,
+    written: i64,
+    estimated_total: Option<i64>,
+    attempts: i32,
+    last_error: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    failed_at: Option<DateTime<Utc>>,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
+}
+
+fn job_snapshot_from_row(row: &tokio_postgres::Row) -> RebuildJobSnapshot {
+    let selectors: Vec<RebuildSelector> = row
+        .get::<_, Option<Value>>("selectors")
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let cursor_val = row.get::<_, Option<Value>>("cursor");
+    let cursor_offset = cursor_val
+        .as_ref()
+        .and_then(|v| v.get("offset").and_then(Value::as_u64))
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    let cursor_total_chunks = cursor_val
+        .as_ref()
+        .and_then(|v| v.get("total_chunks").and_then(Value::as_u64))
+        .and_then(|v| usize::try_from(v).ok());
+    let cursor_chunk_visited = cursor_val
+        .as_ref()
+        .and_then(|v| v.get("chunk_visited").and_then(Value::as_i64))
+        .unwrap_or(0);
+    let cursor_chunk_total = cursor_val
+        .as_ref()
+        .and_then(|v| v.get("chunk_total").and_then(Value::as_i64));
+    RebuildJobSnapshot {
+        revision: cursor_val
+            .as_ref()
+            .and_then(|value| value.pointer("/plan/rule_revision"))
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| row.get("revision")),
+        target: row.get("target"),
+        selectors,
+        cursor_offset,
+        cursor_total_chunks,
+        cursor_chunk_visited,
+        cursor_chunk_total,
+        legacy_total: cursor_val
+            .as_ref()
+            .and_then(|value| value.get("legacy_total"))
+            .and_then(Value::as_i64),
+        legacy_visited: cursor_val
+            .as_ref()
+            .and_then(|value| value.get("legacy_visited"))
+            .and_then(Value::as_i64)
+            .unwrap_or_default(),
+        done: row.get("done"),
+        visited: row.get("visited_count"),
+        written: row.get("written_count"),
+        estimated_total: row.get("estimated_total"),
+        attempts: row.get("attempts"),
+        last_error: row.get("last_error"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+        failed_at: row.get("failed_at"),
+        start_at: row.get("start_at"),
+        end_at: row.get("end_at"),
+    }
+}
+
+fn summarize_rebuild_cohort(
+    cohort: &[RebuildJobSnapshot],
+    is_failed: bool,
+    last_completed_at: Option<DateTime<Utc>>,
+) -> CdnRebuildStatus {
+    const SELECTORS_PER_QUERY: usize = 128;
+    let total_jobs = cohort.len() as i64;
+    let mut pending_jobs = 0_i64;
+    let mut completed_jobs = 0_i64;
+    let mut visited = 0_i64;
+    let mut written = 0_i64;
+    let mut estimated_total_sum = 0_i64;
+    let mut has_estimated_total = false;
+    let mut legacy_total = None::<i64>;
+    let mut legacy_visited = 0_i64;
+    let mut max_revision = None::<i64>;
+    let mut requested_at = None::<DateTime<Utc>>;
+    let mut updated_at = None::<DateTime<Utc>>;
+    let mut failed_at = None::<DateTime<Utc>>;
+    let mut start_at = None::<DateTime<Utc>>;
+    let mut end_at = None::<DateTime<Utc>>;
+    let mut max_attempts = 0_i32;
+    let mut last_error = None::<String>;
+    let mut is_full = false;
+    let mut is_web_backfill = false;
+    let mut target_set = BTreeSet::new();
+
+    let mut unweighted_sum = 0.0_f64;
+    let mut weighted_done = 0.0_f64;
+    let mut weighted_total = 0.0_f64;
+    let mut all_have_weight = true;
+    let mut has_known_fraction = false;
+
+    for job in cohort {
+        visited = visited.saturating_add(job.visited);
+        written = written.saturating_add(job.written);
+        legacy_visited = legacy_visited.saturating_add(job.legacy_visited);
+        if let Some(total) = job.legacy_total {
+            legacy_total = Some(legacy_total.unwrap_or_default().saturating_add(total));
+        }
+        if let Some(est) = job.estimated_total {
+            estimated_total_sum = estimated_total_sum.saturating_add(est);
+            has_estimated_total = true;
+        }
+        max_revision = Some(max_revision.map_or(job.revision, |r| r.max(job.revision)));
+        requested_at = Some(requested_at.map_or(job.created_at, |t| t.min(job.created_at)));
+        updated_at = Some(updated_at.map_or(job.updated_at, |t| t.max(job.updated_at)));
+        if let Some(ft) = job.failed_at {
+            failed_at = Some(failed_at.map_or(ft, |t| t.max(ft)));
+        }
+        if let Some(st) = job.start_at {
+            start_at = Some(start_at.map_or(st, |t| t.min(st)));
+        }
+        if let Some(et) = job.end_at {
+            end_at = Some(end_at.map_or(et, |t| t.max(et)));
+        }
+        if job.attempts > max_attempts {
+            max_attempts = job.attempts;
+        }
+        if job.last_error.is_some() {
+            last_error = job.last_error.clone();
+        }
+        if job
+            .selectors
+            .iter()
+            .any(|s| matches!(s, RebuildSelector::All))
+        {
+            is_full = true;
+        }
+        is_web_backfill |= job.selectors.contains(&RebuildSelector::MissingWebCdn);
+        target_set.insert(job.target.clone());
+
+        let job_fraction = if job.done && job.failed_at.is_none() {
+            completed_jobs += 1;
+            has_known_fraction = true;
+            1.0
+        } else {
+            if !job.done {
+                pending_jobs += 1;
+            }
+            if let Some(total_chunks) = job.cursor_total_chunks
+                && total_chunks > 1
+            {
+                let chunk_visited = if job.cursor_chunk_visited > 0 {
+                    job.cursor_chunk_visited
+                } else if job.cursor_offset == 0 {
+                    job.visited
+                } else {
+                    0
+                };
+                if let Some(chunk_total) = job.cursor_chunk_total {
+                    has_known_fraction = true;
+                    let intra = if chunk_total > 0 {
+                        (chunk_visited as f64 / chunk_total as f64).clamp(0.0, 0.99)
+                    } else {
+                        0.99
+                    };
+                    ((job.cursor_offset as f64 + intra) / total_chunks as f64).clamp(0.0, 0.99)
+                } else if job.cursor_offset > 0 {
+                    has_known_fraction = true;
+                    (job.cursor_offset as f64 / total_chunks as f64).clamp(0.0, 0.99)
+                } else {
+                    0.0
+                }
+            } else if let Some(est) = job.estimated_total {
+                has_known_fraction = true;
+                if est > 0 {
+                    (job.visited as f64 / est as f64).clamp(0.0, 0.99)
+                } else {
+                    0.99
+                }
+            } else if job.selectors.len() > SELECTORS_PER_QUERY {
+                has_known_fraction = true;
+                (job.cursor_offset as f64 / job.selectors.len() as f64).clamp(0.0, 0.99)
+            } else {
+                0.0
+            }
+        };
+        unweighted_sum += job_fraction;
+
+        let job_weight = if job.done && job.failed_at.is_none() {
+            Some(job.estimated_total.unwrap_or(job.visited).max(0) as f64)
+        } else {
+            job.estimated_total
+                .or(job.cursor_chunk_total)
+                .map(|v| v.max(0) as f64)
+        };
+        if let Some(w) = job_weight {
+            weighted_total += w;
+            weighted_done += w * job_fraction;
+        } else {
+            all_have_weight = false;
+        }
+    }
+
+    let progress_percent = if has_known_fraction && total_jobs > 0 {
+        let ratio = if all_have_weight && weighted_total > 0.0 {
+            weighted_done / weighted_total
+        } else {
+            unweighted_sum / total_jobs as f64
+        };
+        let pct = (ratio * 100.0).round() as i64;
+        Some(pct.clamp(0, 99) as u8)
+    } else {
+        None
+    };
+
+    let status = if is_failed {
+        "failed"
+    } else if last_error.is_some() || max_attempts > 0 {
+        "retrying"
+    } else {
+        "running"
+    };
+
+    let scope = if is_full {
+        if start_at.is_some() && end_at.is_some() {
+            "range"
+        } else {
+            "all"
+        }
+    } else if is_web_backfill {
+        "web_backfill"
+    } else {
+        "incremental"
+    };
+
+    CdnRebuildStatus {
+        active: !is_failed,
+        status,
+        scope: Some(scope),
+        start_at,
+        end_at,
+        revision: max_revision,
+        requested_at,
+        updated_at,
+        failed_at,
+        last_completed_at,
+        progress_percent,
+        visited,
+        written,
+        legacy_total,
+        legacy_visited,
+        estimated_total: has_estimated_total.then_some(estimated_total_sum),
+        pending_jobs,
+        completed_jobs,
+        total_jobs,
+        targets: target_set.into_iter().collect(),
+        attempts: max_attempts,
+        last_error,
+    }
+}
+
+pub(crate) async fn rebuild_status(pool: &Pool) -> Result<CdnRebuildStatus, String> {
+    let client = pool.get().await.map_err(|e| e.to_string())?;
+    let last_completed_at: Option<DateTime<Utc>> = client
+        .query_one(
+            "SELECT MAX(completed_at)
+             FROM cdn_revision_job
+             WHERE completed_at IS NOT NULL AND failed_at IS NULL AND cancelled_at IS NULL",
+            &[],
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .get(0);
+
+    let active_rows = client
+        .query(
+            "SELECT id, revision, target, selectors, cursor, done, visited_count, written_count,
+                    estimated_total, attempts, last_error, created_at, updated_at, failed_at, batch_id,
+                    start_at, end_at
+             FROM cdn_revision_job
+             WHERE NOT done AND failed_at IS NULL AND cancelled_at IS NULL
+             ORDER BY id ASC",
+            &[],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !active_rows.is_empty() {
+        let mut cohort: Vec<RebuildJobSnapshot> =
+            active_rows.iter().map(job_snapshot_from_row).collect();
+        let batch_ids: Vec<Uuid> = active_rows
+            .iter()
+            .filter_map(|row| row.get::<_, Option<Uuid>>("batch_id"))
+            .collect();
+        if !batch_ids.is_empty() {
+            let sibling_rows = client
+                .query(
+                    "SELECT id, revision, target, selectors, cursor, done, visited_count, written_count,
+                            estimated_total, attempts, last_error, created_at, updated_at, failed_at, batch_id,
+                            start_at, end_at
+                     FROM cdn_revision_job
+                     WHERE batch_id = ANY($1) AND done = TRUE AND failed_at IS NULL AND cancelled_at IS NULL",
+                    &[&batch_ids],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            cohort.extend(sibling_rows.iter().map(job_snapshot_from_row));
+        }
+        return Ok(summarize_rebuild_cohort(&cohort, false, last_completed_at));
+    }
+
+    let failed_rows = client
+        .query(
+            "SELECT id, revision, target, selectors, cursor, done, visited_count, written_count,
+                    estimated_total, attempts, last_error, created_at, updated_at, failed_at, batch_id,
+                    start_at, end_at
+             FROM cdn_revision_job
+             WHERE failed_at IS NOT NULL AND cancelled_at IS NULL
+             ORDER BY failed_at DESC, id DESC",
+            &[],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !failed_rows.is_empty() {
+        let mut cohort: Vec<RebuildJobSnapshot> =
+            failed_rows.iter().map(job_snapshot_from_row).collect();
+        let batch_ids: Vec<Uuid> = failed_rows
+            .iter()
+            .filter_map(|row| row.get::<_, Option<Uuid>>("batch_id"))
+            .collect();
+        if !batch_ids.is_empty() {
+            let sibling_rows = client
+                .query(
+                    "SELECT id, revision, target, selectors, cursor, done, visited_count, written_count,
+                            estimated_total, attempts, last_error, created_at, updated_at, failed_at, batch_id,
+                            start_at, end_at
+                     FROM cdn_revision_job
+                     WHERE batch_id = ANY($1) AND done = TRUE AND failed_at IS NULL AND cancelled_at IS NULL",
+                    &[&batch_ids],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            cohort.extend(sibling_rows.iter().map(job_snapshot_from_row));
+        }
+        return Ok(summarize_rebuild_cohort(&cohort, true, last_completed_at));
+    }
+
+    Ok(CdnRebuildStatus::idle(last_completed_at))
+}
+
+pub(crate) async fn cancel_rebuild(pool: &Pool) -> Result<u64, String> {
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let _ = locked_revision(&tx).await?;
+    let cancelled = tx
+        .execute(
+            "UPDATE cdn_revision_job
+             SET done = TRUE,
+                 cancelled_at = clock_timestamp(),
+                 claim_token = NULL,
+                 lease_expires_at = NULL,
+                 updated_at = clock_timestamp()
+             WHERE cancelled_at IS NULL AND (NOT done OR failed_at IS NOT NULL)",
+            &[],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(cancelled)
+}
+
+pub(crate) async fn restart_rebuild(pool: &Pool) -> Result<bool, String> {
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let revision = locked_revision(&tx).await?;
+    let cancelled_rows = tx
+        .query(
+            "UPDATE cdn_revision_job
+             SET done = TRUE,
+                 cancelled_at = clock_timestamp(),
+                 claim_token = NULL,
+                 lease_expires_at = NULL,
+                 updated_at = clock_timestamp()
+             WHERE cancelled_at IS NULL AND (NOT done OR failed_at IS NOT NULL)
+             RETURNING target, selectors, start_at, end_at",
+            &[],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut jobs = BTreeMap::<_, BTreeSet<RebuildSelector>>::new();
+    if cancelled_rows.is_empty() {
+        for target in ["current_endpoint", "domain_asset"] {
+            jobs.entry((None, None, true, false, target.to_owned()))
+                .or_default()
+                .insert(RebuildSelector::All);
+        }
+    }
+    for row in cancelled_rows {
+        let target: String = row.get("target");
+        let start_at: Option<DateTime<Utc>> = row.get("start_at");
+        let end_at: Option<DateTime<Utc>> = row.get("end_at");
+        let mut selectors: Vec<RebuildSelector> = row
+            .get::<_, Option<Value>>("selectors")
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        if selectors.is_empty() || selectors.contains(&RebuildSelector::All) {
+            jobs.entry((start_at, end_at, true, false, target))
+                .or_default()
+                .insert(RebuildSelector::All);
+            continue;
+        }
+        if selectors.contains(&RebuildSelector::MissingWebCdn) {
+            jobs.entry((None, None, false, true, target.clone()))
+                .or_default()
+                .insert(RebuildSelector::MissingWebCdn);
+            selectors.retain(|selector| *selector != RebuildSelector::MissingWebCdn);
+        }
+        if !selectors.is_empty() {
+            jobs.entry((start_at, end_at, false, false, target))
+                .or_default()
+                .extend(selectors);
+        }
+    }
+    let mut batches = BTreeMap::new();
+    for ((start_at, end_at, full, web_backfill, target), selectors) in jobs {
+        let batch_id = *batches
+            .entry((start_at, end_at, full, web_backfill))
+            .or_insert_with(Uuid::new_v4);
+        let selectors: Vec<_> = selectors.into_iter().collect();
+        insert_job(
+            &tx, revision, &target, &selectors, batch_id, start_at, end_at,
+        )
+        .await?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -1178,8 +1756,27 @@ async fn enqueue_diff_jobs(
         endpoints.push(selector.clone());
         domains.push(selector);
     }
-    insert_job(client, revision, "current_endpoint", &endpoints).await?;
-    insert_job(client, revision, "domain_asset", &domains).await?;
+    let batch_id = Uuid::new_v4();
+    insert_job(
+        client,
+        revision,
+        "current_endpoint",
+        &endpoints,
+        batch_id,
+        None,
+        None,
+    )
+    .await?;
+    insert_job(
+        client,
+        revision,
+        "domain_asset",
+        &domains,
+        batch_id,
+        None,
+        None,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1188,12 +1785,19 @@ async fn insert_job(
     revision: i64,
     target: &str,
     selectors: &[RebuildSelector],
+    batch_id: Uuid,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
 ) -> Result<(), String> {
     if !selectors.is_empty() {
-        client.execute(
-            "INSERT INTO cdn_revision_job (kind, revision, target, selectors) VALUES ('rule', $1, $2, $3)",
-            &[&revision, &target, &json!(selectors)],
-        ).await.map_err(|error| error.to_string())?;
+        client
+            .execute(
+                "INSERT INTO cdn_revision_job (kind, revision, target, selectors, batch_id, start_at, end_at)
+                 VALUES ('rule', $1, $2, $3, $4, $5, $6)",
+                &[&revision, &target, &json!(selectors), &batch_id, &start_at, &end_at],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -1348,5 +1952,116 @@ mod tests {
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn summarize_rebuild_cohort_reports_running_retrying_failed_and_progress() {
+        let now = Utc::now();
+        let make = |target: &str,
+                    done: bool,
+                    visited: i64,
+                    written: i64,
+                    estimated_total: Option<i64>,
+                    attempts: i32,
+                    last_error: Option<&str>,
+                    failed_at: Option<DateTime<Utc>>| RebuildJobSnapshot {
+            revision: 5,
+            target: target.to_owned(),
+            selectors: vec![RebuildSelector::All],
+            cursor_offset: 0,
+            cursor_total_chunks: None,
+            cursor_chunk_visited: 0,
+            cursor_chunk_total: None,
+            legacy_total: None,
+            legacy_visited: 0,
+            done,
+            visited,
+            written,
+            estimated_total,
+            attempts,
+            last_error: last_error.map(str::to_owned),
+            created_at: now,
+            updated_at: now,
+            failed_at,
+            start_at: None,
+            end_at: None,
+        };
+
+        let running = summarize_rebuild_cohort(
+            &[
+                make("current_endpoint", true, 100, 12, Some(100), 0, None, None),
+                make("domain_asset", false, 50, 4, Some(100), 0, None, None),
+            ],
+            false,
+            Some(now),
+        );
+        assert_eq!(running.status, "running");
+        assert!(running.active);
+        assert_eq!(running.scope, Some("all"));
+        assert_eq!(running.progress_percent, Some(75));
+        assert_eq!(running.visited, 150);
+        assert_eq!(running.written, 16);
+        assert_eq!(running.estimated_total, Some(200));
+        assert_eq!(running.pending_jobs, 1);
+        assert_eq!(running.completed_jobs, 1);
+        assert_eq!(running.total_jobs, 2);
+
+        let retrying = summarize_rebuild_cohort(
+            &[make(
+                "current_endpoint",
+                false,
+                10,
+                1,
+                None,
+                2,
+                Some("ES timeout"),
+                None,
+            )],
+            false,
+            None,
+        );
+        assert_eq!(retrying.status, "retrying");
+        assert!(retrying.active);
+        assert_eq!(retrying.attempts, 2);
+        assert_eq!(retrying.progress_percent, None);
+        assert_eq!(retrying.last_error.as_deref(), Some("ES timeout"));
+
+        let failed = summarize_rebuild_cohort(
+            &[make(
+                "domain_asset",
+                true,
+                20,
+                0,
+                Some(100),
+                5,
+                Some("cluster blocked"),
+                Some(now),
+            )],
+            true,
+            None,
+        );
+        assert_eq!(failed.status, "failed");
+        assert!(!failed.active);
+        assert_eq!(failed.failed_at, Some(now));
+        assert_eq!(failed.progress_percent, Some(20));
+
+        // Multi-chunk job with an empty completed sibling should reflect intra-chunk progress
+        // instead of stalling at 50%.
+        let mut big_endpoint = make(
+            "current_endpoint",
+            false,
+            3_000_000,
+            2_900_000,
+            Some(4_000_000),
+            0,
+            None,
+            None,
+        );
+        big_endpoint.cursor_total_chunks = Some(2);
+        big_endpoint.cursor_chunk_visited = 3_000_000;
+        big_endpoint.cursor_chunk_total = Some(4_000_000);
+        let empty_domains = make("domain_asset", true, 0, 0, Some(0), 0, None, None);
+        let multi = summarize_rebuild_cohort(&[empty_domains, big_endpoint], false, None);
+        assert_eq!(multi.progress_percent, Some(38));
     }
 }

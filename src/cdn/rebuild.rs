@@ -5,7 +5,7 @@ use super::matcher::{CdnMatcher, RebuildSelector, normalize_domain, reversed_cdn
 use super::store::refresh_matcher;
 use super::{infer_domain, infer_endpoint};
 use crate::elasticsearch::ElasticsearchService;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,21 +16,85 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const SELECTORS_PER_QUERY: usize = 128;
-const PAGE_SIZE: usize = 128;
-const PAGES_PER_TICK: usize = 8;
-const TICK_BUDGET: Duration = Duration::from_secs(1);
+const MAX_CANDIDATE_QUERY_LEAVES: usize = 900;
+const CANDIDATE_PLAN_VERSION: u8 = 1;
+const PAGE_SIZE: usize = 512;
+const PAGES_PER_TICK: usize = 32;
+const TICK_BUDGET: Duration = Duration::from_secs(5);
 const LEASE_SECONDS: i64 = 120;
 // Leave time for checkpointing before another worker can claim a slow job.
 const JOB_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_REBUILD_ATTEMPTS: i32 = 5;
 
 const INPUTS_FIELD: &str = "cdn_input_keys";
 const INPUTS_VERSION: &str = "v1";
 const LONG_HEADER: &str = "long_header";
 
+const CDN_REBUILD_UPDATE_SCRIPT: &str = r#"
+    def curTs = ctx._source[params.ts_field];
+    if (params.ts_value == null) {
+        if (curTs != null) { ctx.op = 'noop'; return; }
+    } else if (curTs == null || !curTs.toString().equals(params.ts_value.toString())) {
+        ctx.op = 'noop';
+        return;
+    }
+    def old = ctx._source.cdn;
+    def next = params.doc.cdn;
+    if (old != null && next != null && ((old.rule_revision != null && next.rule_revision != null && ((Number) old.rule_revision).longValue() > ((Number) next.rule_revision).longValue()) || (old.range_revision != null && next.range_revision != null && ((Number) old.range_revision).longValue() > ((Number) next.range_revision).longValue()))) {
+        ctx.op = 'noop';
+        return;
+    }
+    ctx._source.putAll(params.doc);
+"#;
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 struct Cursor {
+    plan: Option<CandidatePlan>,
     offset: usize,
     after: Option<Value>,
+    pit: Option<String>,
+    total_chunks: Option<usize>,
+    chunk_visited: i64,
+    chunk_total: Option<i64>,
+    prior_chunks_visited: i64,
+    legacy_visited: i64,
+    legacy_total: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct CandidatePlan {
+    version: u8,
+    rule_revision: i64,
+    range_revision: i64,
+}
+
+impl Cursor {
+    fn use_matcher(&mut self, matcher: &CdnMatcher) -> Option<String> {
+        let plan = CandidatePlan {
+            version: CANDIDATE_PLAN_VERSION,
+            rule_revision: matcher.rule_revision,
+            range_revision: matcher.range_revision,
+        };
+        if self.plan == Some(plan) {
+            return None;
+        }
+        let previous_pit = self.pit.take();
+        *self = Self {
+            plan: Some(plan),
+            ..Self::default()
+        };
+        previous_pit
+    }
+
+    fn visited(&self) -> i64 {
+        self.prior_chunks_visited.saturating_add(self.chunk_visited)
+    }
+
+    fn estimated_total(&self) -> Option<i64> {
+        self.chunk_total
+            .map(|total| self.prior_chunks_visited.saturating_add(total))
+    }
 }
 
 struct RebuildJob {
@@ -40,6 +104,9 @@ struct RebuildJob {
     selectors: Vec<RebuildSelector>,
     cursor: Cursor,
     token: Uuid,
+    attempts: i32,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
 }
 
 pub(crate) async fn run_worker(pool: Pool, es: ElasticsearchService) {
@@ -74,33 +141,123 @@ pub(crate) async fn process_one_tick(
         return Ok(false);
     };
     let mut cursor = job.cursor.clone();
-    let mut visited = 0;
     let mut written = 0;
     let result = tokio::time::timeout(JOB_TIMEOUT, async {
         if active_matcher().rule_revision < job.revision {
             refresh_matcher(pool, false).await?;
         }
         let matcher = active_matcher();
-        rebuild_tick(es, &job, &matcher, &mut cursor, &mut visited, &mut written).await
+        if let Some(pit) = cursor.use_matcher(&matcher) {
+            es.close_cdn_rebuild_pit(&pit).await;
+        }
+        rebuild_tick(es, &job, &matcher, &mut cursor, &mut written).await
     })
     .await
     .unwrap_or_else(|_| Err("CDN rebuild tick timed out".into()));
     let client = pool.get().await.map_err(|error| error.to_string())?;
-    let done = result.as_ref().is_ok_and(|done| *done);
-    let retry = result.is_err();
-    let cursor = json!(cursor);
-    client.execute(
-        "UPDATE cdn_revision_job SET cursor = $3, done = $4, claim_token = NULL,
-         lease_expires_at = CASE WHEN $5 THEN clock_timestamp() + INTERVAL '10 seconds' ELSE NULL END
-         WHERE id = $1 AND claim_token = $2",
-        &[&job.id, &job.token, &cursor, &done, &retry],
-    ).await.map_err(|error| error.to_string())?;
+    let written_i64 = i64::try_from(written).unwrap_or(i64::MAX);
     match result {
-        Ok(_) => {
-            info!(event = "CdnRebuildTickCompleted", job_id = job.id, target = %job.target, visited, written, done)
+        Ok(done) => {
+            if done && let Some(pit) = cursor.pit.take() {
+                es.close_cdn_rebuild_pit(&pit).await;
+            }
+            let visited = cursor.visited();
+            let estimated_total = if done {
+                Some(visited)
+            } else {
+                cursor.estimated_total()
+            };
+            let cursor_json = json!(cursor);
+            client
+                .execute(
+                    "UPDATE cdn_revision_job
+                     SET cursor = $3,
+                         done = $4,
+                         completed_at = CASE WHEN $4 THEN clock_timestamp() ELSE completed_at END,
+                         visited_count = $5,
+                         written_count = written_count + $6,
+                         estimated_total = $7,
+                         attempts = 0,
+                         last_error = NULL,
+                         claim_token = NULL,
+                         lease_expires_at = NULL,
+                         updated_at = clock_timestamp()
+                     WHERE id = $1 AND claim_token = $2 AND cancelled_at IS NULL",
+                    &[
+                        &job.id,
+                        &job.token,
+                        &cursor_json,
+                        &done,
+                        &visited,
+                        &written_i64,
+                        &estimated_total,
+                    ],
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            info!(
+                event = "CdnRebuildTickCompleted",
+                job_id = job.id,
+                target = %job.target,
+                visited,
+                written,
+                done
+            );
         }
         Err(error) => {
-            warn!(event = "CdnRebuildJobRetry", job_id = job.id, target = %job.target, visited, written, %error)
+            let next_attempts = job.attempts.saturating_add(1);
+            let failed = next_attempts >= MAX_REBUILD_ATTEMPTS;
+            // Release any open PIT on failure so retries never reuse a stale snapshot.
+            if let Some(pit) = cursor.pit.take() {
+                es.close_cdn_rebuild_pit(&pit).await;
+            }
+            cursor.after = None;
+            cursor.chunk_visited = 0;
+            cursor.chunk_total = None;
+            if cursor.offset == 0 {
+                cursor.legacy_visited = 0;
+                cursor.legacy_total = None;
+            }
+            let visited = cursor.visited();
+            let cursor_json = json!(cursor);
+            let trimmed: String = error.chars().take(1000).collect();
+            client
+                .execute(
+                    "UPDATE cdn_revision_job
+                     SET cursor = $3,
+                         done = $4,
+                         visited_count = $5,
+                         written_count = written_count + $6,
+                         estimated_total = NULL,
+                         attempts = $7,
+                         last_error = $8,
+                         failed_at = CASE WHEN $4 THEN clock_timestamp() ELSE NULL END,
+                         claim_token = NULL,
+                         lease_expires_at = CASE WHEN $4 THEN NULL ELSE clock_timestamp() + INTERVAL '10 seconds' END,
+                         updated_at = clock_timestamp()
+                     WHERE id = $1 AND claim_token = $2 AND cancelled_at IS NULL",
+                    &[
+                        &job.id,
+                        &job.token,
+                        &cursor_json,
+                        &failed,
+                        &visited,
+                        &written_i64,
+                        &next_attempts,
+                        &trimmed,
+                    ],
+                )
+                .await
+                .map_err(|err| err.to_string())?;
+            warn!(
+                event = if failed { "CdnRebuildJobFailed" } else { "CdnRebuildJobRetry" },
+                job_id = job.id,
+                target = %job.target,
+                attempts = next_attempts,
+                visited,
+                written,
+                %error
+            );
         }
     }
     Ok(true)
@@ -112,13 +269,14 @@ async fn claim_job(pool: &Pool) -> Result<Option<RebuildJob>, String> {
     let row = client.query_opt(
         "WITH candidate AS (
            SELECT id FROM cdn_revision_job
-           WHERE done = FALSE AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+           WHERE done = FALSE AND failed_at IS NULL AND cancelled_at IS NULL
+             AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
            ORDER BY COALESCE(last_claimed_at, created_at), id FOR UPDATE SKIP LOCKED LIMIT 1
          ) UPDATE cdn_revision_job j
          SET claim_token = $1, lease_expires_at = NOW() + ($2::BIGINT * INTERVAL '1 second'),
-             last_claimed_at = clock_timestamp()
+             last_claimed_at = clock_timestamp(), updated_at = clock_timestamp()
          FROM candidate WHERE j.id = candidate.id
-         RETURNING j.id, j.revision, j.kind, j.target, j.selectors, j.changed_cidrs, j.changed_suffixes, j.cursor",
+         RETURNING j.id, j.revision, j.kind, j.target, j.selectors, j.changed_cidrs, j.changed_suffixes, j.cursor, j.attempts, j.start_at, j.end_at",
         &[&token, &LEASE_SECONDS],
     ).await.map_err(|error| error.to_string())?;
     let Some(row) = row else {
@@ -150,6 +308,9 @@ async fn claim_job(pool: &Pool) -> Result<Option<RebuildJob>, String> {
         selectors,
         cursor,
         token,
+        attempts: row.get("attempts"),
+        start_at: row.get("start_at"),
+        end_at: row.get("end_at"),
     }))
 }
 
@@ -236,7 +397,240 @@ fn cname_query(value: &str) -> Value {
     ])
 }
 
-fn build_filter_query(selectors: &[RebuildSelector], domains: bool) -> Value {
+fn build_time_range_filter(
+    domains: bool,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
+) -> Option<Value> {
+    if start_at.is_none() && end_at.is_none() {
+        return None;
+    }
+    let mut bounds = serde_json::Map::new();
+    if let Some(start) = start_at {
+        bounds.insert("gte".into(), json!(start.to_rfc3339()));
+    }
+    if let Some(end) = end_at {
+        bounds.insert("lt".into(), json!(end.to_rfc3339()));
+    }
+    let range_spec = Value::Object(bounds);
+    if domains {
+        Some(json!({
+            "bool": {
+                "should": [
+                    {"range": {"last_seen_at": range_spec.clone()}},
+                    {"range": {"last_resolved_at": range_spec}}
+                ],
+                "minimum_should_match": 1
+            }
+        }))
+    } else {
+        Some(json!({"range": {"last_seen": range_spec}}))
+    }
+}
+
+fn tls_name_candidates() -> [Value; 3] {
+    // The matcher trims both whitespace and trailing dots from stored SANs.
+    // Use presence so Elasticsearch also returns unnormalized legacy values.
+    [
+        json!({"exists": {"field": "tls_names"}}),
+        json!({"term": {"_ignored": "tls_names"}}),
+        json!({"term": {(INPUTS_FIELD): "default_tls_name"}}),
+    ]
+}
+
+fn tls_issuer_candidates() -> [Value; 2] {
+    [
+        json!({"exists": {"field": "tls_issuer"}}),
+        json!({"term": {(INPUTS_FIELD): "default_tls_issuer"}}),
+    ]
+}
+
+fn web_edge_query() -> Value {
+    json!({"nested": {"path": "web.technologies", "ignore_unmapped": true,
+        "query": {"terms": {"web.technologies.category": ["cdn", "waf"]}}}})
+}
+
+pub(super) fn missing_web_cdn_query() -> Value {
+    missing_field("cdn.status", web_edge_query())
+}
+
+fn header_input_query(name: &str) -> Value {
+    if name.contains(['*', '?']) {
+        wildcard_query(
+            INPUTS_FIELD,
+            &format!("header:{}", name.replace('\\', "\\\\")),
+        )
+    } else {
+        json!({"term": {(INPUTS_FIELD): format!("header:{name}")}})
+    }
+}
+
+fn wrap_candidate_clauses(clauses: Vec<Value>, time_filter: Option<&Value>) -> Value {
+    let mut filters = vec![should_query(clauses)];
+    if let Some(tf) = time_filter {
+        filters.push(tf.clone());
+    }
+    json!({"bool": {"filter": filters}})
+}
+
+fn query_leaves(query: &Value) -> usize {
+    if let Some(boolean) = query.get("bool").and_then(Value::as_object) {
+        return ["filter", "should", "must", "must_not"]
+            .into_iter()
+            .filter_map(|key| boolean.get(key).and_then(Value::as_array))
+            .flatten()
+            .map(query_leaves)
+            .sum();
+    }
+    query.pointer("/nested/query").map_or(1, query_leaves)
+}
+
+/// Expand a full/range manual rebuild (`RebuildSelector::All`) into chunked candidate queries
+/// covering every document that either has existing CDN state, needs initial evaluation/backfill,
+/// or can match any active rule in `matcher`. Skips unresolved domains and clean non-CDN records.
+fn build_all_candidate_chunks(
+    matcher: &CdnMatcher,
+    domains: bool,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
+) -> Vec<Value> {
+    let time_filter = build_time_range_filter(domains, start_at, end_at);
+    let mut clauses = Vec::new();
+    let mut legacy = Vec::new();
+
+    if domains {
+        // 1. Existing non-clean CDN / fronting state (may need update or expiration; skip already-expired records).
+        clauses.push(json!({"term": {"cdn.is_cdn": true}}));
+        clauses.push(json!({
+            "bool": {
+                "filter": [{"exists": {"field": "cdn.provider"}}],
+                "must_not": [{"term": {"cdn.status": "expired"}}]
+            }
+        }));
+        clauses.push(json!({"terms": {"cdn.status": ["confirmed", "likely", "suspected"]}}));
+        clauses.push(json!({"terms": {"cdn_fronting": ["full", "partial"]}}));
+        // 2. Resolved domains never evaluated or missing fronting / reversed CNAME key.
+        clauses.push(json!({
+            "bool": {
+                "filter": [{
+                    "bool": {
+                        "should": [
+                            {"exists": {"field": "cname"}},
+                            {"exists": {"field": "addresses"}}
+                        ],
+                        "minimum_should_match": 1
+                    }
+                }],
+                "should": [
+                    {"bool": {"must_not": [{"exists": {"field": "cdn.status"}}]}},
+                    {"bool": {"must_not": [{"exists": {"field": "cdn_fronting"}}]}},
+                    {"term": {"cdn.status": "unknown"}}
+                ],
+                "minimum_should_match": 1
+            }
+        }));
+        clauses.push(missing_field(
+            "cdn_cname_reversed",
+            json!({"exists": {"field": "cname"}}),
+        ));
+        // 3. Active domain/CNAME suffix rules.
+        for pattern in matcher.active_cname_patterns() {
+            clauses.push(cname_query(&pattern));
+        }
+        // 4. Active aggregated IP CIDRs on resolved addresses.
+        for cidr in matcher.active_cidrs() {
+            clauses.push(json!({"term": {"addresses": cidr}}));
+        }
+    } else {
+        // 1. Existing non-clean CDN state (may need update or expiration; skip already-expired records).
+        clauses.push(json!({"term": {"cdn.is_cdn": true}}));
+        clauses.push(json!({
+            "bool": {
+                "filter": [{"exists": {"field": "cdn.provider"}}],
+                "must_not": [{"term": {"cdn.status": "expired"}}]
+            }
+        }));
+        clauses.push(json!({"terms": {"cdn.status": ["confirmed", "likely", "suspected"]}}));
+        // 2. Legacy endpoints never evaluated or missing helper index fields.
+        legacy.push(json!({"bool": {"must_not": [{"exists": {"field": "cdn.status"}}]}}));
+        legacy.push(missing_field(
+            "asn_number",
+            json!({"exists": {"field": "asn"}}),
+        ));
+        if matcher.has_input_key_rules() {
+            legacy
+                .push(json!({"bool": {"must_not": [{"term": {(INPUTS_FIELD): INPUTS_VERSION}}]}}));
+        }
+        // 3. Web CDN/WAF detections.
+        clauses.push(web_edge_query());
+        // 4. Active ASN rules.
+        let active_asns = matcher.active_asns();
+        if !active_asns.is_empty() {
+            clauses.push(json!({"terms": {"asn_number": active_asns}}));
+        }
+        // 5. Active HTTP header rules.
+        let active_headers = matcher.active_header_names();
+        if !active_headers.is_empty() {
+            for name in active_headers {
+                clauses.push(header_input_query(name));
+            }
+            clauses.push(json!({"term": {(INPUTS_FIELD): LONG_HEADER}}));
+        }
+        // 6. Certificate inputs for active TLS name rules.
+        if matcher.has_tls_name_rules() {
+            clauses.extend(tls_name_candidates());
+        }
+        // 7. Active TLS issuer rules (only when custom issuer rules exist).
+        if matcher.has_tls_issuer_rules() {
+            clauses.extend(tls_issuer_candidates());
+        }
+        // 8. Active aggregated IP CIDRs.
+        for cidr in matcher.active_cidrs() {
+            clauses.push(json!({"term": {"ip": cidr}}));
+        }
+    }
+
+    let mut chunks = Vec::new();
+    let legacy_filter = if legacy.is_empty() {
+        None
+    } else {
+        let filter = should_query(legacy.clone());
+        chunks.push(wrap_candidate_clauses(legacy, time_filter.as_ref()));
+        Some(filter)
+    };
+    let mut cumulative_leaves = vec![0usize];
+    for clause in &clauses {
+        let next = cumulative_leaves.last().copied().unwrap_or(0) + query_leaves(clause);
+        cumulative_leaves.push(next);
+    }
+    let reserved = legacy_filter.as_ref().map_or(0, query_leaves)
+        + time_filter.as_ref().map_or(0, query_leaves);
+    for (index, chunk) in clauses.chunks(SELECTORS_PER_QUERY).enumerate() {
+        let from = index * SELECTORS_PER_QUERY;
+        let current = cumulative_leaves[from + chunk.len()] - cumulative_leaves[from];
+        // Exclude earlier candidates on the same PIT within a bounded query.
+        let budget = MAX_CANDIDATE_QUERY_LEAVES.saturating_sub(reserved + current);
+        let prior = cumulative_leaves[..=from].partition_point(|leaves| *leaves <= budget) - 1;
+        let mut exclude: Vec<_> = legacy_filter.iter().cloned().collect();
+        if prior > 0 {
+            exclude.push(should_query(clauses[..prior].to_vec()));
+        }
+        let mut query = wrap_candidate_clauses(chunk.to_vec(), time_filter.as_ref());
+        if !exclude.is_empty() {
+            query["bool"]["must_not"] = json!(exclude);
+        }
+        chunks.push(query);
+    }
+    chunks
+}
+
+fn build_filter_query(
+    selectors: &[RebuildSelector],
+    domains: bool,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
+) -> Value {
+    let time_filter = build_time_range_filter(domains, start_at, end_at);
     let mut should = Vec::new();
     let mut asns = Vec::new();
     let mut needs_indexed_inputs = false;
@@ -244,37 +638,32 @@ fn build_filter_query(selectors: &[RebuildSelector], domains: bool) -> Value {
     let ip_field = if domains { "addresses" } else { "ip" };
     for selector in selectors {
         match selector {
-            RebuildSelector::All => return json!({"match_all": {}}),
+            RebuildSelector::All => {
+                return match time_filter {
+                    Some(tf) => json!({"bool": {"filter": [tf]}}),
+                    None => json!({"match_all": {}}),
+                };
+            }
             RebuildSelector::Ip(cidr) => should.push(json!({"term": {(ip_field): cidr}})),
             RebuildSelector::Cname(value) => should.push(cname_query(value)),
             RebuildSelector::Asn(asn) => asns.push(*asn),
             RebuildSelector::Header(name) => {
                 needs_indexed_inputs = true;
                 has_header_selector = true;
-                if name.contains(['*', '?']) {
-                    should.push(wildcard_query(
-                        INPUTS_FIELD,
-                        &format!("header:{}", name.replace('\\', "\\\\")),
-                    ));
-                } else {
-                    should.push(json!({"term": {(INPUTS_FIELD): format!("header:{name}")}}));
-                }
+                should.push(header_input_query(name));
             }
             RebuildSelector::TlsName => {
                 needs_indexed_inputs = true;
-                should.push(json!({"exists": {"field": "tls_names"}}));
-                should.push(json!({"term": {"_ignored": "tls_names"}}));
-                should.push(json!({"term": {(INPUTS_FIELD): "default_tls_name"}}));
+                should.push(json!({"term": {"cdn.signals": "tls_name"}}));
+                should.extend(tls_name_candidates());
             }
             RebuildSelector::TlsIssuer => {
                 needs_indexed_inputs = true;
-                should.push(json!({"exists": {"field": "tls_issuer"}}));
-                should.push(json!({"term": {(INPUTS_FIELD): "default_tls_issuer"}}));
+                should.push(json!({"term": {"cdn.signals": "tls_issuer"}}));
+                should.extend(tls_issuer_candidates());
             }
-            RebuildSelector::Web => should.push(json!({
-                "nested": {"path": "web.technologies", "ignore_unmapped": true,
-                    "query": {"terms": {"web.technologies.category": ["cdn", "waf"]}}}
-            })),
+            RebuildSelector::Web => should.push(web_edge_query()),
+            RebuildSelector::MissingWebCdn => should.push(missing_web_cdn_query()),
         }
     }
     if !asns.is_empty() {
@@ -292,7 +681,46 @@ fn build_filter_query(selectors: &[RebuildSelector], domains: bool) -> Value {
     if has_header_selector {
         should.push(json!({"term": {(INPUTS_FIELD): LONG_HEADER}}));
     }
-    json!({"bool": {"filter": [should_query(should)]}})
+    wrap_candidate_clauses(should, time_filter.as_ref())
+}
+
+fn is_pit_missing(error: &str) -> bool {
+    error.contains("search_context_missing_exception")
+        || error.contains("resource_not_found_exception")
+        || error.contains("No search context found")
+        || error.contains("no such pit")
+        || (error.contains("point in time") && error.contains("404"))
+}
+
+fn rebuild_source_fields(domains: bool) -> Value {
+    if domains {
+        json!([
+            "domain",
+            "cname",
+            "addresses",
+            "cdn",
+            "cdn_fronting",
+            "cdn_cname_reversed",
+            "last_resolved_at"
+        ])
+    } else {
+        json!([
+            "ip",
+            "asn",
+            "asn_number",
+            "tls_names",
+            "tls_issuer",
+            "web",
+            "cdn",
+            "observed_at_ms",
+            INPUTS_FIELD,
+            "data.schema_version",
+            "data.evidence.module",
+            "data.evidence.result.response.headers",
+            "data.evidence.result.tls_default_cert",
+            "data.result.response.headers"
+        ])
+    }
 }
 
 async fn rebuild_tick(
@@ -300,7 +728,6 @@ async fn rebuild_tick(
     job: &RebuildJob,
     matcher: &CdnMatcher,
     cursor: &mut Cursor,
-    visited: &mut usize,
     written: &mut usize,
 ) -> Result<bool, String> {
     let domains = match job.target.as_str() {
@@ -308,7 +735,27 @@ async fn rebuild_tick(
         "domain_asset" => true,
         target => return Err(format!("unknown rebuild target: {target}")),
     };
-    if cursor.offset >= job.selectors.len() {
+    let is_all = job
+        .selectors
+        .iter()
+        .any(|selector| matches!(selector, RebuildSelector::All));
+    let all_chunks = if is_all {
+        build_all_candidate_chunks(matcher, domains, job.start_at, job.end_at)
+    } else {
+        Vec::new()
+    };
+    let total_units = if is_all {
+        all_chunks.len()
+    } else {
+        job.selectors.len()
+    };
+    if is_all {
+        cursor.total_chunks = Some(all_chunks.len());
+    }
+    if cursor.offset >= total_units {
+        if let Some(pit) = cursor.pit.take() {
+            es.close_cdn_rebuild_pit(&pit).await;
+        }
         return Ok(true);
     }
     if domains {
@@ -319,36 +766,82 @@ async fn rebuild_tick(
     } else {
         es.current_endpoint_index_name()
     };
-    let selector_end = (cursor.offset + SELECTORS_PER_QUERY).min(job.selectors.len());
-    let selectors = &job.selectors[cursor.offset..selector_end];
-    let query = build_filter_query(selectors, domains);
+    let source_fields = rebuild_source_fields(domains);
     let now = Utc::now().timestamp_millis();
     let started = Instant::now();
+    let empty_hits = Vec::new();
+    let mut pit_retries = 0_u8;
+
     for _ in 0..PAGES_PER_TICK {
+        if cursor.offset >= total_units {
+            return Ok(true);
+        }
+        let (query, next_offset) = if is_all {
+            (all_chunks[cursor.offset].clone(), cursor.offset + 1)
+        } else {
+            let selector_end = (cursor.offset + SELECTORS_PER_QUERY).min(job.selectors.len());
+            let selectors = &job.selectors[cursor.offset..selector_end];
+            (
+                build_filter_query(selectors, domains, job.start_at, job.end_at),
+                selector_end,
+            )
+        };
+        if cursor.pit.is_none() {
+            cursor.pit = Some(es.open_cdn_rebuild_pit(&index).await?);
+            cursor.after = None;
+            cursor.chunk_visited = 0;
+            cursor.chunk_total = None;
+        }
+        let legacy_phase = is_all && !domains && cursor.offset == 0;
+        let track_total = cursor.chunk_total.is_none();
         let mut body = json!({
             "size": PAGE_SIZE,
-            "track_total_hits": false,
-            "seq_no_primary_term": true,
+            "track_total_hits": track_total,
+            "pit": {"id": cursor.pit, "keep_alive": "5m"},
             "query": query,
-            "_source": if domains {
-                json!(["domain", "cname", "addresses", "cdn", "cdn_fronting", "cdn_cname_reversed"])
-            } else {
-                json!(["ip", "asn", "asn_number", "tls_names", "tls_issuer", "data", "web", "cdn", INPUTS_FIELD])
-            },
-            "sort": if domains {
-                json!([{"domain": "asc"}, {"scope_id": "asc"}])
-            } else {
-                json!([{"ip": "asc"}, {"port": "asc"}, {"endpoint_key": "asc"}, {"scope_type": "asc"}, {"scope_id": "asc"}])
-            }
+            "_source": source_fields,
+            "sort": ["_shard_doc"]
         });
         if let Some(after) = &cursor.after {
             body["search_after"] = after.clone();
         }
-        let response = es.cdn_rebuild_search(&index, &body).await?;
+        let response = match es.cdn_rebuild_pit_search(&body).await {
+            Ok(resp) => {
+                pit_retries = 0;
+                resp
+            }
+            Err(error) if is_pit_missing(&error) && pit_retries < 2 => {
+                pit_retries += 1;
+                cursor.pit = None;
+                cursor.after = None;
+                cursor.chunk_visited = 0;
+                cursor.chunk_total = None;
+                if legacy_phase {
+                    cursor.legacy_visited = 0;
+                    cursor.legacy_total = None;
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(pit_id) = response.get("pit_id").and_then(Value::as_str) {
+            cursor.pit = Some(pit_id.to_owned());
+        }
+        if track_total
+            && let Some(total) = response
+                .pointer("/hits/total/value")
+                .and_then(Value::as_u64)
+                .and_then(|v| i64::try_from(v).ok())
+        {
+            cursor.chunk_total = Some(total);
+            if legacy_phase {
+                cursor.legacy_total = Some(total);
+            }
+        }
         let hits = response
             .pointer("/hits/hits")
             .and_then(Value::as_array)
-            .ok_or_else(|| "CDN rebuild search response missing hits".to_owned())?;
+            .unwrap_or(&empty_hits);
         let next = hits
             .last()
             .map(|hit| {
@@ -378,29 +871,66 @@ async fn rebuild_tick(
                 .get("_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "CDN rebuild hit missing id".to_owned())?;
-            let seq_no = hit
-                .get("_seq_no")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "CDN rebuild hit missing sequence number".to_owned())?;
-            let primary_term = hit
-                .get("_primary_term")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "CDN rebuild hit missing primary term".to_owned())?;
-            bulk.push_str(&json!({"update": {"_index": index, "_id": id, "if_seq_no": seq_no, "if_primary_term": primary_term}}).to_string());
+            let (ts_field, ts_value) = if domains {
+                (
+                    "last_resolved_at",
+                    source
+                        .get("last_resolved_at")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                )
+            } else {
+                (
+                    "observed_at_ms",
+                    source.get("observed_at_ms").cloned().unwrap_or(Value::Null),
+                )
+            };
+            bulk.push_str(
+                &json!({"update": {"_index": index, "_id": id, "retry_on_conflict": 5}})
+                    .to_string(),
+            );
             bulk.push('\n');
-            bulk.push_str(&json!({"doc": doc}).to_string());
+            bulk.push_str(
+                &json!({
+                    "script": {
+                        "lang": "painless",
+                        "source": CDN_REBUILD_UPDATE_SCRIPT,
+                        "params": {
+                            "ts_field": ts_field,
+                            "ts_value": ts_value,
+                            "doc": doc,
+                        }
+                    }
+                })
+                .to_string(),
+            );
             bulk.push('\n');
             count += 1;
         }
         if count > 0 {
-            check_bulk_update_response(&es.raw_bulk(&bulk).await?, count)?;
+            *written += check_bulk_update_response(&es.raw_bulk(&bulk).await?, count)?;
         }
-        *visited += hits.len();
-        *written += count;
+        cursor.chunk_visited = cursor
+            .chunk_visited
+            .saturating_add(i64::try_from(hits.len()).unwrap_or(i64::MAX));
+        if legacy_phase {
+            cursor.legacy_visited = cursor.chunk_visited;
+        }
         if hits.len() < PAGE_SIZE {
-            cursor.offset = selector_end;
+            cursor.prior_chunks_visited = cursor
+                .prior_chunks_visited
+                .saturating_add(cursor.chunk_visited);
+            cursor.chunk_visited = 0;
+            cursor.chunk_total = None;
+            cursor.offset = next_offset;
             cursor.after = None;
-            return Ok(cursor.offset == job.selectors.len());
+            if cursor.offset >= total_units {
+                return Ok(true);
+            }
+            if started.elapsed() >= TICK_BUDGET {
+                break;
+            }
+            continue;
         }
         cursor.after = next.cloned();
         if started.elapsed() >= TICK_BUDGET {
@@ -410,21 +940,38 @@ async fn rebuild_tick(
     Ok(false)
 }
 
+fn has_web_cdn_or_waf(source: &Value) -> bool {
+    source
+        .pointer("/web/technologies")
+        .and_then(Value::as_array)
+        .is_some_and(|techs| {
+            techs.iter().any(|tech| {
+                matches!(
+                    tech.get("category").and_then(Value::as_str),
+                    Some("cdn" | "waf")
+                )
+            })
+        })
+}
+
 fn endpoint_update(source: &Value, matcher: &CdnMatcher, now: i64) -> Value {
     let tls_names = source
         .get("tls_names")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+        .filter(|arr| !arr.is_empty())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let data = source.get("data");
     let headers = extract_http_headers(data);
     let cert = extract_tls_default_cert(data);
-    let web = source
-        .get("web")
-        .filter(|value| !value.is_null())
+    let web = has_web_cdn_or_waf(source)
+        .then(|| source.get("web"))
+        .flatten()
         .and_then(|value| serde_json::from_value(value.clone()).ok());
     let asn = source.get("asn").and_then(Value::as_str);
     let cdn = infer_endpoint(
@@ -457,8 +1004,35 @@ fn endpoint_update(source: &Value, matcher: &CdnMatcher, now: i64) -> Value {
     {
         doc["asn_number"] = json!(number);
     }
-    set_cdn_if_changed(&mut doc, source, json!(cdn));
+    set_cdn_if_changed(&mut doc, source, &cdn);
     doc
+}
+
+fn domain_has_positive_cdn(source: &Value) -> bool {
+    if source
+        .pointer("/cdn/is_cdn")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if matches!(
+        source.pointer("/cdn/status").and_then(Value::as_str),
+        Some("confirmed" | "likely" | "suspected")
+    ) {
+        return true;
+    }
+    if source.pointer("/cdn/status").and_then(Value::as_str) != Some("expired")
+        && source
+            .pointer("/cdn/provider")
+            .is_some_and(|value| !value.is_null())
+    {
+        return true;
+    }
+    matches!(
+        source.get("cdn_fronting").and_then(Value::as_str),
+        Some("full" | "partial")
+    )
 }
 
 fn domain_update(source: &Value, matcher: &CdnMatcher, now: i64) -> Value {
@@ -469,6 +1043,7 @@ fn domain_update(source: &Value, matcher: &CdnMatcher, now: i64) -> Value {
     let cname_chain = source
         .get("cname")
         .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
         .map(|name| vec![name.to_owned()])
         .unwrap_or_default();
     let addresses = source
@@ -479,6 +1054,9 @@ fn domain_update(source: &Value, matcher: &CdnMatcher, now: i64) -> Value {
         .filter_map(Value::as_str)
         .filter_map(|ip| ip.parse::<IpAddr>().ok())
         .collect::<Vec<_>>();
+    if cname_chain.is_empty() && addresses.is_empty() && !domain_has_positive_cdn(source) {
+        return json!({});
+    }
     let (cdn, fronting) = infer_domain(
         domain,
         &cname_chain,
@@ -500,16 +1078,53 @@ fn domain_update(source: &Value, matcher: &CdnMatcher, now: i64) -> Value {
     if source.get("cdn_fronting").and_then(Value::as_str) != Some(fronting.as_str()) {
         doc["cdn_fronting"] = json!(fronting.as_str());
     }
-    set_cdn_if_changed(&mut doc, source, json!(cdn));
+    set_cdn_if_changed(&mut doc, source, &cdn);
     doc
 }
 
-fn set_cdn_if_changed(doc: &mut Value, source: &Value, cdn: Value) {
-    let changed = source
-        .get("cdn")
-        .and_then(Value::as_object)
-        .is_none_or(|old| {
-            cdn.as_object().is_none_or(|new| {
+fn is_unchanged_clean_none(
+    old: &serde_json::Map<String, Value>,
+    cdn: &super::model::CdnInference,
+) -> bool {
+    cdn.status == super::model::CdnStatus::None
+        && !cdn.is_cdn
+        && cdn.provider.is_none()
+        && cdn.providers.is_empty()
+        && cdn.kind.is_none()
+        && cdn.score == 0
+        && cdn.signals.is_empty()
+        && !cdn.layered
+        && !cdn.conflict
+        && cdn.ip_provider.is_none()
+        && cdn.evidence.is_empty()
+        && old.get("status").and_then(Value::as_str) == Some("none")
+        && old.get("is_cdn").and_then(Value::as_bool) == Some(false)
+        && old.get("provider").is_none_or(Value::is_null)
+        && old
+            .get("providers")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        && old.get("kind").is_none_or(Value::is_null)
+        && old.get("score").and_then(Value::as_i64) == Some(0)
+        && old
+            .get("signals")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        && old.get("layered").and_then(Value::as_bool) == Some(false)
+        && old.get("conflict").and_then(Value::as_bool) == Some(false)
+        && old.get("ip_provider").is_none_or(Value::is_null)
+        && old
+            .get("evidence")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        && old.get("web_ruleset_revision").and_then(Value::as_i64) == Some(cdn.web_ruleset_revision)
+}
+
+fn set_cdn_if_changed(doc: &mut Value, source: &Value, cdn: &super::model::CdnInference) {
+    let previous = source.get("cdn");
+    if let Some(preserved_expired) = cdn.preserve_expired_from(previous) {
+        let changed = previous.and_then(Value::as_object).is_none_or(|old| {
+            preserved_expired.as_object().is_none_or(|new| {
                 new.iter().any(|(key, value)| {
                     !matches!(
                         key.as_str(),
@@ -518,17 +1133,42 @@ fn set_cdn_if_changed(doc: &mut Value, source: &Value, cdn: Value) {
                 })
             })
         });
+        if changed {
+            doc["cdn"] = preserved_expired;
+        }
+        return;
+    }
+    if let Some(old) = previous.and_then(Value::as_object)
+        && is_unchanged_clean_none(old, cdn)
+    {
+        return;
+    }
+    let cdn_value = json!(cdn);
+    let changed = previous.and_then(Value::as_object).is_none_or(|old| {
+        cdn_value.as_object().is_none_or(|new| {
+            new.iter().any(|(key, value)| {
+                !matches!(
+                    key.as_str(),
+                    "evaluated_at" | "range_revision" | "rule_revision"
+                ) && old.get(key) != Some(value)
+            })
+        })
+    });
     if changed {
-        doc["cdn"] = cdn;
+        doc["cdn"] = cdn_value;
     }
 }
 
-pub(super) fn check_bulk_update_response(response: &Value, expected: usize) -> Result<(), String> {
+pub(super) fn check_bulk_update_response(
+    response: &Value,
+    expected: usize,
+) -> Result<usize, String> {
     let items = response
         .get("items")
         .and_then(Value::as_array)
         .ok_or_else(|| "CDN bulk update response missing items".to_owned())?;
     let mut failures = Vec::new();
+    let mut updated = 0;
     for item in items {
         let Some(update) = item.get("update") else {
             if failures.len() < 3 {
@@ -541,6 +1181,7 @@ pub(super) fn check_bulk_update_response(response: &Value, expected: usize) -> R
             && update.pointer("/error/type").and_then(Value::as_str)
                 == Some("document_missing_exception");
         if deleted || status.is_some_and(|s| (200..300).contains(&s)) {
+            updated += usize::from(update.get("result").and_then(Value::as_str) == Some("updated"));
             continue;
         }
         if failures.len() < 3 {
@@ -568,7 +1209,7 @@ pub(super) fn check_bulk_update_response(response: &Value, expected: usize) -> R
             failures.join("; ")
         ));
     }
-    Ok(())
+    Ok(updated)
 }
 
 #[cfg(test)]
@@ -578,7 +1219,12 @@ mod tests {
 
     #[test]
     fn fixed_suffix_uses_indexed_prefix_and_candidates_for_legacy_records() {
-        let query = build_filter_query(&[RebuildSelector::Cname("*.edge.example".into())], true);
+        let query = build_filter_query(
+            &[RebuildSelector::Cname("*.edge.example".into())],
+            true,
+            None,
+            None,
+        );
         let serialized = query.to_string();
         assert!(serialized.contains(r#""cdn_cname_reversed":"example.edge.""#));
         assert!(serialized.contains(r#""domain_reversed":"example.edge.""#));
@@ -833,6 +1479,36 @@ mod tests {
         let denied = actix_test::call_service(&app, request(2)).await;
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
         assert_eq!(pending_jobs().await.unwrap().get::<_, i64>(0), 0);
+
+        let tls_legacy = json!({
+            "ip": "192.0.2.42", "port": 443, "cdn_input_keys": ["v1"],
+            "tls_names": ["EDGE.CLOUDFLARE.COM. "], "cdn": {"status": "none", "is_cdn": false}
+        });
+        let clean = json!({
+            "ip": "192.0.2.43", "port": 443, "cdn_input_keys": ["v1"],
+            "cdn": {"status": "none", "is_cdn": false}
+        });
+        let mut bulk = format!(
+            "{}\n{}\n",
+            json!({"index": {"_index": endpoints, "_id": "tls-legacy"}}),
+            tls_legacy
+        );
+        bulk.push_str(&format!(
+            "{}\n{}\n",
+            json!({"index": {"_index": endpoints, "_id": "legacy-no-cdn"}}),
+            json!({"ip": "192.0.2.45", "port": 443})
+        ));
+        for id in 0..1024 {
+            bulk.push_str(&format!(
+                "{}\n{}\n",
+                json!({"index": {"_index": endpoints, "_id": format!("clean-{id}")}}),
+                clean
+            ));
+        }
+        let response = es.raw_bulk(&bulk).await.unwrap();
+        assert_eq!(response["errors"], false);
+        refresh().await.unwrap().error_for_status().unwrap();
+
         let (first, second) = tokio::join!(
             actix_test::call_service(&app, request(1)),
             actix_test::call_service(&app, request(1))
@@ -868,6 +1544,142 @@ mod tests {
             assert!(process_one_tick(&pool, &es).await.unwrap());
         }
         assert_eq!(pending_jobs().await.unwrap().get::<_, i64>(0), 0);
+        let full_stats = client
+            .query(
+                "SELECT target, visited_count, cursor FROM cdn_revision_job WHERE selectors = $1 ORDER BY target",
+                &[&json!([RebuildSelector::All])],
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_stats[0].get::<_, i64>("visited_count"), 3);
+        let endpoint_cursor: Value = full_stats[0].get("cursor");
+        assert_eq!(endpoint_cursor["legacy_total"], 1);
+        assert_eq!(endpoint_cursor["legacy_visited"], 1);
+        assert_eq!(full_stats[1].get::<_, i64>("visited_count"), 130);
+        let rebuilt: Value = http
+            .get(format!("{url}/{endpoints}/_doc/tls-legacy"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            rebuilt.pointer("/_source/cdn/provider"),
+            Some(&json!("cloudflare"))
+        );
+
+        let data = json!({"result": {"response": {"headers": {"server": "cloudflare"}}}});
+        let legacy = json!({
+            "ip": "192.0.2.44", "port": 443, "data": data,
+            "web": crate::web_detection::infer(Some("http"), None, Some(&data), 443, 100, None)
+        });
+        let response = es
+            .raw_bulk(&format!(
+                "{}\n{}\n{}\n{}\n",
+                json!({"index": {"_index": endpoints, "_id": "web-backfill"}}),
+                legacy,
+                json!({"index": {"_index": endpoints, "_id": "expired-header-conflict"}}),
+                json!({"ip":"192.0.2.46","port":443,
+                    "cdn":{"status":"expired","is_cdn":false,"conflict":true,"provider":"cloudflare"}})
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response["errors"], false, "{response}");
+        refresh().await.unwrap().error_for_status().unwrap();
+        let coverage_request = || {
+            let request = actix_test::TestRequest::get()
+                .uri("/api/cdn/coverage")
+                .to_request();
+            request.extensions_mut().insert(crate::admin::UserBaseI {
+                id: 1,
+                username: "cdn-fixture".into(),
+                role: 1,
+                email: None,
+                limit_login: false,
+                enable_2fa: false,
+            });
+            request
+        };
+        let coverage: Value = actix_test::call_and_read_body_json(&app, coverage_request()).await;
+        assert_eq!(
+            coverage.pointer("/data/web_backfill_candidates"),
+            Some(&json!(1))
+        );
+        assert_eq!(coverage.pointer("/data/total_conflicts"), Some(&json!(0)));
+        assert!(store::enqueue_web_cdn_backfill(&pool).await.unwrap());
+        assert!(!store::enqueue_web_cdn_backfill(&pool).await.unwrap());
+        let pending = store::rebuild_status(&pool).await.unwrap();
+        assert_eq!(pending.scope, Some("web_backfill"));
+        assert_eq!(pending.targets, ["current_endpoint"]);
+        assert!(store::restart_rebuild(&pool).await.unwrap());
+        assert_eq!(
+            store::rebuild_status(&pool).await.unwrap().scope,
+            Some("web_backfill")
+        );
+        assert!(process_one_tick(&pool, &es).await.unwrap());
+        assert_eq!(pending_jobs().await.unwrap().get::<_, i64>(0), 0);
+        let rebuilt: Value = http
+            .get(format!("{url}/{endpoints}/_doc/web-backfill"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            rebuilt.pointer("/_source/cdn/provider"),
+            Some(&json!("cloudflare"))
+        );
+        assert_eq!(
+            rebuilt.pointer("/_source/cdn/status"),
+            Some(&json!("suspected"))
+        );
+        refresh().await.unwrap().error_for_status().unwrap();
+        let coverage: Value = actix_test::call_and_read_body_json(&app, coverage_request()).await;
+        assert_eq!(
+            coverage.pointer("/data/web_backfill_candidates"),
+            Some(&json!(0))
+        );
+        assert_eq!(coverage.pointer("/data/total_conflicts"), Some(&json!(1)));
+        assert_eq!(coverage.pointer("/data/distinct_ips"), Some(&json!(1)));
+
+        let start_at = Utc::now() - Duration::from_secs(86400 * 2);
+        let end_at = start_at + Duration::from_secs(86400);
+        assert!(
+            store::enqueue_full_rebuild_with_range(&pool, Some(start_at), Some(end_at))
+                .await
+                .unwrap()
+        );
+        let network_rule = serde_json::from_value(json!({
+            "provider_id": "edge-test", "signal": "ip_range", "strength": "strong", "value": "192.0.2.0/24"
+        })).unwrap();
+        store::create_rule(&pool, &network_rule, 1).await.unwrap();
+        assert!(store::restart_rebuild(&pool).await.unwrap());
+        let jobs = client.query("SELECT target, selectors, start_at, end_at FROM cdn_revision_job WHERE NOT done ORDER BY target", &[]).await.unwrap();
+        assert_eq!(jobs.len(), 4);
+        for job in jobs {
+            let selectors: Value = job.get("selectors");
+            let start: Option<DateTime<Utc>> = job.get("start_at");
+            let end: Option<DateTime<Utc>> = job.get("end_at");
+            if selectors == json!([RebuildSelector::All]) {
+                assert_eq!(
+                    start.map(|v| v.timestamp_micros()),
+                    Some(start_at.timestamp_micros())
+                );
+                assert_eq!(
+                    end.map(|v| v.timestamp_micros()),
+                    Some(end_at.timestamp_micros())
+                );
+            } else {
+                assert_eq!(
+                    selectors,
+                    json!([RebuildSelector::Ip("192.0.2.0/24".into())])
+                );
+                assert!(start.is_none() && end.is_none());
+            }
+        }
+
         for path in [
             format!("{domains},{endpoints},{execution_endpoints},{name}"),
             format!("_data_stream/{dns_stream}"),
@@ -892,11 +1704,12 @@ mod tests {
         let ok = json!({
             "errors": false,
             "items": [
-                {"update": {"status": 200}},
+                {"update": {"status": 200, "result": "updated"}},
+                {"update": {"status": 200, "result": "noop"}},
                 {"update": {"status": 404, "error": {"type": "document_missing_exception"}}}
             ]
         });
-        assert!(check_bulk_update_response(&ok, 2).is_ok());
+        assert_eq!(check_bulk_update_response(&ok, 3).unwrap(), 1);
 
         let blocked = json!({
             "errors": true,
@@ -916,10 +1729,294 @@ mod tests {
         let err = check_bulk_update_response(&blocked, 2).unwrap_err();
         assert!(err.contains("429"));
         assert!(err.contains("cluster_block_exception"));
-        assert!(check_bulk_update_response(&ok, 3).is_err());
+        assert!(check_bulk_update_response(&ok, 4).is_err());
         assert!(check_bulk_update_response(
             &json!({"items": [{"update": {"status": 404, "error": {"type": "index_not_found_exception"}}}]}),
             1,
         ).is_err());
+    }
+
+    #[test]
+    fn filter_query_applies_time_range_for_endpoints_and_domains() {
+        let start = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let all_no_range = build_filter_query(&[RebuildSelector::All], false, None, None);
+        assert_eq!(all_no_range, json!({"match_all": {}}));
+
+        let endpoint_query =
+            build_filter_query(&[RebuildSelector::All], false, Some(start), Some(end));
+        assert_eq!(
+            endpoint_query,
+            json!({
+                "bool": {
+                    "filter": [{
+                        "range": {
+                            "last_seen": {
+                                "gte": start.to_rfc3339(),
+                                "lt": end.to_rfc3339()
+                            }
+                        }
+                    }]
+                }
+            })
+        );
+
+        let domain_query =
+            build_filter_query(&[RebuildSelector::All], true, Some(start), Some(end));
+        assert_eq!(
+            domain_query,
+            json!({
+                "bool": {
+                    "filter": [{
+                        "bool": {
+                            "should": [
+                                {"range": {"last_seen_at": {"gte": start.to_rfc3339(), "lt": end.to_rfc3339()}}},
+                                {"range": {"last_resolved_at": {"gte": start.to_rfc3339(), "lt": end.to_rfc3339()}}}
+                            ],
+                            "minimum_should_match": 1
+                        }
+                    }]
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn all_candidate_chunks_push_down_active_rules_and_avoid_full_scans() {
+        let matcher = CdnMatcher::builtin();
+        let start = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let endpoint_chunks = build_all_candidate_chunks(&matcher, false, Some(start), Some(end));
+        assert!(!endpoint_chunks.is_empty());
+        let endpoint_serialized = json!(endpoint_chunks).to_string();
+        assert!(!endpoint_serialized.contains("match_all"));
+        assert!(endpoint_serialized.contains(r#""exists":{"field":"tls_names"}"#));
+        assert!(endpoint_serialized.contains(r#""cdn.is_cdn":true"#));
+        assert!(endpoint_serialized.contains(r#""asn_number""#));
+        assert!(endpoint_serialized.contains(r#""last_seen""#));
+        assert!(endpoint_serialized.contains(r#""web.technologies.category""#));
+
+        let domain_chunks = build_all_candidate_chunks(&matcher, true, Some(start), Some(end));
+        assert!(!domain_chunks.is_empty());
+        let domain_serialized = json!(domain_chunks).to_string();
+        assert!(!domain_serialized.contains("match_all"));
+        assert!(domain_serialized.contains(r#""cdn_fronting""#));
+        assert!(domain_serialized.contains(r#""domain_reversed""#));
+        assert!(domain_serialized.contains(r#""last_seen_at""#));
+        assert!(domain_serialized.contains(r#""last_resolved_at""#));
+
+        // Both paths accept raw SANs with trailing dots or whitespace.
+        let tls_query = build_filter_query(&[RebuildSelector::TlsName], false, None, None);
+        let tls_serialized = tls_query.to_string();
+        assert!(tls_serialized.contains(r#""exists":{"field":"tls_names"}"#));
+        assert!(tls_serialized.contains(r#""cdn.signals":"tls_name""#));
+
+        // Bounded chunking when matcher has > SELECTORS_PER_QUERY CIDRs.
+        let mut rules = crate::cdn::matcher::builtin_rules();
+        rules.push(RuleDef {
+            id: "many-cidrs".into(),
+            provider: "cloudflare".into(),
+            kind: crate::cdn::model::CdnKind::Cdn,
+            signal: crate::cdn::model::CdnSignal::IpRange,
+            strength: crate::cdn::model::EvidenceStrength::Strong,
+            dedicated: true,
+            values: (0..260).map(|i| format!("10.{}.1.0/24", i % 250)).collect(),
+            source: "custom".into(),
+            override_rule_id: None,
+            enabled: true,
+            note: String::new(),
+        });
+        let big_matcher =
+            CdnMatcher::compile(&crate::cdn::matcher::builtin_providers(), &rules, 1, 2);
+        let big_chunks = build_all_candidate_chunks(&big_matcher, false, None, None);
+        assert!(big_chunks.len() >= 2);
+        for (index, chunk) in big_chunks.iter().enumerate() {
+            let clauses = chunk
+                .pointer("/bool/filter/0/bool/should")
+                .and_then(Value::as_array)
+                .unwrap();
+            assert!(clauses.len() <= SELECTORS_PER_QUERY);
+            if index > 0 {
+                assert_eq!(
+                    chunk.pointer("/bool/must_not/0"),
+                    big_chunks[0].pointer("/bool/filter/0")
+                );
+            }
+            assert!(query_leaves(chunk) <= MAX_CANDIDATE_QUERY_LEAVES);
+        }
+    }
+
+    #[test]
+    fn cursor_keeps_progress_only_for_the_same_candidate_plan() {
+        let matcher = CdnMatcher::builtin();
+        let mut cursor = Cursor {
+            offset: 2,
+            after: Some(json!([500])),
+            pit: Some("legacy-pit".into()),
+            chunk_visited: 500,
+            prior_chunks_visited: 1000,
+            chunk_total: Some(2000),
+            ..Cursor::default()
+        };
+        assert_eq!(cursor.use_matcher(&matcher).as_deref(), Some("legacy-pit"));
+        assert_eq!(cursor.visited(), 0);
+        cursor.offset = 1;
+        cursor.after = Some(json!([5]));
+        cursor.pit = Some("current-pit".into());
+        cursor.chunk_visited = 5;
+        assert!(cursor.use_matcher(&matcher).is_none());
+        assert_eq!(cursor.visited(), 5);
+        assert_eq!(cursor.after, Some(json!([5])));
+        let updated =
+            CdnMatcher::compile(&[], &[], matcher.range_revision, matcher.rule_revision + 1);
+        assert_eq!(cursor.use_matcher(&updated).as_deref(), Some("current-pit"));
+        assert_eq!(cursor.offset, 0);
+        assert_eq!(cursor.visited(), 0);
+        assert_eq!(cursor.estimated_total(), None);
+        assert!(cursor.after.is_none());
+    }
+
+    #[test]
+    fn unresolved_clean_domains_are_skipped_while_stale_cdn_is_cleared() {
+        let matcher = CdnMatcher::builtin();
+        let unresolved_clean = json!({
+            "domain": "candidate.example",
+            "addresses": []
+        });
+        assert_eq!(domain_update(&unresolved_clean, &matcher, 100), json!({}));
+
+        let unresolved_already_unknown = json!({
+            "domain": "candidate.example",
+            "addresses": [],
+            "cdn": {"status": "unknown", "is_cdn": false},
+            "cdn_fronting": "none"
+        });
+        assert_eq!(
+            domain_update(&unresolved_already_unknown, &matcher, 100),
+            json!({})
+        );
+
+        let unresolved_stale_cdn = json!({
+            "domain": "former-cdn.example",
+            "addresses": [],
+            "cdn": {
+                "status": "confirmed",
+                "is_cdn": true,
+                "provider": "cloudflare",
+                "providers": ["cloudflare"],
+                "kind": "cdn",
+                "score": 80,
+                "signals": ["ip_range"],
+                "evidence": [{"provider": "cloudflare", "kind": "cdn", "signal": "ip_range", "strength": "strong", "rule_id": "cf", "field_path": "addresses", "excerpt": "1.1.1.1"}]
+            },
+            "cdn_fronting": "full"
+        });
+        let expired = domain_update(&unresolved_stale_cdn, &matcher, 100);
+        assert_eq!(expired["cdn_fronting"], json!("none"));
+        assert_eq!(expired["cdn"]["is_cdn"], json!(false));
+        assert_eq!(expired["cdn"]["status"], json!("expired"));
+        assert_eq!(expired["cdn"]["provider"], json!("cloudflare"));
+        assert_eq!(expired["cdn"]["evidence"].as_array().unwrap().len(), 1);
+
+        // Once expired, re-evaluating an unresolved domain is a no-op.
+        let mut already_expired = unresolved_stale_cdn.clone();
+        already_expired["cdn"] = expired["cdn"].clone();
+        already_expired["cdn_fronting"] = json!("none");
+        assert_eq!(domain_update(&already_expired, &matcher, 200), json!({}));
+
+        // Endpoint whose rule was removed also expires while preserving historical provider/evidence,
+        // and recovers to active status if a rule matches again.
+        let former_cdn_endpoint = json!({
+            "ip": "198.51.100.10",
+            "cdn_input_keys": ["v1"],
+            "cdn": {
+                "status": "confirmed",
+                "is_cdn": true,
+                "provider": "my-removed-cdn",
+                "providers": ["my-removed-cdn"],
+                "kind": "cdn",
+                "score": 80,
+                "signals": ["ip_range"],
+                "evidence": [{"provider": "my-removed-cdn", "kind": "cdn", "signal": "ip_range", "strength": "strong", "rule_id": "custom-1", "field_path": "ip", "excerpt": "198.51.100.10"}]
+            }
+        });
+        let expired_ep = endpoint_update(&former_cdn_endpoint, &matcher, 100);
+        assert_eq!(expired_ep["cdn"]["status"], json!("expired"));
+        assert_eq!(expired_ep["cdn"]["is_cdn"], json!(false));
+        assert_eq!(expired_ep["cdn"]["provider"], json!("my-removed-cdn"));
+        assert_eq!(expired_ep["cdn"]["evidence"].as_array().unwrap().len(), 1);
+
+        let mut already_expired_ep = former_cdn_endpoint.clone();
+        already_expired_ep["cdn"] = expired_ep["cdn"].clone();
+        assert_eq!(
+            endpoint_update(&already_expired_ep, &matcher, 200),
+            json!({})
+        );
+
+        // If a newly matching IP/provider hits an expired endpoint, it transitions to the new provider.
+        already_expired_ep["ip"] = json!("173.245.48.1");
+        let reactivated = endpoint_update(&already_expired_ep, &matcher, 300);
+        assert_eq!(reactivated["cdn"]["status"], json!("confirmed"));
+        assert_eq!(reactivated["cdn"]["is_cdn"], json!(true));
+        assert_eq!(reactivated["cdn"]["provider"], json!("cloudflare"));
+    }
+
+    #[test]
+    fn endpoint_update_fast_path_matches_full_inference_and_skips_unchanged_docs() {
+        let matcher = CdnMatcher::builtin();
+        let clean_source = json!({
+            "ip": "198.51.100.10",
+            "asn": "AS64500",
+            "asn_number": 64500,
+            "cdn_input_keys": ["v1"],
+            "web": {
+                "technologies": [
+                    {"name": "nginx", "category": "web-server", "confidence": 100, "evidence": []}
+                ]
+            },
+            "cdn": {
+                "status": "none",
+                "is_cdn": false,
+                "provider": null,
+                "providers": [],
+                "kind": null,
+                "score": 0,
+                "signals": [],
+                "layered": false,
+                "conflict": false,
+                "ip_provider": null,
+                "evidence": [],
+                "range_revision": 1,
+                "rule_revision": 1,
+                "web_ruleset_revision": crate::web_detection::RULESET_REVISION,
+                "evaluated_at": 1
+            }
+        });
+        assert_eq!(endpoint_update(&clean_source, &matcher, 999), json!({}));
+
+        // Verify filtered _source fields include every data path needed by header/TLS extraction.
+        let fields = rebuild_source_fields(false);
+        let list: Vec<&str> = fields
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!list.contains(&"data"), "must not fetch raw full data blob");
+        assert!(list.contains(&"data.schema_version"));
+        assert!(list.contains(&"data.evidence.module"));
+        assert!(list.contains(&"data.evidence.result.response.headers"));
+        assert!(list.contains(&"data.evidence.result.tls_default_cert"));
+        assert!(list.contains(&"data.result.response.headers"));
     }
 }

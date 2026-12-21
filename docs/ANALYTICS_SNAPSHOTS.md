@@ -4,26 +4,21 @@
 会因高基数 composite aggregation 而明显变慢。现在可以将统计改为后台快照：扫描事实仅保留在
 Elasticsearch，分析接口只读取 PostgreSQL 中的紧凑统计事实。
 
-## 升级步骤
+## 自动后台统计
 
-升级后的默认配置是 `mode = "realtime"`，接口行为不变。请按以下顺序切换：
+系统默认并始终在后台自动构建并读取分析快照（旧配置中的 `mode` 字段会被平滑兼容并归一化为后台快照模式）。
+后台 worker 按 `analytics_snapshot.interval_minutes`（1–120 分钟，默认 30 分钟）周期性检查补偿未统计的已完成 IP 扫描执行；新完成的扫描执行也会在完成事务中立即入队。
 
-1. 部署服务，让数据库初始化新增 `analytics_*` 表。
-2. 在管理员运行时设置中将模式改为 `shadow`。后台 worker 会自动补偿升级前所有已成功的 IP 扫描执行；
-   新版本服务会在 execution 成功的同一事务中写入 outbox。
-3. 正常升级无需手动全量重建。仅在需要重新计算已完成的统计事实时，在维护窗口运行：
+仅在需要重新计算历史统计事实时，可在页面点击「重新统计」，或运行：
 
-   ```sh
-   cargo run --release -- --config /etc/network-mapping/config.toml \
-     --rebuild-analytics-snapshots
-   ```
+```sh
+cargo run --release -- --config /etc/network-mapping/config.toml \
+  --rebuild-analytics-snapshots
+```
 
-   命令只替换 `analytics_*` 紧凑统计事实，不会删除或修改扫描 observation、任务或资产数据。
-   已有可读水位会保留；失败会报告错误，不会把尚未完成的队列报告为重建成功。
-4. 使用原有 `/api/analysis/distribution` 和 `/api/analysis/discovery-heatmap` 对典型用户、扫描器、
-   任务来源和时间范围做结果核验。
-5. 确认首次回填水位已生成后，在运行时设置中改为 `snapshot`。首次快照尚未完整时接口返回 503，
-   不会静默回退到可能很慢的实时 ES 聚合。
+命令只替换 `analytics_*` 紧凑统计事实，不会删除或修改扫描 observation、任务或资产数据。
+已有可读水位会保留；失败会报告错误，不会把尚未完成的队列报告为重建成功。首次快照尚未完整时接口返回 503，
+不会静默回退到可能很慢的实时 ES 聚合。
 
 ## 扫描分析页图表快照
 
@@ -101,23 +96,36 @@ worker 每批最多处理 100 个 execution，有积压时只让出 1 秒后继�
 历史全量补偿不再发生在每次领取任务时。普通失败延迟重试，间隔从 30 秒指数增长至最多 30 分钟。
 全局同时只处理一个执行；处理期间按页更新心跳，60 分钟没有心跳的领取可重新处理。
 
-每个执行通过 Elasticsearch PIT 和 `search_after` 固定视图分页读取，在 PostgreSQL 会话临时表
+每个执行先根据 `execution_id` 在 Elasticsearch 定位存有该执行观测的索引，再通过 PIT 和
+`search_after` 固定视图分页读取。索引范围包含配置的原始观测索引族及其 `restored-` 恢复副本。
+在 PostgreSQL 会话临时表
 分批去重，最后一个事务替换该执行的统计事实并完成队列。内存随分页批次增长；临时表、索引、
 最终写入和 WAL 需要数据库磁盘空间。每页结束后检查临时表及索引大小，超出 `max_staging_mib`
 会停止该项并设置 `available_at = infinity`；单页写入可能使实际空间短暂超过限制。查询、临时表写入
 及最终发布分别受数据库语句超时约束（5 分钟），ES 每页请求最多等待 5 分钟，单执行总时限由
 `execution_timeout_minutes` 控制。临时空间限制不是磁盘预留，也不包括 WAL、最终统计表或数据库
-排序等开销；部署前应根据压测预留足够空间并监控磁盘。超时、资源不足和数据缺失都不会发布半成品。
+排序等开销；部署前应根据压测预留足够空间并监控磁盘。超时和资源不足时保留上次已发布的统计。
 
 首次启动固定当前待处理执行集合到 `analytics_snapshot_build_execution`。之后新增执行不会扩张
 这一集合。每个执行的统计事实、队列完成标记和集合移除在同一事务中提交；集合清空时发布水位。
-下一轮集合的建立及处理不删除已有水位。空数据库也会生成有效空快照。历史失败任务仍会阻止其所属
-回填范围完成，系统不会通过跳过失败来伪造完整性。
+下一轮集合的建立及处理不删除已有水位。空数据库也会生成有效空快照。查询失败的任务仍会阻止其所属
+回填范围完成。
 
 领取使用 `FOR UPDATE SKIP LOCKED`，写入前校验领取时间并加锁，防止重试或重新上传后旧计算覆盖
 新任务。统计事实从临时表在单个事务中写入；写入失败整笔事务回滚，保留旧事实。ES 超时、失败分片、PIT
-失效、分页游标异常或读取观察数少于执行记录的计数时，不发布该执行的统计结果。临时表随数据库
+失效或分页游标异常时，保留旧事实并重试。查询完整返回时，以 Elasticsearch 当前可见的观测为准，
+不再要求匹配 PostgreSQL 的历史计数或上传回执。查无观测的执行自动结束重算，清理旧派生统计并记录
+`AnalyticsSnapshotExecutionSkipped`。临时表随数据库
 会话清理，中断后的任务从头处理；读取超时的 PIT 由 Elasticsearch 按 keep-alive 到期释放。
+
+管理员发起重算时，后台还会按所选日期从 Elasticsearch 分页发现执行 ID，并为没有本地任务
+记录的执行单独生成统计。每批只读取这批执行的原始观测，完成后保存进度，可从后续批次续跑。
+这些执行计入管理员的 IP 发现、端口和服务统计及明细，其本地任务链接为空。也可按原观测的
+扫描器与来源筛选。普通用户、任务执行统计及报告仍使用可确认本地归属的数据。
+
+管理员可通过 `GET /api/analysis/recalculate/status` 查询当前重算任务的状态、范围、进度和失败原因，
+并通过 `POST /api/analysis/recalculate/cancel` 取消当前任务（或清除失败状态）、
+通过 `POST /api/analysis/recalculate/restart` 立即重新开始最近一次范围的重算。
 
 ## 进度与排错
 
@@ -137,6 +145,9 @@ worker 每批最多处理 100 个 execution，有积压时只让出 1 秒后继�
 **先升级全部服务实例**：旧 worker 不识别新心跳，混跑时可能把处理超过 60 分钟的
 任务视为失效。无需清空统计表或重新运行全量重建；开启 `shadow` / `snapshot` 后普通待重试任务
 与下述挂起任务自动接续。
+
+升级后，受旧版观察计数、旧统计时间转换或恢复索引引用校验影响的待重试执行，会在首次补偿时
+立即按 Elasticsearch 可见观测重新处理。
 
 旧版因 `statistics_resource_limit: 执行去重集合超过 200000` 被设置为 `infinity` 的任务，会在
 每轮 reconcile（`shadow` / `snapshot` 模式，默认 30 分钟，含启动首轮）**自动重新排队**，
@@ -163,8 +174,8 @@ worker 每批最多处理 100 个 execution，有积压时只让出 1 秒后继�
   不是 ES refresh 时间或任意 observation 时间范围的完整性保证。统计表按执行原子更新，可能已含
   水位之后处理完成的执行；它不是按全局版本冻结的历史数据库视图。
 
-Elasticsearch 权威模式会按 `execution_id` 读取 observation 文档。旧索引缺少该字段或必要元数据时，
-应先完成现有的扫描事实迁移，再执行快照重建。
+Elasticsearch 权威模式会按 `execution_id` 读取 observation 文档。需要统计缺少该字段的旧数据时，
+先完成扫描事实迁移，补齐执行归属。
 
 ## 大执行集成验证
 
@@ -178,7 +189,6 @@ PostgreSQL 和 Elasticsearch 9.5.x 环境中运行：
 python3 scripts/prepare-analytics-es-fixture.py http://127.0.0.1:19200
 ANALYTICS_TEST_DATABASE_URL='host=127.0.0.1 port=5432 user=test dbname=test' \
 ANALYTICS_REAL_ES_URL='http://127.0.0.1:19200' \
-ANALYTICS_REAL_ES_INDEX='network-mapping-scan-observations-v1-2099.01' \
 cargo test --locked --lib analytics_snapshot::tests::real_elasticsearch_large_execution -- --ignored
 ```
 

@@ -335,6 +335,8 @@ CREATE TABLE IF NOT EXISTS analytics_outbox (
 	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE analytics_outbox ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ;
+ALTER TABLE analytics_outbox ADD COLUMN IF NOT EXISTS manual_recalc_only BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE analytics_outbox ADD COLUMN IF NOT EXISTS manual_recalc_cancelled BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS idx_analytics_outbox_pending
 	ON analytics_outbox(available_at, execution_id) WHERE status <> 'completed';
 CREATE INDEX IF NOT EXISTS idx_analytics_outbox_pending_ready
@@ -383,10 +385,33 @@ CREATE TABLE IF NOT EXISTS analytics_watermark (
 CREATE TABLE IF NOT EXISTS analytics_snapshot_build (
     singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
     started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    completed_at TIMESTAMPTZ
+    completed_at TIMESTAMPTZ,
+    advance_watermark BOOLEAN NOT NULL DEFAULT TRUE
 );
+ALTER TABLE analytics_snapshot_build ADD COLUMN IF NOT EXISTS advance_watermark BOOLEAN NOT NULL DEFAULT TRUE;
 CREATE TABLE IF NOT EXISTS analytics_snapshot_build_execution (
     execution_id INT PRIMARY KEY REFERENCES analytics_outbox(execution_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS analytics_recalculation (
+    requested_at TIMESTAMPTZ PRIMARY KEY,
+    affected_period TSTZRANGE NOT NULL,
+    snapshot_affected_period TSTZRANGE,
+    snapshot_updated_at TIMESTAMPTZ,
+    snapshot_build_started_at TIMESTAMPTZ,
+    snapshot_completed_at TIMESTAMPTZ,
+    es_pending BOOLEAN NOT NULL DEFAULT FALSE,
+    es_after TEXT,
+    es_retry_at TIMESTAMPTZ,
+    es_error TEXT,
+    es_window_start TIMESTAMPTZ,
+    es_window_limit TIMESTAMPTZ,
+    es_window_origin TIMESTAMPTZ,
+    es_processed_executions BIGINT NOT NULL DEFAULT 0,
+    es_attempts INT NOT NULL DEFAULT 0,
+    local_total BIGINT NOT NULL DEFAULT 0,
+    failed_at TIMESTAMPTZ,
+    cancelled_at TIMESTAMPTZ
 );
 
 -- 表 session 用于存储cookie，其中包括在有效期内的和有效期外的
@@ -2076,11 +2101,17 @@ ALTER TABLE product_rule_version ADD COLUMN IF NOT EXISTS apply_mode TEXT NOT NU
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'new_only'
     CHECK (mode IN ('new_only','existing','all'));
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'cancelled'
-    CHECK (status IN ('queued','running','paused','completed','cancelled','superseded'));
+    CHECK (status IN ('queued','running','paused','completed','cancelled','superseded','failed'));
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS run_id UUID;
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS updated_count BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS page_size INT NOT NULL DEFAULT 512 CHECK (page_size BETWEEN 64 AND 2000);
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS delay_ms INT NOT NULL DEFAULT 100 CHECK (delay_ms BETWEEN 0 AND 10000);
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS requested_at TIMESTAMPTZ;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS failed_at TIMESTAMPTZ;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS start_at TIMESTAMPTZ;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS end_at TIMESTAMPTZ;
 UPDATE product_rule_backfill SET status='completed' WHERE completed AND status='cancelled' AND run_id IS NULL;
 
 -- Scanner generation policies are administrator-managed, immutable per revision.

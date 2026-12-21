@@ -23,6 +23,22 @@ use crate::config::AnalyticsSnapshotConfig;
 use crate::elasticsearch::ElasticsearchService;
 use crate::runtime_config::RuntimeConfig;
 
+mod es_recalculation;
+
+const RELEASE_ABANDONED_OR_CANCELLED: &str = "UPDATE analytics_outbox o SET
+         status = CASE WHEN o.manual_recalc_cancelled AND o.manual_recalc_only AND NOT EXISTS (
+             SELECT FROM analytics_snapshot_build_execution b WHERE b.execution_id = o.execution_id
+         ) THEN 'completed' ELSE 'pending' END,
+         manual_recalc_only = o.manual_recalc_only AND (NOT o.manual_recalc_cancelled OR EXISTS (
+             SELECT FROM analytics_snapshot_build_execution b WHERE b.execution_id = o.execution_id
+         )),
+         manual_recalc_cancelled = FALSE, available_at = NOW(),
+         locked_at = NULL, heartbeat_at = NULL, updated_at = NOW()
+     WHERE o.status = 'running' AND (
+         ($1::INT IS NULL AND COALESCE(o.heartbeat_at, o.locked_at) < NOW() - INTERVAL '60 minutes')
+         OR (o.manual_recalc_cancelled AND o.execution_id = $1 AND o.locked_at = $2)
+     )";
+
 const WORKER_LOCK_KEY: i64 = 0x4e4d_4153_4e50_0001;
 const MAX_EXECUTIONS_PER_TICK: usize = 100;
 const READ_BATCH_SIZE: usize = 5000;
@@ -39,8 +55,6 @@ struct ExecutionContext {
     task_source: String,
     locked_at: DateTime<Utc>,
     attempts: i32,
-    expected_observations: i64,
-    observation_indices: Vec<String>,
 }
 
 #[cfg(test)]
@@ -72,15 +86,17 @@ pub(crate) async fn snapshot_progress(
          (SELECT data_as_of FROM analytics_watermark WHERE watermark_key = 'scan_analysis') AS data_as_of, \
          (SELECT started_at FROM analytics_snapshot_build) AS build_started_at, \
          (SELECT completed_at FROM analytics_snapshot_build) AS build_completed_at, \
-         (SELECT COUNT(*) FROM analytics_snapshot_build_execution) AS remaining, \
+         (SELECT COUNT(*) FROM analytics_snapshot_build_execution) + \
+             (SELECT COUNT(*) FROM analytics_recalculation WHERE es_pending AND cancelled_at IS NULL AND failed_at IS NULL) AS remaining, \
          COUNT(*) FILTER (WHERE status = 'pending') AS pending, \
          COUNT(*) FILTER (WHERE status = 'running') AS running, \
          COUNT(*) FILTER (WHERE status = 'completed') AS completed, \
          COUNT(*) FILTER (WHERE status <> 'completed' AND last_error IS NOT NULL) AS retrying, \
          (SELECT execution_id FROM analytics_outbox WHERE status <> 'completed' AND last_error IS NOT NULL \
           ORDER BY updated_at DESC LIMIT 1) AS failed_execution_id, \
-         (SELECT last_error FROM analytics_outbox WHERE status <> 'completed' AND last_error IS NOT NULL \
-          ORDER BY updated_at DESC LIMIT 1) AS last_error \
+         COALESCE((SELECT es_error FROM analytics_recalculation WHERE (es_pending OR failed_at IS NOT NULL) AND cancelled_at IS NULL AND es_error IS NOT NULL \
+           ORDER BY requested_at DESC LIMIT 1), (SELECT last_error FROM analytics_outbox \
+           WHERE status <> 'completed' AND last_error IS NOT NULL ORDER BY updated_at DESC LIMIT 1)) AS last_error \
          FROM analytics_outbox;", &[],
     ).await?;
     Ok(SnapshotProgress {
@@ -107,12 +123,21 @@ pub async fn run_worker(
     let mut changes = config.subscribe();
     let mut reconcile_at = tokio::time::Instant::now();
     let mut reconcile_failures = 0u32;
+    let mut last_interval_minutes = config.get().await.value.interval_minutes;
     // 永久挂起执行的自愈：旧版去重上限挂起在每轮 reconcile 中重新排队
     // （滚动部署期间旧实例再次挂起的行也会在下一轮收敛）；暂存容量挂起
     // 则在上限提升后自动接续。
     let mut staging_limit = 0u64;
     loop {
         let settings = config.get().await.value;
+        if settings.interval_minutes != last_interval_minutes {
+            last_interval_minutes = settings.interval_minutes;
+            let next_due =
+                tokio::time::Instant::now() + Duration::from_secs(settings.interval_minutes * 60);
+            if reconcile_at > next_due {
+                reconcile_at = next_due;
+            }
+        }
         if !settings.mode.runs_worker() {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -183,6 +208,37 @@ pub async fn run_worker(
                 }
             }
         }
+        let es_started = tokio::time::Instant::now();
+        let mut es_pit = None;
+        for _ in 0..MAX_EXECUTIONS_PER_TICK {
+            if es_started.elapsed() >= Duration::from_secs(15)
+                || !config.get().await.value.mode.runs_worker()
+            {
+                break;
+            }
+            match es_recalculation::process_next_with_pit(
+                &pool,
+                &elasticsearch,
+                &settings,
+                &mut es_pit,
+            )
+            .await
+            {
+                Ok(true) => exhausted = true,
+                Ok(false) => break,
+                Err(error) => {
+                    warn!(event = "AnalyticsEsRecalculationWorkerError", %error);
+                    break;
+                }
+            }
+        }
+        if let Some(id) = es_pit {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                elasticsearch.close_analytics_pit(&id),
+            )
+            .await;
+        }
         tokio::select! {
             _ = tokio::time::sleep(worker_delay(exhausted)) => {}
             changed = changes.changed() => if changed.is_err() { return; }
@@ -238,12 +294,25 @@ async fn reconcile(pool: &Pool) -> Result<(), String> {
         .await
         .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     // Upgrade completed legacy facts through the same bounded, retryable outbox.
-    // If source observations were deleted, keep the legacy facts and report their limitation.
     transaction.execute(
-        "UPDATE analytics_outbox o SET status = 'pending', available_at = NOW(), attempts = 0, updated_at = NOW() \
-         WHERE o.status = 'completed' AND EXISTS(SELECT 1 FROM analytics_discovery_fact f WHERE f.execution_id = o.execution_id AND f.first_observed_at IS NULL);",
+        "UPDATE analytics_outbox o SET status = 'pending', available_at = NOW(), attempts = 0, manual_recalc_only = FALSE, updated_at = NOW() \
+         WHERE o.status = 'completed' AND EXISTS(SELECT 1 FROM ONLY analytics_discovery_fact f WHERE f.execution_id = o.execution_id AND f.first_observed_at IS NULL);",
         &[],
     ).await.map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
+    // Retry failures from the previous PG count and receipt checks immediately
+    // after upgrading instead of waiting for their existing retry delay.
+    transaction
+        .execute(
+            "UPDATE analytics_outbox SET available_at = NOW(), attempts = 0, updated_at = NOW()
+         WHERE status = 'pending' AND available_at > NOW() AND (
+             last_error LIKE 'Elasticsearch 统计数据尚未完整可见：%'
+             OR last_error LIKE '原始观测不足以恢复旧统计的 UTC 时间%'
+             OR last_error LIKE '扫描批次记录了无效的 Elasticsearch 观察索引：restored-%'
+         );",
+            &[],
+        )
+        .await
+        .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     // 旧版去重上限（新代码不再产生该错误）永久挂起的执行每轮自动重新排队，
     // 升级后无需手动 SQL；只影响 pending+infinity 行，不覆盖运行中的领取。
     let legacy_requeued = transaction
@@ -264,7 +333,7 @@ async fn reconcile(pool: &Pool) -> Result<(), String> {
     {
         transaction
             .execute(
-                "UPDATE analytics_snapshot_build SET started_at = NOW(), completed_at = NULL \
+                "UPDATE analytics_snapshot_build SET started_at = NOW(), completed_at = NULL, advance_watermark = TRUE \
          WHERE singleton;",
                 &[],
             )
@@ -301,14 +370,99 @@ async fn publish_build(transaction: &deadpool_postgres::Transaction<'_>) -> Resu
              UPDATE analytics_snapshot_build SET completed_at = NOW() \
              WHERE completed_at IS NULL \
              AND NOT EXISTS (SELECT 1 FROM analytics_snapshot_build_execution) \
-             RETURNING started_at \
+             RETURNING started_at, advance_watermark \
+         ), manual AS ( \
+             UPDATE analytics_recalculation SET snapshot_completed_at = clock_timestamp() \
+             FROM finished WHERE snapshot_build_started_at = finished.started_at \
+               AND NOT es_pending AND cancelled_at IS NULL AND failed_at IS NULL \
          ) INSERT INTO analytics_watermark(watermark_key, data_as_of, updated_at) \
-           SELECT 'scan_analysis', started_at, NOW() FROM finished \
+           SELECT 'scan_analysis', started_at, NOW() FROM finished WHERE advance_watermark \
            ON CONFLICT (watermark_key) DO UPDATE \
            SET data_as_of = GREATEST(analytics_watermark.data_as_of, EXCLUDED.data_as_of), updated_at = NOW();",
         &[],
     ).await.map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     Ok(())
+}
+
+/// Queue overlapping executions as a unit so per-execution deduplication is preserved.
+/// The caller holds the build lock and joins the existing cohort, if any.
+pub(crate) async fn queue_recalculation(
+    tx: &deadpool_postgres::Transaction<'_>,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
+    advance_watermark: bool,
+) -> Result<Option<(DateTime<Utc>, i64)>, tokio_postgres::Error> {
+    let start_ms = start_at.map(|value| value.timestamp_millis());
+    let end_ms = end_at.map(|value| value.timestamp_millis());
+    let selected_count: i64 = tx
+        .query_one(
+            "WITH candidates AS (
+             SELECT e.id FROM scan_task_execution e
+             WHERE e.execution_status = 'succeeded' AND (
+                 $1::BIGINT IS NULL OR (
+                     e.task_end_time >= $1 AND COALESCE(e.task_start_time, e.task_end_time) < $2
+                 )
+             )
+             UNION
+             SELECT execution_id FROM ONLY analytics_distribution_30m
+             WHERE $3::TIMESTAMPTZ IS NOT NULL AND bucket_start >= date_bin(
+                 '30 minutes', $3, TIMESTAMPTZ '1970-01-01 00:00:00+00'
+             ) AND bucket_start < $4
+             UNION
+             SELECT execution_id FROM ONLY analytics_discovery_fact
+             WHERE first_observed_at >= $3 AND first_observed_at < $4
+             UNION
+             SELECT execution_id FROM ONLY analytics_discovery_fact
+             WHERE first_observed_at IS NULL AND day_start BETWEEN
+                 ($3 AT TIME ZONE 'Asia/Shanghai')::DATE AND
+                 (($4 - INTERVAL '1 microsecond') AT TIME ZONE 'Asia/Shanghai')::DATE
+         ), queued AS (
+             INSERT INTO analytics_outbox (execution_id, status, available_at)
+             SELECT e.id, 'pending', NOW() FROM candidates c
+             JOIN scan_task_execution e ON e.id = c.id
+             JOIN scan_task t ON t.id = e.task_id
+             WHERE e.execution_status = 'succeeded' AND t.task_kind = 'ip'
+             ORDER BY e.id
+             ON CONFLICT (execution_id) DO UPDATE SET status = 'pending', available_at = NOW(),
+                attempts = 0, locked_at = NULL, heartbeat_at = NULL,
+                manual_recalc_only = NOT $5 AND (analytics_outbox.status = 'completed' OR analytics_outbox.manual_recalc_only),
+                completed_at = CASE WHEN NOT $5 AND (analytics_outbox.status = 'completed' OR analytics_outbox.manual_recalc_only)
+                    THEN analytics_outbox.completed_at END,
+                last_error = NULL, updated_at = NOW()
+             WHERE analytics_outbox.status <> 'running'
+             RETURNING execution_id
+         ), independently_required AS (
+             UPDATE analytics_outbox o SET manual_recalc_only = FALSE
+             FROM candidates c WHERE o.execution_id = c.id AND o.status = 'running'
+                 AND o.manual_recalc_only AND $5
+         ), work AS (
+             SELECT execution_id FROM queued
+             UNION ALL
+             SELECT o.execution_id FROM candidates c
+             JOIN analytics_outbox o ON o.execution_id = c.id AND o.status = 'running'
+         ), added AS (
+             INSERT INTO analytics_snapshot_build_execution(execution_id)
+             SELECT execution_id FROM work ON CONFLICT DO NOTHING
+         )
+         SELECT COUNT(*)::BIGINT FROM work",
+            &[&start_ms, &end_ms, &start_at, &end_at, &advance_watermark],
+        )
+        .await?
+        .get(0);
+    if selected_count == 0 {
+        return Ok(None);
+    }
+    let row = tx
+        .query_one(
+            "UPDATE analytics_snapshot_build
+         SET started_at = CASE WHEN completed_at IS NULL THEN started_at ELSE clock_timestamp() END,
+             advance_watermark = $1 OR (completed_at IS NULL AND advance_watermark),
+             completed_at = NULL
+         RETURNING started_at",
+            &[&advance_watermark],
+        )
+        .await?;
+    Ok(Some((row.get(0), selected_count)))
 }
 
 /// Rebuilds all completed IP-scan executions. The operation only replaces compact analytics
@@ -329,31 +483,17 @@ pub async fn rebuild_all(
         .await
         .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     transaction
+        .query_one("SELECT pg_advisory_xact_lock($1)", &[&WORKER_LOCK_KEY])
+        .await
+        .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
+    transaction
         .query_one(
             "SELECT singleton FROM analytics_snapshot_build FOR UPDATE;",
             &[],
         )
         .await
         .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
-    transaction
-        .execute(
-            "INSERT INTO analytics_outbox (execution_id, status, available_at) \
-             SELECT e.id, 'pending', NOW() FROM scan_task_execution e \
-             JOIN scan_task t ON t.id = e.task_id \
-             WHERE e.execution_status = 'succeeded' AND t.task_kind = 'ip' \
-             ON CONFLICT (execution_id) DO UPDATE SET status = 'pending', available_at = NOW(), \
-                locked_at = NULL, completed_at = NULL, last_error = NULL, updated_at = NOW();",
-            &[],
-        )
-        .await
-        .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
-    transaction
-        .batch_execute(
-            "DELETE FROM analytics_snapshot_build_execution; \
-         UPDATE analytics_snapshot_build SET started_at = NOW(), completed_at = NULL; \
-         INSERT INTO analytics_snapshot_build_execution(execution_id) \
-         SELECT execution_id FROM analytics_outbox WHERE status <> 'completed';",
-        )
+    queue_recalculation(&transaction, None, None, true)
         .await
         .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     publish_build(&transaction).await?;
@@ -408,13 +548,23 @@ async fn process_one(
     let result = process_staged_execution(pool, elasticsearch, &context, settings).await;
 
     match result {
-        Ok(()) => {
-            info!(
-                event = "AnalyticsSnapshotExecutionCompleted",
-                execution_id = %context.execution_id,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "扫描分析快照已更新"
-            );
+        Ok(observed_count) => {
+            if observed_count == 0 {
+                info!(
+                    event = "AnalyticsSnapshotExecutionSkipped",
+                    execution_id = %context.execution_id,
+                    execution_database_id = context.database_id,
+                    "Elasticsearch 中没有可统计的观测，已清理该执行的派生统计"
+                );
+            } else {
+                info!(
+                    event = "AnalyticsSnapshotExecutionCompleted",
+                    execution_id = %context.execution_id,
+                    observed_count,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "扫描分析快照已更新"
+                );
+            }
             Ok(true)
         }
         Err(error) => {
@@ -430,8 +580,6 @@ async fn process_one(
                 scanner_id = %context.scanner_id,
                 task_source = %context.task_source,
                 attempt = context.attempts,
-                expected_observations = context.expected_observations,
-                observation_index_count = context.observation_indices.len(),
                 retry_after_ms = retry_after_seconds.saturating_mul(1_000),
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "执行统计失败，保留已有统计并安排重试");
@@ -465,11 +613,9 @@ async fn claim_execution(pool: &Pool) -> Result<Option<ExecutionContext>, String
         .transaction()
         .await
         .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
-    let locked = transaction
-        .query_one("SELECT pg_try_advisory_xact_lock($1);", &[&WORKER_LOCK_KEY])
+    let locked = try_lock_claims(&transaction)
         .await
-        .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?
-        .get::<_, bool>(0);
+        .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     if !locked {
         transaction
             .commit()
@@ -478,35 +624,43 @@ async fn claim_execution(pool: &Pool) -> Result<Option<ExecutionContext>, String
         return Ok(None);
     }
 
-    // Normalize abandoned work first so the hot candidate path only needs the pending index.
-    transaction
-        .execute(
-            "UPDATE analytics_outbox SET status = 'pending', available_at = NOW(), locked_at = NULL, \
-             updated_at = NOW() WHERE status = 'running' \
-             AND COALESCE(heartbeat_at, locked_at) < NOW() - INTERVAL '60 minutes';",
+    // The xact lock serializes claimers. Refuse another claim while a healthy execution is
+    // running so multiple server replicas cannot multiply Elasticsearch and PostgreSQL load.
+    let leases = transaction
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM analytics_outbox
+                WHERE status = 'running' AND COALESCE(heartbeat_at, locked_at) >= NOW() - INTERVAL '60 minutes'),
+             EXISTS (SELECT 1 FROM analytics_outbox
+                WHERE status = 'running' AND manual_recalc_cancelled
+                    AND COALESCE(heartbeat_at, locked_at) < NOW() - INTERVAL '60 minutes')",
             &[],
         )
         .await
         .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
-
-    // The xact lock serializes claimers. Refuse another claim while a healthy execution is
-    // running so multiple server replicas cannot multiply Elasticsearch and PostgreSQL load.
-    let active = transaction
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM analytics_outbox \
-             WHERE status = 'running' AND COALESCE(heartbeat_at, locked_at) >= NOW() - INTERVAL '60 minutes');",
-            &[],
-        )
-        .await
-        .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?
-        .get::<_, bool>(0);
-    if active {
+    if leases.get::<_, bool>(0) {
         transaction
             .commit()
             .await
             .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
         return Ok(None);
     }
+    if leases.get::<_, bool>(1) {
+        transaction
+            .query_one(
+                "SELECT singleton FROM analytics_snapshot_build FOR UPDATE",
+                &[],
+            )
+            .await
+            .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
+    }
+    // Normalize abandoned work so the hot candidate path can use the pending index.
+    transaction
+        .execute(
+            RELEASE_ABANDONED_OR_CANCELLED,
+            &[&None::<i32>, &None::<DateTime<Utc>>],
+        )
+        .await
+        .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
 
     // Avoid sorting the complete outbox by a correlated EXISTS expression for every claim.
     // Claim the immutable build cohort through its primary key first, then use the ordinary
@@ -530,9 +684,16 @@ async fn claim_execution(pool: &Pool) -> Result<Option<ExecutionContext>, String
         task_source: row.get("task_source"),
         locked_at: row.get("locked_at"),
         attempts: row.get("attempts"),
-        expected_observations: row.get("expected_observations"),
-        observation_indices: row.get("observation_indices"),
     }))
+}
+
+pub(crate) async fn try_lock_claims(
+    tx: &deadpool_postgres::Transaction<'_>,
+) -> Result<bool, tokio_postgres::Error> {
+    Ok(tx
+        .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&WORKER_LOCK_KEY])
+        .await?
+        .get(0))
 }
 
 async fn claim_build_execution(
@@ -554,14 +715,7 @@ async fn claim_build_execution(
              ) \
              SELECT e.id, e.execution_id, t.user_id, \
                     COALESCE(e.assigned_scanner_id, e.requested_scanner_id, 'unknown') AS scanner_id, \
-                    t.task_source, claimed.locked_at, claimed.attempts, \
-                    COALESCE(e.result_observation_count, 0) AS expected_observations, \
-                    ARRAY(SELECT DISTINCT ref.index_name \
-                          FROM scan_result_batch batch \
-                          CROSS JOIN LATERAL jsonb_array_elements_text(batch.storage_references) ref(index_name) \
-                          WHERE batch.execution_id = e.id \
-                            AND batch.storage_backend IN ('elasticsearch', 'dual') \
-                          ORDER BY ref.index_name) AS observation_indices \
+                    t.task_source, claimed.locked_at, claimed.attempts \
              FROM claimed JOIN scan_task_execution e ON e.id = claimed.execution_id \
              JOIN scan_task t ON t.id = e.task_id;",
             &[],
@@ -588,14 +742,7 @@ async fn claim_pending_execution(
              ) \
              SELECT e.id, e.execution_id, t.user_id, \
                     COALESCE(e.assigned_scanner_id, e.requested_scanner_id, 'unknown') AS scanner_id, \
-                    t.task_source, claimed.locked_at, claimed.attempts, \
-                    COALESCE(e.result_observation_count, 0) AS expected_observations, \
-                    ARRAY(SELECT DISTINCT ref.index_name \
-                          FROM scan_result_batch batch \
-                          CROSS JOIN LATERAL jsonb_array_elements_text(batch.storage_references) ref(index_name) \
-                          WHERE batch.execution_id = e.id \
-                            AND batch.storage_backend IN ('elasticsearch', 'dual') \
-                          ORDER BY ref.index_name) AS observation_indices \
+                    t.task_source, claimed.locked_at, claimed.attempts \
              FROM claimed JOIN scan_task_execution e ON e.id = claimed.execution_id \
              JOIN scan_task t ON t.id = e.task_id;",
             &[],
@@ -611,7 +758,7 @@ async fn process_staged_execution(
     elasticsearch: &ElasticsearchService,
     context: &ExecutionContext,
     settings: &AnalyticsSnapshotConfig,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     let mut client = pool
         .get()
         .await
@@ -629,7 +776,7 @@ async fn process_staged_execution(
     let result = tokio::time::timeout(
         Duration::from_secs(settings.execution_timeout_minutes * 60),
         async {
-            stage_observations(
+            let (observed_count, bounds) = stage_observations(
                 &client,
                 elasticsearch,
                 context,
@@ -637,7 +784,8 @@ async fn process_staged_execution(
                 settings.max_staging_mib,
             )
             .await?;
-            publish_staged_facts(&mut client, context).await
+            publish_staged_facts(&mut client, context, bounds).await?;
+            Ok(observed_count)
         },
     )
     .await
@@ -671,7 +819,7 @@ async fn process_staged_execution(
         // Do not return a session with temporary tables or a changed timeout to the pool.
         drop(deadpool_postgres::Client::take(client));
     }
-    result.and(cleanup)
+    result.and_then(|observed_count| cleanup.map(|()| observed_count))
 }
 
 async fn stage_observations(
@@ -680,20 +828,19 @@ async fn stage_observations(
     context: &ExecutionContext,
     pit: &mut Option<String>,
     max_staging_mib: u64,
-) -> Result<(), String> {
-    if context.expected_observations == 0 && context.observation_indices.is_empty() {
-        return Ok(());
+) -> Result<(i64, Option<(DateTime<Utc>, DateTime<Utc>)>), String> {
+    *pit = tokio::time::timeout(
+        PAGE_TIMEOUT,
+        elasticsearch.open_analytics_pit(&context.execution_id),
+    )
+    .await
+    .map_err(|_| "定位统计观测或打开 PIT 超时".to_owned())??;
+    if pit.is_none() {
+        return Ok((0, None));
     }
-    *pit = Some(
-        tokio::time::timeout(
-            PAGE_TIMEOUT,
-            elasticsearch.open_analytics_pit(&context.observation_indices),
-        )
-        .await
-        .map_err(|_| "打开统计 PIT 超时".to_owned())??,
-    );
     let mut after: Option<Value> = None;
     let mut observed_count = 0_i64;
+    let mut bounds: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
     loop {
         let mut body = json!({"size": READ_BATCH_SIZE, "track_total_hits": false,
             "_source": ["kind", "service", "ip_address", "port", "endpoint_id", "observed_at"],
@@ -714,6 +861,9 @@ async fn stage_observations(
             .pointer("/hits/hits")
             .and_then(Value::as_array)
             .ok_or_else(|| "Elasticsearch 扫描统计响应缺少 hits".to_owned())?;
+        if hits.is_empty() {
+            break;
+        }
         let mut endpoints = BTreeMap::<(String, String, String), DateTime<Utc>>::new();
         let mut ips = BTreeMap::<IpAddr, DateTime<Utc>>::new();
         for hit in hits {
@@ -727,6 +877,9 @@ async fn stage_observations(
                 .ok_or_else(|| "Elasticsearch 统计文档缺少 observed_at".to_owned())?;
             let timestamp = DateTime::<Utc>::from_timestamp_millis(millis)
                 .ok_or_else(|| "Elasticsearch 统计文档 observed_at 无效".to_owned())?;
+            bounds = Some(bounds.map_or((timestamp, timestamp), |(first, last)| {
+                (first.min(timestamp), last.max(timestamp))
+            }));
             let ip = source
                 .get("ip_address")
                 .and_then(Value::as_str)
@@ -788,7 +941,7 @@ async fn stage_observations(
                 "statistics_resource_limit: 统计暂存空间超过 {max_staging_mib} MiB，请检查容量并调整限制"
             ));
         }
-        let changed = client.execute("UPDATE analytics_outbox SET heartbeat_at = clock_timestamp(), updated_at = NOW() WHERE execution_id = $1 AND status = 'running' AND locked_at = $2", &[&context.database_id, &context.locked_at]).await.map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
+        let changed = client.execute("UPDATE analytics_outbox SET heartbeat_at = clock_timestamp(), updated_at = NOW() WHERE execution_id = $1 AND status = 'running' AND NOT manual_recalc_cancelled AND locked_at = $2", &[&context.database_id, &context.locked_at]).await.map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
         if changed == 0 {
             return Err("扫描统计任务已被重新排队，丢弃过期计算结果".into());
         }
@@ -803,13 +956,7 @@ async fn stage_observations(
             break;
         }
     }
-    if observed_count < context.expected_observations {
-        return Err(format!(
-            "Elasticsearch 统计数据尚未完整可见：预期至少 {} 条观察，实际读取 {observed_count} 条",
-            context.expected_observations
-        ));
-    }
-    Ok(())
+    Ok((observed_count, bounds))
 }
 
 fn update_first<K: Ord>(values: &mut BTreeMap<K, DateTime<Utc>>, key: K, timestamp: DateTime<Utc>) {
@@ -822,47 +969,75 @@ fn update_first<K: Ord>(values: &mut BTreeMap<K, DateTime<Utc>>, key: K, timesta
 async fn publish_staged_facts(
     client: &mut deadpool_postgres::Client,
     context: &ExecutionContext,
+    bounds: Option<(DateTime<Utc>, DateTime<Utc>)>,
 ) -> Result<(), String> {
     let tx = client
         .transaction()
         .await
         .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
-    tx.query_one(
-        "SELECT singleton FROM analytics_snapshot_build FOR UPDATE",
-        &[],
-    )
-    .await
-    .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
-    if tx.query_opt("SELECT execution_id FROM analytics_outbox WHERE execution_id = $1 AND status = 'running' AND locked_at = $2 FOR UPDATE", &[&context.database_id,&context.locked_at]).await.map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?.is_none() {
-        return Err("扫描统计任务已被重新排队，丢弃过期计算结果".into());
-    }
-    let legacy_count: i64 = tx.query_one("SELECT COUNT(*) FROM analytics_discovery_fact WHERE execution_id = $1 AND first_observed_at IS NULL", &[&context.database_id]).await.map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?.get(0);
-    let new_count: i64 = tx
-        .query_one("SELECT COUNT(*) FROM pg_temp.nm_analytics_ips", &[])
+    let track_bounds: bool = tx
+        .query_one(
+            "SELECT EXISTS (
+             SELECT FROM analytics_recalculation r
+             JOIN analytics_snapshot_build_execution work ON work.execution_id = $1
+             WHERE r.snapshot_build_started_at = b.started_at AND r.cancelled_at IS NULL
+               AND (NOT lower_inf(r.affected_period) OR NOT upper_inf(r.affected_period))
+         ) FROM analytics_snapshot_build b FOR UPDATE OF b",
+            &[&context.database_id],
+        )
         .await
         .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?
         .get(0);
-    if legacy_count > new_count {
-        return Err("原始观测不足以恢复旧统计的 UTC 时间，保留原有历史事实".into());
+    if tx.query_opt("SELECT execution_id FROM analytics_outbox WHERE execution_id = $1 AND status = 'running' AND NOT manual_recalc_cancelled AND locked_at = $2 FOR UPDATE", &[&context.database_id,&context.locked_at]).await.map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?.is_none() {
+        return Err("扫描统计任务已被重新排队，丢弃过期计算结果".into());
     }
-    tx.execute(
-        "DELETE FROM analytics_distribution_30m WHERE execution_id = $1",
-        &[&context.database_id],
-    )
-    .await
-    .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
-    tx.execute(
-        "DELETE FROM analytics_discovery_fact WHERE execution_id = $1",
-        &[&context.database_id],
-    )
-    .await
-    .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
+    if track_bounds {
+        let (first, last) = bounds.map_or((None, None), |(first, last)| (Some(first), Some(last)));
+        tx.execute(
+            "WITH removed_distribution AS (
+                 DELETE FROM ONLY analytics_distribution_30m WHERE execution_id = $1 RETURNING bucket_start
+             ), removed_discovery AS (
+                 DELETE FROM ONLY analytics_discovery_fact WHERE execution_id = $1 RETURNING first_observed_at, day_start
+             ), times AS (
+                 SELECT $2::TIMESTAMPTZ AS first_at, $3::TIMESTAMPTZ AS last_at
+                 UNION ALL SELECT MIN(bucket_start), MAX(bucket_start) FROM removed_distribution
+                 UNION ALL SELECT MIN(COALESCE(first_observed_at, day_start::TIMESTAMP AT TIME ZONE 'Asia/Shanghai')),
+                     MAX(COALESCE(first_observed_at, (day_start + 1)::TIMESTAMP AT TIME ZONE 'Asia/Shanghai'))
+                 FROM removed_discovery
+                 UNION ALL SELECT first_at, last_at FROM analytics_es_execution WHERE public_id = $4
+             ), extent AS (
+                 SELECT MIN(first_at) AS first_at, MAX(last_at) AS last_at FROM times
+             )
+             UPDATE analytics_recalculation r
+             SET snapshot_affected_period = range_merge(COALESCE(r.snapshot_affected_period, r.affected_period),
+                 tstzrange(date_bin('30 minutes', extent.first_at, TIMESTAMPTZ '1970-01-01 00:00:00+00'),
+                           date_bin('30 minutes', extent.last_at, TIMESTAMPTZ '1970-01-01 00:00:00+00') + INTERVAL '30 minutes', '[)')),
+                 snapshot_updated_at = clock_timestamp()
+             FROM extent, analytics_snapshot_build b
+             WHERE extent.first_at IS NOT NULL AND r.snapshot_build_started_at = b.started_at
+                 AND r.cancelled_at IS NULL AND (NOT lower_inf(r.affected_period) OR NOT upper_inf(r.affected_period))",
+             &[&context.database_id, &first, &last, &context.execution_id],
+        ).await.map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
+    } else {
+        tx.execute(
+            "DELETE FROM ONLY analytics_distribution_30m WHERE execution_id = $1",
+            &[&context.database_id],
+        )
+        .await
+        .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
+        tx.execute(
+            "DELETE FROM ONLY analytics_discovery_fact WHERE execution_id = $1",
+            &[&context.database_id],
+        )
+        .await
+        .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
+    }
     tx.execute("INSERT INTO analytics_distribution_30m (execution_id,owner_id,scanner_id,task_source,bucket_start,dimension,label,endpoint_count) \
         SELECT $1,$2,$3,$4,date_bin('30 minutes',first_at,TIMESTAMPTZ '1970-01-01 00:00:00+00'),dimension,label,COUNT(*) \
         FROM pg_temp.nm_analytics_endpoints GROUP BY 5,dimension,label", &[&context.database_id,&context.owner_id,&context.scanner_id,&context.task_source]).await.map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
     tx.execute("INSERT INTO analytics_discovery_fact (execution_id,owner_id,scanner_id,task_source,day_start,ip_address,first_observed_at) \
         SELECT $1,$2,$3,$4,(first_at AT TIME ZONE 'Asia/Shanghai')::date,ip,first_at FROM pg_temp.nm_analytics_ips", &[&context.database_id,&context.owner_id,&context.scanner_id,&context.task_source]).await.map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
-    tx.execute("UPDATE analytics_outbox SET status = 'completed', completed_at = NOW(), locked_at = NULL, heartbeat_at = NULL, updated_at = NOW(), last_error = NULL WHERE execution_id = $1", &[&context.database_id]).await.map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
+    tx.execute("UPDATE analytics_outbox SET status = 'completed', completed_at = NOW(), locked_at = NULL, heartbeat_at = NULL, updated_at = NOW(), last_error = NULL, manual_recalc_only = FALSE WHERE execution_id = $1", &[&context.database_id]).await.map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
     tx.execute(
         "DELETE FROM analytics_snapshot_build_execution WHERE execution_id = $1",
         &[&context.database_id],
@@ -901,7 +1076,7 @@ async fn replace_execution_facts(
     if transaction
         .query_opt(
             "SELECT execution_id FROM analytics_outbox \
-         WHERE execution_id = $1 AND status = 'running' AND locked_at = $2 FOR UPDATE;",
+         WHERE execution_id = $1 AND status = 'running' AND NOT manual_recalc_cancelled AND locked_at = $2 FOR UPDATE;",
             &[&context.database_id, &context.locked_at],
         )
         .await
@@ -909,15 +1084,6 @@ async fn replace_execution_facts(
         .is_none()
     {
         return Err("扫描统计任务已被重新排队，丢弃过期计算结果".to_owned());
-    }
-    // Older scanners may have no observation counters. An empty/partial retained
-    // source must not replace their existing legacy IP facts with an incomplete set.
-    let legacy_count: i64 = transaction.query_one(
-        "SELECT COUNT(*)::BIGINT AS count FROM analytics_discovery_fact WHERE execution_id = $1 AND first_observed_at IS NULL;",
-        &[&context.database_id],
-    ).await.map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?.get("count");
-    if legacy_count > facts.discovery.len() as i64 {
-        return Err("原始观测不足以恢复旧统计的 UTC 时间，保留原有历史事实".into());
     }
     transaction
         .execute(
@@ -990,7 +1156,7 @@ async fn replace_execution_facts(
     // running task or publish a watermark for uncommitted facts.
     transaction.execute(
         "UPDATE analytics_outbox SET status = 'completed', completed_at = NOW(), locked_at = NULL, \
-         updated_at = NOW(), last_error = NULL WHERE execution_id = $1;",
+         updated_at = NOW(), last_error = NULL, manual_recalc_only = FALSE WHERE execution_id = $1;",
         &[&context.database_id],
     ).await.map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     transaction
@@ -1068,16 +1234,37 @@ async fn fail_execution(
     context: &ExecutionContext,
     message: &str,
 ) -> Result<(), String> {
-    let connection = pool
+    let mut connection = pool
         .get()
         .await
         .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
-    connection.execute(
+    let changed = connection.execute(
         "UPDATE analytics_outbox SET status = 'pending', available_at = CASE WHEN $4::BOOL THEN 'infinity'::TIMESTAMPTZ ELSE NOW() + $5::BIGINT * INTERVAL '1 second' END, \
          locked_at = NULL, updated_at = NOW(), last_error = LEFT($2, 2000) \
-         WHERE execution_id = $1 AND status = 'running' AND locked_at = $3;",
+         WHERE execution_id = $1 AND status = 'running' AND NOT manual_recalc_cancelled AND locked_at = $3;",
         &[&context.database_id, &message, &context.locked_at, &message.starts_with("statistics_resource_limit:"), &snapshot_retry_seconds(context.attempts)],
     ).await.map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
+    if changed == 0 {
+        let tx = connection
+            .transaction()
+            .await
+            .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
+        tx.query_one(
+            "SELECT singleton FROM analytics_snapshot_build FOR UPDATE",
+            &[],
+        )
+        .await
+        .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
+        tx.execute(
+            RELEASE_ABANDONED_OR_CANCELLED,
+            &[&context.database_id, &context.locked_at],
+        )
+        .await
+        .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
+        tx.commit()
+            .await
+            .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
+    }
     Ok(())
 }
 
@@ -1150,7 +1337,6 @@ mod tests {
         client.batch_execute("SET search_path TO pg_temp; \
             CREATE TEMP TABLE scan_task(id INT PRIMARY KEY, user_id INT, task_source TEXT, task_kind TEXT); \
             CREATE TEMP TABLE scan_task_execution(id INT PRIMARY KEY, execution_id TEXT, task_id INT, execution_status TEXT, assigned_scanner_id TEXT, requested_scanner_id TEXT, result_observation_count BIGINT); \
-            CREATE TEMP TABLE scan_result_batch(execution_id INT, storage_backend TEXT, storage_references JSONB); \
             INSERT INTO scan_task VALUES (1, 1, 'manual', 'ip'); \
             INSERT INTO scan_task_execution VALUES (1, 'analytics-real-test', 1, 'succeeded', 'scanner', NULL, 610512);").await.unwrap();
         let schema = include_str!("../source/database/init.sql");
@@ -1163,14 +1349,6 @@ mod tests {
                 "CREATE TABLE IF NOT EXISTS",
                 "CREATE TEMP TABLE IF NOT EXISTS",
             ))
-            .await
-            .unwrap();
-        let index = std::env::var("ANALYTICS_REAL_ES_INDEX").unwrap();
-        client
-            .execute(
-                "INSERT INTO scan_result_batch VALUES (1, 'elasticsearch', $1)",
-                &[&postgres_types::Json(json!([index]))],
-            )
             .await
             .unwrap();
         drop(client);
@@ -1214,14 +1392,9 @@ mod tests {
              CREATE TEMP TABLE scan_task(id INT PRIMARY KEY, user_id INT, task_source TEXT, task_kind TEXT); \
              CREATE TEMP TABLE scan_task_execution(id INT PRIMARY KEY, execution_id TEXT, task_id INT, \
                  execution_status TEXT, assigned_scanner_id TEXT, requested_scanner_id TEXT, result_observation_count BIGINT); \
-             CREATE TEMP TABLE scan_result_batch(execution_id INT, storage_backend TEXT, storage_references JSONB); \
              INSERT INTO scan_task VALUES (1, 1, 'manual', 'ip'); \
              INSERT INTO scan_task_execution VALUES (1, 'one', 1, 'succeeded', 'scanner', NULL, 0), \
-                 (2, 'two', 1, 'succeeded', 'scanner', NULL, 0); \
-             INSERT INTO scan_result_batch VALUES \
-                 (1, 'elasticsearch', '[\"scan-observations-2026.08\", \"scan-observations-2026.09\"]'), \
-                 (1, 'elasticsearch', '[\"scan-observations-2026.09\"]'), \
-                 (1, 'postgres', '[\"ignored\"]');"
+                 (2, 'two', 1, 'succeeded', 'scanner', NULL, 0);"
         ).await.unwrap();
         let schema = include_str!("../source/database/init.sql");
         let start = schema
@@ -1253,13 +1426,6 @@ mod tests {
         reconcile(&pool).await.unwrap();
         let first = claim_execution(&pool).await.unwrap().unwrap();
         assert_eq!(first.database_id, 1);
-        assert_eq!(
-            first.observation_indices,
-            [
-                "scan-observations-2026.08".to_owned(),
-                "scan-observations-2026.09".to_owned()
-            ]
-        );
         assert!(claim_execution(&pool).await.unwrap().is_none());
         let timestamp = Utc.with_ymd_and_hms(2026, 9, 1, 10, 30, 0).unwrap();
         let mut facts = ExecutionFacts::default();
@@ -1431,9 +1597,17 @@ mod tests {
             INSERT INTO nm_analytics_ips VALUES ('192.0.2.1','2026-09-01T16:30:00Z'),('2001:db8::1','2026-09-01T10:47:00Z');").await.unwrap();
         let mut stale = large.clone();
         stale.locked_at -= chrono::Duration::seconds(1);
-        assert!(publish_staged_facts(&mut client, &stale).await.is_err());
+        assert!(
+            publish_staged_facts(&mut client, &stale, None)
+                .await
+                .is_err()
+        );
         client.batch_execute("INSERT INTO analytics_distribution_30m VALUES (5, '2026-09-01T10:30:00Z', 1, 'scanner', 'manual', 'port', 'old', 1); ALTER TABLE analytics_distribution_30m ADD CONSTRAINT reject_staged_test CHECK (label <> '443');").await.unwrap();
-        assert!(publish_staged_facts(&mut client, &large).await.is_err());
+        assert!(
+            publish_staged_facts(&mut client, &large, None)
+                .await
+                .is_err()
+        );
         assert_eq!(
             client
                 .query_one(
@@ -1462,7 +1636,9 @@ mod tests {
             )
             .await
             .unwrap();
-        publish_staged_facts(&mut client, &large).await.unwrap();
+        publish_staged_facts(&mut client, &large, None)
+            .await
+            .unwrap();
         let row = client.query_one("SELECT endpoint_count, bucket_start FROM analytics_distribution_30m WHERE execution_id = 5", &[]).await.unwrap();
         assert_eq!(row.get::<_, i64>(0), 210001);
         assert_eq!(row.get::<_, DateTime<Utc>>(1), timestamp);
@@ -1473,10 +1649,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["2026-09-01", "2026-09-02"]
         );
-        client.batch_execute("DROP TABLE nm_analytics_endpoints, nm_analytics_ips; INSERT INTO scan_task_execution VALUES (6, 'six', 1, 'succeeded', 'scanner', NULL, 5001); INSERT INTO scan_result_batch VALUES (6, 'elasticsearch', '[\"network-mapping-scan-observations-v1-2026.09\"]');").await.unwrap();
+        client.batch_execute("DROP TABLE nm_analytics_endpoints, nm_analytics_ips;
+            INSERT INTO scan_task_execution VALUES (6, 'six', 1, 'succeeded', 'scanner', NULL, 6000);").await.unwrap();
         drop(client);
         reconcile(&pool).await.unwrap();
-        let mut context = claim_execution(&pool).await.unwrap().unwrap();
+        let context = claim_execution(&pool).await.unwrap().unwrap();
         assert_eq!(context.database_id, 6);
         let fixture = crate::elasticsearch::storage_tests::EsFixture::start();
         let service = fixture.service();
@@ -1495,34 +1672,17 @@ mod tests {
                     document,
                 );
             }
+            state.documents.insert(
+                (
+                    "restored-network-mapping-scan-observations-v1-2026.09".into(),
+                    "restored".into(),
+                ),
+                json!({"execution_id":"six","kind":"service","service":"HTTPS",
+                    "ip_address":"192.0.2.101","port":443,"endpoint_id":"restored",
+                    "observed_at":1_788_266_400_000_i64}),
+            );
         }
-        context.expected_observations = 5002;
-        assert!(
-            process_staged_execution(
-                &pool,
-                &service,
-                &context,
-                &AnalyticsSnapshotConfig::default()
-            )
-            .await
-            .unwrap_err()
-            .contains("尚未完整可见")
-        );
-        let client = pool.get().await.unwrap();
-        assert_eq!(
-            client
-                .query_one(
-                    "SELECT count(*) FROM analytics_distribution_30m WHERE execution_id = 6",
-                    &[]
-                )
-                .await
-                .unwrap()
-                .get::<_, i64>(0),
-            0
-        );
-        drop(client);
-        context.expected_observations = 5001;
-        process_staged_execution(
+        let observed_count = process_staged_execution(
             &pool,
             &service,
             &context,
@@ -1530,9 +1690,10 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(observed_count, 5002);
         let client = pool.get().await.unwrap();
         let row = client.query_one("SELECT sum(endpoint_count)::bigint FROM analytics_distribution_30m WHERE execution_id = 6", &[]).await.unwrap();
-        assert_eq!(row.get::<_, i64>(0), 200);
+        assert_eq!(row.get::<_, i64>(0), 202);
         assert_eq!(
             client
                 .query_one(
@@ -1542,7 +1703,7 @@ mod tests {
                 .await
                 .unwrap()
                 .get::<_, i64>(0),
-            100
+            101
         );
         assert_eq!(
             client
@@ -1557,8 +1718,178 @@ mod tests {
         );
         let first: DateTime<Utc> = client.query_one("SELECT first_observed_at FROM analytics_discovery_fact WHERE execution_id = 6 AND ip_address = '192.0.2.1'::inet", &[]).await.unwrap().get(0);
         assert_eq!(first.timestamp_millis(), 1_788_266_400_000_i64 - 5000);
-        let state = fixture.state.lock().unwrap();
-        assert_eq!(state.closed_pit_ids, ["pit-3", "pit-6"]);
+        assert_eq!(fixture.state.lock().unwrap().closed_pit_ids, ["pit-3"]);
+        drop(client);
+
+        // A day rebuild uses both the execution interval and retained observations
+        // (for example, historical observations imported by a later execution).
+        let mut client = pool.get().await.unwrap();
+        client.batch_execute(
+            "ALTER TABLE scan_task_execution ADD COLUMN task_start_time BIGINT, ADD COLUMN task_end_time BIGINT;
+             UPDATE scan_task_execution SET task_start_time = 1788310800000, task_end_time = 1788314400000
+               WHERE id = 4;
+             INSERT INTO analytics_distribution_30m VALUES
+               (5, '2026-09-02T00:00:00Z', 1, 'scanner', 'manual', 'port', '443', 1);"
+        ).await.unwrap();
+        let before = snapshot_progress(&client).await.unwrap().data_as_of;
+        let range_start = Utc.with_ymd_and_hms(2026, 9, 2, 0, 0, 0).unwrap();
+        let range_end = range_start + chrono::Duration::days(1);
+        let tx = client.transaction().await.unwrap();
+        let (build, _) = queue_recalculation(&tx, Some(range_start), Some(range_end), false)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.execute(
+            "INSERT INTO analytics_recalculation (requested_at, affected_period, snapshot_build_started_at)
+             VALUES (clock_timestamp(), tstzrange($1, $2, '[)'), $3)",
+            &[&range_start, &range_end, &build],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let members: Vec<i32> = client
+            .query(
+                "SELECT execution_id FROM analytics_snapshot_build_execution ORDER BY 1",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(members, [4, 5]);
+        client.batch_execute(
+            "CREATE TEMP TABLE analytics_es_execution (public_id TEXT PRIMARY KEY, first_at TIMESTAMPTZ, last_at TIMESTAMPTZ);
+             CREATE TEMP TABLE nm_analytics_endpoints (dimension TEXT, label TEXT, endpoint TEXT, first_at TIMESTAMPTZ);
+             CREATE TEMP TABLE nm_analytics_ips (ip INET, first_at TIMESTAMPTZ);",
+         ).await.unwrap();
+        drop(client);
+        let cancelled = claim_execution(&pool).await.unwrap().unwrap();
+        assert_eq!(cancelled.database_id, 4);
+        let mut client = pool.get().await.unwrap();
+        client
+            .execute(
+                "UPDATE analytics_outbox SET manual_recalc_cancelled = TRUE WHERE execution_id = 4",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(
+            publish_staged_facts(&mut client, &cancelled, None)
+                .await
+                .is_err()
+        );
+        drop(client);
+        assert!(claim_execution(&pool).await.unwrap().is_none());
+        // A replacement cohort already needs this execution, so release requeues it.
+        fail_execution(&pool, &cancelled, "cancelled before publishing")
+            .await
+            .unwrap();
+        let next_day = range_end + chrono::Duration::hours(12);
+        let mut published = Vec::new();
+        for _ in 0..2 {
+            let execution = claim_execution(&pool).await.unwrap().unwrap();
+            published.push(execution.database_id);
+            let mut client = pool.get().await.unwrap();
+            let bounds = if execution.database_id == 4 {
+                client
+                    .execute(
+                        "INSERT INTO nm_analytics_ips VALUES ('192.0.2.47', $1)",
+                        &[&next_day],
+                    )
+                    .await
+                    .unwrap();
+                Some((next_day, next_day))
+            } else {
+                None
+            };
+            publish_staged_facts(&mut client, &execution, bounds)
+                .await
+                .unwrap();
+            client
+                .batch_execute("TRUNCATE nm_analytics_ips")
+                .await
+                .unwrap();
+        }
+        published.sort_unstable();
+        assert_eq!(published, [4, 5]);
+        let client = pool.get().await.unwrap();
+        assert_eq!(snapshot_progress(&client).await.unwrap().data_as_of, before);
+        assert!(
+            client
+                .query_one(
+                    "SELECT snapshot_completed_at IS NOT NULL
+                         AND snapshot_affected_period @> TIMESTAMPTZ '2026-09-01 10:30:00Z'
+                         AND snapshot_affected_period @> $1::TIMESTAMPTZ
+                     FROM analytics_recalculation",
+                    &[&next_day]
+                )
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+        // Losing all raw observations clears the derived snapshot only after a
+        // successful ES response, even for legacy facts with no UTC timestamp.
+        client.batch_execute(
+            "UPDATE analytics_discovery_fact SET first_observed_at = NULL WHERE execution_id = 6;
+             UPDATE analytics_outbox SET status = 'pending', available_at = NOW() + INTERVAL '1 day',
+                last_error = 'Elasticsearch 统计数据尚未完整可见：预期至少 6000 条观察，实际读取 0 条'
+             WHERE execution_id = 6;"
+        ).await.unwrap();
+        drop(client);
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.documents.clear();
+            state
+                .search_responses
+                .push_back(json!({"timed_out":true,"_shards":{"failed":0}}));
+        }
+        reconcile(&pool).await.unwrap();
+        assert!(
+            process_one(&pool, &service, &AnalyticsSnapshotConfig::default())
+                .await
+                .is_err()
+        );
+        let client = pool.get().await.unwrap();
+        let progress = snapshot_progress(&client).await.unwrap();
+        assert_eq!(progress.remaining, 1);
+        assert_eq!(progress.retrying, 1);
+        assert_eq!(
+            client
+                .query_one(
+                    "SELECT count(*) FROM analytics_discovery_fact WHERE execution_id = 6",
+                    &[]
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            101
+        );
+        client
+            .batch_execute(
+                "UPDATE analytics_outbox SET available_at = NOW() WHERE execution_id = 6",
+            )
+            .await
+            .unwrap();
+        drop(client);
+        assert!(
+            process_one(&pool, &service, &AnalyticsSnapshotConfig::default())
+                .await
+                .unwrap()
+        );
+        let client = pool.get().await.unwrap();
+        let progress = snapshot_progress(&client).await.unwrap();
+        assert_eq!(progress.remaining, 0);
+        assert_eq!(progress.retrying, 0);
+        let rows = client
+            .query_one(
+                "SELECT (SELECT count(*) FROM analytics_discovery_fact WHERE execution_id = 6),
+                    (SELECT count(*) FROM analytics_distribution_30m WHERE execution_id = 6)",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!((rows.get::<_, i64>(0), rows.get::<_, i64>(1)), (0, 0));
     }
 
     /// 永久挂起（available_at=infinity）的执行按错误类别自动重新排队，
