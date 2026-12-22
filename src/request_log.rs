@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use actix_web::{HttpMessage, HttpRequest};
+use actix_web::{HttpMessage, HttpRequest, http::StatusCode};
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
 use tokio::sync::mpsc;
@@ -68,6 +68,14 @@ pub struct RequestLogEntry {
     pub error_level: String,
     pub error_type: Option<String>,
     pub reason_code: Option<String>,
+}
+
+pub(crate) fn should_capture(path: &str, status: StatusCode) -> bool {
+    match path {
+        "/healthz" => false,
+        "/api/scanner/heartbeat" => !status.is_success(),
+        _ => !crate::frontend::is_frontend_resource_path(path),
+    }
 }
 
 /// 按 HTTP 状态码派生 `error_level` 与 `error_type`。
@@ -325,7 +333,25 @@ async fn purge_expired(
 
 #[cfg(test)]
 mod tests {
-    use super::classify_status;
+    use super::{StatusCode, classify_status, should_capture};
+
+    #[test]
+    fn captures_only_non_successful_heartbeats() {
+        let path = "/api/scanner/heartbeat";
+        assert!(!should_capture(path, StatusCode::OK));
+        assert!(!should_capture(path, StatusCode::NO_CONTENT));
+        assert!(should_capture(path, StatusCode::MOVED_PERMANENTLY));
+        assert!(should_capture(path, StatusCode::BAD_REQUEST));
+        assert!(should_capture(path, StatusCode::TOO_MANY_REQUESTS));
+        assert!(should_capture(path, StatusCode::SERVICE_UNAVAILABLE));
+    }
+
+    #[test]
+    fn captures_regular_api_requests_and_skips_probes_and_frontend_resources() {
+        assert!(should_capture("/api/scanner/result", StatusCode::OK));
+        assert!(!should_capture("/healthz", StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!should_capture("/favicon.ico", StatusCode::NOT_FOUND));
+    }
 
     #[test]
     fn classifies_client_and_server_errors() {

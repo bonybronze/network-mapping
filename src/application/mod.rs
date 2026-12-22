@@ -1109,7 +1109,6 @@ pub async fn run(args: Clis) -> io::Result<()> {
                     .expect("UUID is a valid header value");
 
                 // 请求日志采集：service.call 前抓取元数据，响应后抓取状态码与耗时。
-                // 跳过静态资源与高频心跳，避免污染与放大数据量。
                 let path = crate::reports::redact_mail_image_path(req.path()).to_owned();
                 let is_scanner_heartbeat = path == "/api/scanner/heartbeat";
                 let latency_probe = (is_scanner_heartbeat
@@ -1126,9 +1125,6 @@ pub async fn run(args: Clis) -> io::Result<()> {
                 })
                 .flatten();
                 let is_health_probe = path == "/healthz";
-                let capture = !is_health_probe
-                    && !crate::frontend::is_frontend_resource_path(&path)
-                    && !is_scanner_heartbeat;
                 let actor = std::sync::Arc::new(std::sync::Mutex::new(None));
                 req.extensions_mut()
                     .insert(request_log::RequestActor(actor.clone()));
@@ -1270,7 +1266,9 @@ pub async fn run(args: Clis) -> io::Result<()> {
                             }
                         }
 
-                        if capture && runtime_settings.requests.get().await.value.enabled {
+                        if request_log::should_capture(&path, response.status())
+                            && runtime_settings.requests.get().await.value.enabled
+                        {
                             let entry = request_log::RequestLogEntry {
                                 request_id,
                                 occurred_at: chrono::Utc::now(),
