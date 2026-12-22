@@ -9,7 +9,15 @@ COPY --from=frontend src ./src
 COPY --from=frontend public ./public
 COPY --from=frontend LICENSE ./LICENSE
 COPY --from=frontend index.html login.html search.html asset.html vite.config.js jsconfig.json tailwindcss.config.js ./
-RUN node --test src/utils/*.test.js && pnpm test:targets && pnpm build
+# Frontend CI covers the Cloudflare Pages proxy, which imports functions/.
+RUN set -eu; \
+    for test_file in src/utils/*.test.js; do \
+        case "$test_file" in src/utils/pagesProxy.test.js) continue ;; esac; \
+        set -- "$@" "$test_file"; \
+    done; \
+    node --test "$@"; \
+    pnpm test:targets; \
+    pnpm build
 RUN test -f dist/index.html && test -f dist/login.html && test -f dist/search.html && test -f dist/asset.html && test -d dist/assets
 RUN printf 'node=%s\npnpm=%s\n' "$(node --version | sed 's/^v//')" "$(pnpm --version)" > /frontend/frontend-build-info
 
