@@ -483,6 +483,7 @@ impl ScannerScanCapabilities {
                     | "vulnerability_scan"
                     | "dns_records"
                     | "dns_enum"
+                    | "dns_cdn_probe"
                     | "dns_ports"
                     | "dns_full"
                     | "udp_inventory"
@@ -3567,6 +3568,7 @@ mod tests {
                 "port_only".into(),
                 "vulnerability_scan".into(),
                 "dns_enum".into(),
+                "dns_cdn_probe".into(),
                 "udp_inventory".into(),
             ],
             stages: vec![
