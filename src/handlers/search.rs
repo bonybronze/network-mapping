@@ -25,7 +25,6 @@ fn search_scope_role(req: &HttpRequest, user: &UserBaseI) -> i32 {
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 100;
-const MAX_RESULT_WINDOW: i64 = 10_000;
 
 #[derive(Deserialize)]
 pub struct SearchQuery {
@@ -151,8 +150,8 @@ fn pagination(limit: Option<i64>, offset: Option<i64>) -> Result<(i64, i64), &'s
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err("limit 必须在 1 到 100 之间");
     }
-    if !(0..MAX_RESULT_WINDOW).contains(&offset) || offset + limit > MAX_RESULT_WINDOW {
-        return Err("offset 与 limit 超出前 10000 条结果窗口");
+    if offset < 0 || offset.checked_add(limit).is_none() {
+        return Err("offset 必须为非负整数");
     }
     Ok((limit, offset))
 }
@@ -269,6 +268,7 @@ pub async fn search_v2(
     let may_generate = crate::access::Access::from_request(&req)
         .is_some_and(|access| access.allows_automatic_scan());
     respond_search_elasticsearch(
+        &req,
         pool.get_ref(),
         elasticsearch.get_ref(),
         &user,
@@ -319,6 +319,7 @@ fn compile_search_filter(query: &str) -> Result<serde_json::Value, HttpResponse>
 #[post("/api/search/statistics")]
 pub(crate) async fn search_statistics(
     req: HttpRequest,
+    pool: web::Data<Pool>,
     elasticsearch: web::Data<ElasticsearchService>,
     payload: web::Json<SearchStatisticsRequest>,
     user: UserBaseI,
@@ -339,17 +340,38 @@ pub(crate) async fn search_statistics(
         )
         .await
     {
-        Ok((statistics, es_took_ms, dns_elapsed)) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "private, no-store"))
-            .json(serde_json::json!({
-                "query": query,
-                "group_by": payload.group_by,
-                "data": statistics,
-                "took_ms": started.elapsed().as_millis() as i64,
-                "es_took_ms": es_took_ms,
-                "es_wall_ms": es_started.elapsed().as_millis() as i64,
-                "dns_took_ms": dns_elapsed.as_millis() as i64,
-            })),
+        Ok((statistics, es_took_ms, dns_elapsed)) => {
+            let took_ms = started.elapsed().as_millis() as i64;
+            let es_wall_ms = es_started.elapsed().as_millis() as i64;
+            let dns_took_ms = dns_elapsed.as_millis() as i64;
+            crate::handlers::search_history::record_search_history(
+                &req,
+                pool.get_ref(),
+                user.id,
+                "statistics",
+                query,
+                i64::try_from(statistics.total()).ok(),
+                crate::handlers::search_history::SearchTimingDetails {
+                    took_ms: Some(took_ms),
+                    es_took_ms: Some(es_took_ms),
+                    es_wall_ms: Some(es_wall_ms),
+                    dns_took_ms: Some(dns_took_ms),
+                    intel_took_ms: None,
+                },
+            )
+            .await;
+            HttpResponse::Ok()
+                .insert_header(("Cache-Control", "private, no-store"))
+                .json(serde_json::json!({
+                    "query": query,
+                    "group_by": payload.group_by,
+                    "data": statistics,
+                    "took_ms": took_ms,
+                    "es_took_ms": es_took_ms,
+                    "es_wall_ms": es_wall_ms,
+                    "dns_took_ms": dns_took_ms,
+                }))
+        }
         Err(error_value) if error_value.starts_with("DOMAIN_RESULT_TOO_BROAD:") => {
             domain_result_too_broad(&error_value)
         }
@@ -378,6 +400,7 @@ struct GenerationContext<'a> {
 
 #[allow(clippy::too_many_arguments)]
 async fn respond_search_elasticsearch(
+    req: &HttpRequest,
     pool: &Pool,
     elasticsearch: &ElasticsearchService,
     user: &UserBaseI,
@@ -577,6 +600,25 @@ async fn respond_search_elasticsearch(
                 }
                 Err(error) => tracing::warn!(event = "SearchAssociatedDomainsUnavailable", %error),
             }
+            let took_ms = started.elapsed().as_millis() as i64;
+            if offset == 0 {
+                crate::handlers::search_history::record_search_history(
+                    req,
+                    pool,
+                    user.id,
+                    query_type,
+                    &query,
+                    Some(total),
+                    crate::handlers::search_history::SearchTimingDetails {
+                        took_ms: Some(took_ms),
+                        es_took_ms: Some(es_took_ms),
+                        es_wall_ms: Some(es_wall_ms),
+                        dns_took_ms: Some(dns_took_ms),
+                        intel_took_ms: Some(intel_took_ms),
+                    },
+                )
+                .await;
+            }
             HttpResponse::Ok().json(SearchResponse {
                 auto_generation,
                 federation,
@@ -588,7 +630,7 @@ async fn respond_search_elasticsearch(
                 offset,
                 sort_field: sort.field_name(),
                 sort_order: sort.order_name(),
-                took_ms: started.elapsed().as_millis() as i64,
+                took_ms,
                 es_took_ms,
                 es_wall_ms,
                 dns_took_ms,
@@ -813,6 +855,7 @@ pub async fn search_ip(
     };
 
     return respond_search_elasticsearch(
+        &req,
         pool.get_ref(),
         elasticsearch.get_ref(),
         &user,
@@ -853,6 +896,7 @@ pub async fn search_network(
     };
 
     return respond_search_elasticsearch(
+        &req,
         pool.get_ref(),
         elasticsearch.get_ref(),
         &user,
@@ -894,10 +938,11 @@ mod tests {
     }
 
     #[test]
-    fn search_pagination_stays_within_elasticsearch_result_window() {
+    fn search_pagination_allows_deep_offsets_and_rejects_negative_offsets() {
         assert_eq!(pagination(Some(50), Some(9950)), Ok((50, 9950)));
-        assert!(pagination(Some(50), Some(10000)).is_err());
-        assert!(pagination(Some(100), Some(9950)).is_err());
+        assert_eq!(pagination(Some(50), Some(10000)), Ok((50, 10000)));
+        assert_eq!(pagination(Some(100), Some(9950)), Ok((100, 9950)));
+        assert!(pagination(Some(50), Some(-1)).is_err());
     }
 
     fn local_item(ip: &str, port: i32, scan_time: i64) -> super::SearchItem {
@@ -1140,6 +1185,7 @@ pub async fn search_port(
     };
 
     return respond_search_elasticsearch(
+        &req,
         pool.get_ref(),
         elasticsearch.get_ref(),
         &user,
@@ -1183,6 +1229,7 @@ pub async fn search_service(
         .replace('*', "\\*")
         .replace('?', "\\?");
     return respond_search_elasticsearch(
+            &req,
             pool.get_ref(), elasticsearch.get_ref(), &user, search_scope_role(&req, &user), "service", q.to_owned(),
             serde_json::json!({"wildcard": {"service": {"value": format!("*{escaped}*"), "case_insensitive": true}}}),
             (limit, offset), sort,
@@ -1219,6 +1266,7 @@ pub async fn search_banner(
         .replace('*', "\\*")
         .replace('?', "\\?");
     return respond_search_elasticsearch(
+            &req,
             pool.get_ref(), elasticsearch.get_ref(), &user, search_scope_role(&req, &user), "banner", q.to_owned(),
             serde_json::json!({"wildcard": {"banner": {"value": format!("*{escaped}*"), "case_insensitive": true}}}),
             (limit, offset), sort,

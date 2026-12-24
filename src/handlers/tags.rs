@@ -24,6 +24,12 @@ pub(crate) struct AssetTag {
     pub category_id: Option<i64>,
     #[serde(default)]
     pub category_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -197,6 +203,12 @@ fn tag_from_row(row: &tokio_postgres::Row) -> AssetTag {
         description: row.get("description"),
         category_id: row.try_get("category_id").ok(),
         category_name: row.try_get("category_name").ok(),
+        assigned_at: row.try_get("assigned_at").ok(),
+        expires_at: row
+            .try_get::<_, Option<chrono::DateTime<chrono::Utc>>>("expires_at")
+            .ok()
+            .flatten(),
+        source: row.try_get("source").ok(),
     }
 }
 
@@ -691,6 +703,7 @@ pub(crate) async fn delete_tag_category(
     if let Err(error_value) = transaction.commit().await {
         return database_error(&req, "DeleteTagCategoryCommitError", &error_value);
     }
+    crate::auto_tag::invalidate_cache();
     HttpResponse::Ok().json(json!({"success": true}))
 }
 
@@ -979,6 +992,7 @@ pub(crate) async fn update_tag(
     if let Err(error_value) = transaction.commit().await {
         return database_error(&req, "UpdateTagCommitError", &error_value);
     }
+    crate::auto_tag::invalidate_cache();
     if let Err(error) =
         refresh_elasticsearch_tag_ips(pool.get_ref(), elasticsearch.get_ref(), &assigned_ips).await
     {
@@ -1068,6 +1082,7 @@ pub(crate) async fn delete_tag(
     if let Err(error_value) = transaction.commit().await {
         return database_error(&req, "DeleteTagCommitError", &error_value);
     }
+    crate::auto_tag::invalidate_cache();
     if let Err(error) =
         refresh_elasticsearch_tag_ips(pool.get_ref(), elasticsearch.get_ref(), &assigned_ips).await
     {
@@ -1117,7 +1132,8 @@ pub(crate) async fn get_asset_tags(
     let rows = match connection
         .query(
             "SELECT tag.id, tag.name, tag.kind, tag.description, category.id AS category_id, \
-                    category.name AS category_name \
+                    category.name AS category_name, assignment.assigned_at, \
+                    assignment.expires_at, assignment.source \
              FROM asset_ip_tag assignment JOIN asset_tag tag ON tag.id = assignment.tag_id \
              JOIN asset_tag_category category ON category.id = tag.category_id \
              WHERE assignment.ip_address = $1::TEXT::INET AND tag.is_active AND category.is_active \
@@ -1233,7 +1249,7 @@ pub(crate) async fn assign_tag(
     }
     if let Err(error_value) = transaction
         .execute(
-            "INSERT INTO asset_ip_tag (ip_address, tag_id, assigned_by) VALUES ($1::TEXT::INET, $2, $3);",
+            "INSERT INTO asset_ip_tag (ip_address, tag_id, assigned_by, source) VALUES ($1::TEXT::INET, $2, $3, 'manual');",
             &[&ip, &tag.id, &user.id],
         )
         .await
@@ -1356,7 +1372,8 @@ pub(crate) async fn refresh_elasticsearch_tags(
     let rows = connection
         .query(
             "SELECT tag.id, tag.name, tag.kind, tag.description, category.id AS category_id, \
-                    category.name AS category_name \
+                    category.name AS category_name, assignment.assigned_at, \
+                    assignment.expires_at, assignment.source \
              FROM asset_ip_tag assignment JOIN asset_tag tag ON tag.id = assignment.tag_id \
              JOIN asset_tag_category category ON category.id = tag.category_id \
              WHERE assignment.ip_address = $1::TEXT::INET AND tag.is_active AND category.is_active \
@@ -1425,6 +1442,28 @@ mod tests {
         assert_eq!(tags.len(), 1);
         assert_eq!(tags[0].kind, "benign");
         assert_eq!(tags[0].category_name.as_deref(), Some("处置状态"));
+        assert!(tags[0].assigned_at.is_none());
+        assert!(tags[0].expires_at.is_none());
+    }
+
+    #[test]
+    fn parses_aggregated_tags_with_expiration_metadata() {
+        let tags = tags_from_json(json!([{
+            "id": 2,
+            "name": "恶意IOC",
+            "kind": "malicious",
+            "description": "由威胁情报恶意 IOC 自动标记，默认 6 个月后过期",
+            "category_id": 2,
+            "category_name": "威胁情报",
+            "assigned_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-07-01T00:00:00Z",
+            "source": "intel_ioc"
+        }]));
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "恶意IOC");
+        assert_eq!(tags[0].source.as_deref(), Some("intel_ioc"));
+        assert!(tags[0].assigned_at.is_some());
+        assert!(tags[0].expires_at.is_some());
     }
 
     #[test]

@@ -2426,28 +2426,110 @@ impl ElasticsearchService {
         let (filter, dns_elapsed) = self
             .resolve_search_filter(scope_type, scope_id, filter, &mut es_took_ms)
             .await?;
-        let body = json!({
-            "from": offset,
-            "size": limit,
-            "track_total_hits": true,
-            "_source": {"excludes": ["http_body", "http_header", "http_headers", "favicon.data_base64"]},
-            "query": scoped_asset_query(scope_type, scope_id, filter),
-            "sort": sort.clauses()
-        });
+        let query_clause = scoped_asset_query(scope_type, scope_id, filter);
+        let sort_clauses = sort.clauses();
         let search_index = { &self.inner.config.current_endpoint_index };
-        let result = match self
-            .send_json_request(
-                ElasticsearchOperation::AssetSearch,
-                Method::POST,
-                &format!("{search_index}/_search"),
-                |request| request.json(&body),
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(message) => {
-                self.mark_error(&message);
-                return Err(message);
+        let result = if offset.saturating_add(limit) <= 10_000 {
+            let body = json!({
+                "from": offset,
+                "size": limit,
+                "track_total_hits": true,
+                "_source": {"excludes": ["http_body", "http_header", "http_headers", "favicon.data_base64"]},
+                "query": query_clause,
+                "sort": sort_clauses,
+            });
+            match self
+                .send_json_request(
+                    ElasticsearchOperation::AssetSearch,
+                    Method::POST,
+                    &format!("{search_index}/_search"),
+                    |request| request.json(&body),
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(message) => {
+                    self.mark_error(&message);
+                    return Err(message);
+                }
+            }
+        } else {
+            const DEEP_PAGE_STEP: i64 = 5_000;
+            let mut remaining = offset;
+            let mut cursor: Option<Vec<Value>> = None;
+            let mut exhausted = false;
+            while remaining > 0 {
+                let step = remaining.min(DEEP_PAGE_STEP);
+                let mut skip_body = json!({
+                    "size": step,
+                    "track_total_hits": false,
+                    "_source": false,
+                    "query": query_clause,
+                    "sort": sort_clauses,
+                });
+                if let Some(ref after) = cursor {
+                    skip_body["search_after"] = json!(after);
+                }
+                let page = match self
+                    .send_json_request(
+                        ElasticsearchOperation::AssetSearch,
+                        Method::POST,
+                        &format!("{search_index}/_search"),
+                        |request| request.json(&skip_body),
+                    )
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(message) => {
+                        self.mark_error(&message);
+                        return Err(message);
+                    }
+                };
+                if reject_partial {
+                    validate_scan_search_response(&page)?;
+                }
+                es_took_ms += page.get("took").and_then(Value::as_i64).unwrap_or(0);
+                let hits = page
+                    .pointer("/hits/hits")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let next_cursor = hits
+                    .last()
+                    .and_then(|hit| hit.get("sort"))
+                    .and_then(Value::as_array)
+                    .cloned();
+                if (hits.len() as i64) < step || next_cursor.is_none() {
+                    exhausted = true;
+                    break;
+                }
+                cursor = next_cursor;
+                remaining -= step;
+            }
+            let mut final_body = json!({
+                "size": if exhausted { 0 } else { limit },
+                "track_total_hits": true,
+                "_source": {"excludes": ["http_body", "http_header", "http_headers", "favicon.data_base64"]},
+                "query": query_clause,
+                "sort": sort_clauses,
+            });
+            if !exhausted && let Some(ref after) = cursor {
+                final_body["search_after"] = json!(after);
+            }
+            match self
+                .send_json_request(
+                    ElasticsearchOperation::AssetSearch,
+                    Method::POST,
+                    &format!("{search_index}/_search"),
+                    |request| request.json(&final_body),
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(message) => {
+                    self.mark_error(&message);
+                    return Err(message);
+                }
             }
         };
         if reject_partial {
@@ -3291,7 +3373,9 @@ impl ElasticsearchService {
                      LEFT JOIN ips i ON i.execution_id = o.execution_id AND i.ip_address = o.ip_address \
                      LEFT JOIN LATERAL (SELECT JSONB_AGG(JSONB_BUILD_OBJECT( \
                         'id', tag.id, 'name', tag.name, 'kind', tag.kind, 'description', tag.description, \
-                        'category_id', category.id, 'category_name', category.name) \
+                        'category_id', category.id, 'category_name', category.name, \
+                        'assigned_at', assignment.assigned_at, 'expires_at', assignment.expires_at, \
+                        'source', assignment.source) \
                         ORDER BY category.sort_order, LOWER(category.name), tag.id) AS tags FROM asset_ip_tag assignment \
                         JOIN asset_tag tag ON tag.id = assignment.tag_id \
                         JOIN asset_tag_category category ON category.id = tag.category_id \
@@ -3927,7 +4011,8 @@ async fn process_scan_tag_event(
     let rows = connection
         .query(
             "SELECT tag.id, tag.name, tag.kind, tag.description, category.id AS category_id, \
-                    category.name AS category_name \
+                    category.name AS category_name, assignment.assigned_at, \
+                    assignment.expires_at, assignment.source \
              FROM asset_ip_tag assignment JOIN asset_tag tag ON tag.id = assignment.tag_id \
              JOIN asset_tag_category category ON category.id = tag.category_id \
              WHERE assignment.ip_address = $1::TEXT::INET AND tag.is_active AND category.is_active \
@@ -3945,6 +4030,12 @@ async fn process_scan_tag_event(
             description: row.get("description"),
             category_id: row.try_get("category_id").ok(),
             category_name: row.try_get("category_name").ok(),
+            assigned_at: row.try_get("assigned_at").ok(),
+            expires_at: row
+                .try_get::<_, Option<chrono::DateTime<chrono::Utc>>>("expires_at")
+                .ok()
+                .flatten(),
+            source: row.try_get("source").ok(),
         })
         .collect::<Vec<_>>();
     drop(connection);
@@ -4670,7 +4761,10 @@ fn scan_observation_tag_mapping_properties() -> Value {
         "kind": {"type": "keyword"},
         "description": {"type": "text", "index": false},
         "category_id": {"type": "long"},
-        "category_name": {"type": "keyword"}
+        "category_name": {"type": "keyword"},
+        "assigned_at": {"type": "date"},
+        "expires_at": {"type": "date"},
+        "source": {"type": "keyword"}
     })
 }
 
@@ -5561,7 +5655,10 @@ fn tag_mapping_properties() -> Value {
         "kind": {"type": "keyword"},
         "description": {"type": "text", "index": false},
         "category_id": {"type": "long"},
-        "category_name": {"type": "keyword", "normalizer": "lowercase_normalizer"}
+        "category_name": {"type": "keyword", "normalizer": "lowercase_normalizer"},
+        "assigned_at": {"type": "date"},
+        "expires_at": {"type": "date"},
+        "source": {"type": "keyword"}
     })
 }
 

@@ -250,13 +250,61 @@ CREATE TABLE IF NOT EXISTS asset_ip_tag (
 	tag_id BIGINT NOT NULL REFERENCES asset_tag(id) ON DELETE CASCADE,
 	assigned_by INT REFERENCES users(id) ON DELETE SET NULL,
 	assigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	expires_at TIMESTAMPTZ,
+	source VARCHAR(32) NOT NULL DEFAULT 'manual',
 	PRIMARY KEY (ip_address, tag_id)
 );
+
+ALTER TABLE asset_ip_tag ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE asset_ip_tag ADD COLUMN IF NOT EXISTS source VARCHAR(32) NOT NULL DEFAULT 'manual';
 
 CREATE INDEX IF NOT EXISTS idx_asset_ip_tag_address
 	ON asset_ip_tag (ip_address);
 CREATE INDEX IF NOT EXISTS idx_asset_ip_tag_tag_address
 	ON asset_ip_tag (tag_id, ip_address);
+CREATE INDEX IF NOT EXISTS idx_asset_ip_tag_expires_at
+	ON asset_ip_tag (expires_at) WHERE expires_at IS NOT NULL;
+
+INSERT INTO asset_tag_category (name, description, sort_order)
+SELECT '威胁情报', '由威胁情报模块自动管理的标签分类', 10
+WHERE NOT EXISTS (
+	SELECT 1 FROM asset_tag_category WHERE is_active AND LOWER(name) = LOWER('威胁情报')
+);
+
+INSERT INTO asset_tag (name, kind, description, category_id)
+SELECT '恶意IOC', 'malicious', '由威胁情报恶意 IOC 自动标记，默认 6 个月后过期', category.id
+FROM asset_tag_category category
+WHERE category.is_active AND LOWER(category.name) = LOWER('威胁情报')
+  AND NOT EXISTS (
+	SELECT 1 FROM asset_tag WHERE is_active AND LOWER(name) = LOWER('恶意IOC')
+  )
+ORDER BY category.id
+LIMIT 1;
+
+-- 自动标签策略：按 IP/CIDR 段、ASN/ASN 段或域名后缀自动为资产打标。
+CREATE TABLE IF NOT EXISTS asset_tag_rule (
+	id BIGSERIAL PRIMARY KEY,
+	name VARCHAR(64) NOT NULL,
+	description VARCHAR(256),
+	enabled BOOLEAN NOT NULL DEFAULT TRUE,
+	priority INT NOT NULL DEFAULT 100,
+	match_kind TEXT NOT NULL CHECK (match_kind IN ('ip_cidr', 'asn_range', 'domain_suffix')),
+	match_values JSONB NOT NULL,
+	options JSONB NOT NULL DEFAULT '{}'::JSONB,
+	tag_id BIGINT NOT NULL REFERENCES asset_tag(id) ON DELETE CASCADE,
+	ttl_months INT NOT NULL DEFAULT 6 CHECK (ttl_months BETWEEN 0 AND 120),
+	revision BIGINT NOT NULL DEFAULT 1,
+	created_by INT REFERENCES users(id) ON DELETE SET NULL,
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_asset_tag_rule_enabled_priority
+	ON asset_tag_rule (enabled, priority, id);
+CREATE INDEX IF NOT EXISTS idx_asset_tag_rule_tag_id
+	ON asset_tag_rule (tag_id);
+
+ALTER TABLE asset_ip_tag ADD COLUMN IF NOT EXISTS rule_id BIGINT REFERENCES asset_tag_rule(id) ON DELETE SET NULL;
 
 -- Versioned, idempotent scanner uploads. A retry with the same execution/upload/batch
 -- identity is acknowledged without inserting observations again.
@@ -2231,3 +2279,27 @@ RETURNS BOOLEAN LANGUAGE SQL STABLE AS $function$
                     WHERE (v.value->>'build_epoch')::BIGINT < EXTRACT(EPOCH FROM NOW()) - (r.document->>'max_data_age_days')::BIGINT*86400)))
     END;
 $function$;
+
+CREATE TABLE IF NOT EXISTS user_search_history (
+    id BIGSERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    query TEXT NOT NULL,
+    search_type TEXT NOT NULL DEFAULT 'advanced',
+    result_count BIGINT,
+    took_ms INTEGER,
+    source_ip INET,
+    request_id TEXT,
+    user_agent TEXT,
+    client_device JSONB,
+    timing_details JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+ALTER TABLE user_search_history ADD COLUMN IF NOT EXISTS source_ip INET;
+ALTER TABLE user_search_history ADD COLUMN IF NOT EXISTS request_id TEXT;
+ALTER TABLE user_search_history ADD COLUMN IF NOT EXISTS user_agent TEXT;
+ALTER TABLE user_search_history ADD COLUMN IF NOT EXISTS client_device JSONB;
+ALTER TABLE user_search_history ADD COLUMN IF NOT EXISTS timing_details JSONB;
+
+CREATE INDEX IF NOT EXISTS idx_user_search_history_user_time
+    ON user_search_history (user_id, created_at DESC, id DESC);
