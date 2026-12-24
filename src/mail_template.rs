@@ -231,6 +231,16 @@ pub(crate) fn template_variables(template_key: &str) -> Vec<MailTemplateVariable
                 label: "来源地址",
                 example: "192.0.2.10",
             },
+            MailTemplateVariable {
+                key: "device",
+                label: "登录设备",
+                example: "Chrome 128.0 · Windows 10/11",
+            },
+            MailTemplateVariable {
+                key: "user_agent",
+                label: "请求头 (User-Agent)",
+                example: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+            },
         ],
         HEALTH_ALERT_TEMPLATE_KEY => vec![
             MailTemplateVariable {
@@ -592,16 +602,30 @@ pub fn sample_context(template_key: &str) -> Result<Context, Box<dyn std::error:
         "system_name": "Cyberspace Mapping",
         "username": "admin",
         "login_time": "2026-08-13 20:30:00",
-        "source_ip": "192.0.2.10"
+        "source_ip": "192.0.2.10",
+        "device": "Chrome 128.0 · Windows 10/11",
+        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
     }))?)
 }
 
-pub fn login_context(username: &str, source_ip: &str) -> Value {
+pub fn login_context(username: &str, source_ip: &str, device: &str, user_agent: &str) -> Value {
+    let device = if device.trim().is_empty() {
+        "未知设备"
+    } else {
+        device.trim()
+    };
+    let user_agent = if user_agent.trim().is_empty() {
+        "未知"
+    } else {
+        user_agent.trim()
+    };
     json!({
         "system_name": "Cyberspace Mapping",
         "username": username,
         "login_time": crate::system_time::format_now(),
-        "source_ip": source_ip
+        "source_ip": source_ip,
+        "device": device,
+        "user_agent": user_agent
     })
 }
 
@@ -1075,13 +1099,36 @@ pub async fn send_login_notification(
     user_id: i32,
     username: &str,
     source_ip: &str,
+    device: &str,
+    user_agent: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let context = login_context(username, source_ip);
+    let device_label = if device.trim().is_empty() {
+        "未知设备"
+    } else {
+        device.trim()
+    };
+    let ua_label = if user_agent.trim().is_empty() {
+        "未知"
+    } else {
+        user_agent.trim()
+    };
+    let context = login_context(username, source_ip, device_label, ua_label);
     let mut conn = pool.get().await?;
     let tx = conn.transaction().await?;
-    crate::notification::enqueue_with_context(&tx,"user.login","warning",&format!("login:{}",uuid::Uuid::now_v7()),"用户登录",
-        &format!("用户：{username}\n登录时间：{}",Utc::now().to_rfc3339()),None,
-        json!({"user_id":user_id,"mail_template":LOGIN_SUCCESS_TEMPLATE_KEY,"mail_context":context})).await?;
+    crate::notification::enqueue_with_context(
+        &tx,
+        "user.login",
+        "warning",
+        &format!("login:{}", uuid::Uuid::now_v7()),
+        "用户登录",
+        &format!(
+            "用户：{username}\n登录时间：{}\n来源地址：{source_ip}\n登录设备：{device_label}\n请求头：{ua_label}",
+            Utc::now().to_rfc3339()
+        ),
+        None,
+        json!({"user_id":user_id,"mail_template":LOGIN_SUCCESS_TEMPLATE_KEY,"mail_context":context}),
+    )
+    .await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -1342,7 +1389,13 @@ mod tests {
         let rendered = render_template(
             LOGIN_SUCCESS_TEMPLATE_KEY,
             &default_source(definition),
-            &tera::Context::from_serialize(&login_context("alice", "192.0.2.10")).unwrap(),
+            &tera::Context::from_serialize(&login_context(
+                "alice",
+                "192.0.2.10",
+                "Chrome 128.0 · Windows 10/11",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0",
+            ))
+            .unwrap(),
         )
         .unwrap();
 
