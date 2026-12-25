@@ -116,6 +116,28 @@ impl TlsConfig {
         )
     }
 
+    pub fn validate_listeners(&self, listeners: &[ListenAddress]) -> std::io::Result<()> {
+        if listeners.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "监听地址为空",
+            ));
+        }
+        for listener in listeners {
+            self.validate_listener(&listener.host)?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_server_listeners(
+        &self,
+        server: &ServerConfig,
+    ) -> std::io::Result<Vec<ListenAddress>> {
+        let listeners = server.listen_addresses()?;
+        self.validate_listeners(&listeners)?;
+        Ok(listeners)
+    }
+
     fn validate_listener_for_deployment(
         &self,
         host: &str,
@@ -240,7 +262,7 @@ impl SelfChecking for Config {
             .validate()
             .expect("invalid human verification configuration");
         self.tls
-            .validate_listener(&self.server.host)
+            .validate_server_listeners(&self.server)
             .expect("invalid TLS listener configuration");
         self.scanner_diagnostics
             .validate()
@@ -275,7 +297,7 @@ impl SelfChecking for Config {
 
     fn try_check(&self) -> Result<bool, Box<dyn std::error::Error>> {
         self.human_verification.validate()?;
-        self.tls.validate_listener(&self.server.host)?;
+        self.tls.validate_server_listeners(&self.server)?;
         self.scanner_diagnostics
             .validate()
             .map_err(|e| e.to_string())?;
@@ -1013,15 +1035,156 @@ impl SelfChecking for MonitorConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenAddress {
+    pub host: String,
+    pub port: u16,
+}
+
+impl ListenAddress {
+    pub fn parse(raw: &str, default_port: u16) -> std::io::Result<Self> {
+        use std::net::{IpAddr, SocketAddr};
+
+        let invalid =
+            |message: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+        let value = raw.trim();
+        if value.is_empty() {
+            return Err(invalid("监听地址不能为空".into()));
+        }
+        if value.chars().any(char::is_whitespace) {
+            return Err(invalid(format!("监听地址格式无效: {value}")));
+        }
+        if let Ok(addr) = value.parse::<SocketAddr>() {
+            return Ok(Self {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+            });
+        }
+        if let Ok(ip) = value.parse::<IpAddr>() {
+            return Ok(Self {
+                host: ip.to_string(),
+                port: default_port,
+            });
+        }
+        if value.contains('[') || value.contains(']') {
+            return Err(invalid(format!(
+                "IPv6 地址含方括号时必须指定端口（如 [::1]:9999），不指定端口请直接写 ::1: {value}"
+            )));
+        }
+        if let Some((host, port_text)) = value.rsplit_once(':') {
+            if host.is_empty() || host.contains(':') {
+                return Err(invalid(format!("监听地址格式无效: {value}")));
+            }
+            let port = port_text
+                .parse::<u16>()
+                .map_err(|_| invalid(format!("监听地址端口无效: {value}")))?;
+            return Ok(Self {
+                host: host.to_owned(),
+                port,
+            });
+        }
+        Ok(Self {
+            host: value.to_owned(),
+            port: default_port,
+        })
+    }
+
+    fn normalized_key(&self) -> (String, u16) {
+        let host = self
+            .host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|_| self.host.to_ascii_lowercase());
+        (host, self.port)
+    }
+}
+
+impl fmt::Display for ListenAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.host.contains(':') {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct ServerConfig {
+    #[serde(default)]
     pub host: String,
+    #[serde(default)]
+    pub hosts: Vec<String>,
     pub port: u16,
     pub encrypt_key: String,
     /// 全局请求体大小上限（字节）。actix-web 的 JSON 提取器默认 2MB，
     /// 这里放宽以容纳扫描器大批量结果上传，对所有 JSON 接口生效。
     #[serde(default = "default_max_body_size")]
     pub max_body_size: usize,
+}
+
+impl ServerConfig {
+    /// 解析生效的监听地址列表。
+    /// `hosts` 非空时优先于 `host`；`host` 也支持英文逗号分隔多个地址。
+    pub fn listen_addresses(&self) -> std::io::Result<Vec<ListenAddress>> {
+        let raw_entries: Vec<&str> = if !self.hosts.is_empty() {
+            self.hosts.iter().map(String::as_str).collect()
+        } else {
+            if self.host.trim().is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "监听地址为空",
+                ));
+            }
+            self.host.split(',').collect()
+        };
+
+        let mut listeners = Vec::with_capacity(raw_entries.len());
+        let mut seen = std::collections::HashSet::with_capacity(raw_entries.len());
+        for entry in raw_entries {
+            let parsed = ListenAddress::parse(entry, self.port)?;
+            if !seen.insert(parsed.normalized_key()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("监听地址重复: {parsed}"),
+                ));
+            }
+            listeners.push(parsed);
+        }
+        Ok(listeners)
+    }
+
+    pub fn format_listeners(&self) -> String {
+        match self.listen_addresses() {
+            Ok(listeners) => listeners
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            Err(_) => format!("{}:{}", self.host, self.port),
+        }
+    }
+
+    pub fn display_host(&self) -> String {
+        match self.listen_addresses() {
+            Ok(listeners) => {
+                if listeners.iter().all(|item| item.port == self.port) {
+                    listeners
+                        .iter()
+                        .map(|item| item.host.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    listeners
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            }
+            Err(_) => self.host.clone(),
+        }
+    }
 }
 
 /// 默认 64MB：500 条/批 × 64KB/条 ≈ 32MB，再预留 JSON 转义与协议字段开销。
@@ -1031,9 +1194,7 @@ pub(crate) fn default_max_body_size() -> usize {
 
 impl SelfChecking for ServerConfig {
     fn check(&self) {
-        if self.host.is_empty() {
-            panic!("监听地址为空")
-        }
+        self.listen_addresses().expect("监听地址配置无效");
 
         if self.max_body_size == 0 {
             panic!("max_body_size 必须大于 0")
@@ -1054,8 +1215,8 @@ impl SelfChecking for ServerConfig {
     }
 
     fn try_check(&self) -> Result<bool, Box<dyn std::error::Error>> {
-        if self.host.is_empty() {
-            println!("监听地址为空");
+        if let Err(error) = self.listen_addresses() {
+            println!("{error}");
             return Ok(false);
         }
 
@@ -1703,10 +1864,70 @@ pub struct ScanSettingsResponse {
     pub default_scan_profile: String,
 }
 
+pub const DEFAULT_LOGIN_MAX_RETRIES: i32 = 3;
+pub const MIN_LOGIN_MAX_RETRIES: i32 = 1;
+pub const MAX_LOGIN_MAX_RETRIES: i32 = 4;
+pub const DEFAULT_LOGIN_LOCK_MINUTES: i32 = 30;
+pub const MIN_LOGIN_LOCK_MINUTES: i32 = 1;
+pub const MAX_LOGIN_LOCK_MINUTES: i32 = 24 * 60;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginLockoutSettingsRequest {
+    pub max_login_retries: i32,
+    pub lock_minutes: i32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginLockoutSettingsResponse {
+    pub max_login_retries: i32,
+    pub lock_minutes: i32,
+    pub minimum_retries: i32,
+    pub maximum_retries: i32,
+    pub minimum_lock_minutes: i32,
+    pub maximum_lock_minutes: i32,
+}
+
+impl LoginLockoutSettingsResponse {
+    pub fn new(max_login_retries: i32, lock_minutes: i32) -> Self {
+        Self {
+            max_login_retries,
+            lock_minutes,
+            minimum_retries: MIN_LOGIN_MAX_RETRIES,
+            maximum_retries: MAX_LOGIN_MAX_RETRIES,
+            minimum_lock_minutes: MIN_LOGIN_LOCK_MINUTES,
+            maximum_lock_minutes: MAX_LOGIN_LOCK_MINUTES,
+        }
+    }
+}
+
+pub fn validate_login_lockout_settings(
+    max_login_retries: i32,
+    lock_minutes: i32,
+) -> Result<(i32, i32), &'static str> {
+    if !(MIN_LOGIN_MAX_RETRIES..=MAX_LOGIN_MAX_RETRIES).contains(&max_login_retries) {
+        return Err("限制登录错误次数必须在 1 到 4 次之间");
+    }
+    if !(MIN_LOGIN_LOCK_MINUTES..=MAX_LOGIN_LOCK_MINUTES).contains(&lock_minutes) {
+        return Err("锁定时间必须在 1 分钟到 24 小时之间");
+    }
+    Ok((max_login_retries, lock_minutes))
+}
+
+pub const DEFAULT_SESSION_KEEPALIVE_MAX_MINUTES: i32 = 0;
+pub const MIN_SESSION_KEEPALIVE_MAX_MINUTES: i32 = 0;
+pub const MAX_SESSION_KEEPALIVE_MAX_MINUTES: i32 = 360;
+pub const SESSION_KEEPALIVE_STEP_MINUTES: i32 = 10;
+pub const SESSION_KEEPALIVE_INCREMENT_SECONDS: i32 = SESSION_KEEPALIVE_STEP_MINUTES * 60;
+pub const SESSION_KEEPALIVE_WINDOW_SECONDS: i32 = 120;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSettingsRequest {
     pub session_ttl_minutes: i32,
+    #[serde(default)]
+    pub keepalive_max_minutes: Option<i32>,
     #[serde(default)]
     pub invalidate_other_sessions: bool,
 }
@@ -1717,15 +1938,29 @@ pub struct SessionSettingsResponse {
     pub session_ttl_minutes: i32,
     pub minimum_minutes: i32,
     pub maximum_minutes: i32,
+    pub keepalive_max_minutes: i32,
+    pub keepalive_minimum_minutes: i32,
+    pub keepalive_maximum_minutes: i32,
+    pub keepalive_step_minutes: i32,
+    pub keepalive_increment_minutes: i32,
     pub invalidated_session_count: u64,
 }
 
 impl SessionSettingsResponse {
-    pub fn new(session_ttl_seconds: i32, invalidated_session_count: u64) -> Self {
+    pub fn new(
+        session_ttl_seconds: i32,
+        keepalive_max_seconds: i32,
+        invalidated_session_count: u64,
+    ) -> Self {
         Self {
             session_ttl_minutes: session_ttl_seconds / 60,
             minimum_minutes: MIN_SESSION_TTL_MINUTES,
             maximum_minutes: MAX_SESSION_TTL_MINUTES,
+            keepalive_max_minutes: keepalive_max_seconds / 60,
+            keepalive_minimum_minutes: MIN_SESSION_KEEPALIVE_MAX_MINUTES,
+            keepalive_maximum_minutes: MAX_SESSION_KEEPALIVE_MAX_MINUTES,
+            keepalive_step_minutes: SESSION_KEEPALIVE_STEP_MINUTES,
+            keepalive_increment_minutes: SESSION_KEEPALIVE_STEP_MINUTES,
             invalidated_session_count,
         }
     }
@@ -1736,6 +1971,18 @@ pub fn session_ttl_seconds_from_minutes(minutes: i32) -> Result<i32, &'static st
         return Err("会话有效期必须在 5 分钟到 24 小时之间");
     }
     minutes.checked_mul(60).ok_or("会话有效期超出允许范围")
+}
+
+pub fn session_keepalive_max_seconds_from_minutes(minutes: i32) -> Result<i32, &'static str> {
+    if !(MIN_SESSION_KEEPALIVE_MAX_MINUTES..=MAX_SESSION_KEEPALIVE_MAX_MINUTES).contains(&minutes) {
+        return Err("保活延长会话有效期必须在 0 到 360 分钟之间");
+    }
+    if minutes % SESSION_KEEPALIVE_STEP_MINUTES != 0 {
+        return Err("保活延长会话有效期必须为 10 分钟的整数倍");
+    }
+    minutes
+        .checked_mul(60)
+        .ok_or("保活延长会话有效期超出允许范围")
 }
 
 #[derive(Debug, Deserialize)]
@@ -1793,7 +2040,7 @@ impl Config {
                 "environment configuration has invalid field types",
             )
         })?;
-        config.tls.validate_listener(&config.server.host)?;
+        config.tls.validate_server_listeners(&config.server)?;
         config
             .frontend
             .deployment
@@ -1840,7 +2087,7 @@ impl Config {
                 format!("配置字段无效：{}", error.message()),
             )
         })?;
-        config.tls.validate_listener(&config.server.host)?;
+        config.tls.validate_server_listeners(&config.server)?;
         config
             .frontend
             .deployment
@@ -2007,6 +2254,153 @@ mod tests {
         raw["tls"].as_table_mut().unwrap().remove("enabled");
         std::fs::write(&path, toml::to_string(&raw).unwrap()).unwrap();
         assert!(super::Config::from_file_with_check(&path).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn server_supports_multiple_bind_addresses_from_hosts_and_comma_host() {
+        let server: super::ServerConfig = toml::from_str(
+            r#"
+            host = "0.0.0.0"
+            hosts = ["127.0.0.1", "::1", "127.0.0.2:8443", "[::1]:9443"]
+            port = 9999
+            encrypt_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            "#,
+        )
+        .unwrap();
+        let listeners = server.listen_addresses().unwrap();
+        assert_eq!(
+            listeners,
+            vec![
+                super::ListenAddress {
+                    host: "127.0.0.1".into(),
+                    port: 9999,
+                },
+                super::ListenAddress {
+                    host: "::1".into(),
+                    port: 9999,
+                },
+                super::ListenAddress {
+                    host: "127.0.0.2".into(),
+                    port: 8443,
+                },
+                super::ListenAddress {
+                    host: "::1".into(),
+                    port: 9443,
+                },
+            ]
+        );
+        assert_eq!(
+            server.format_listeners(),
+            "127.0.0.1:9999, [::1]:9999, 127.0.0.2:8443, [::1]:9443"
+        );
+        assert_eq!(
+            server.display_host(),
+            "127.0.0.1:9999, [::1]:9999, 127.0.0.2:8443, [::1]:9443"
+        );
+
+        let comma_server: super::ServerConfig = toml::from_str(
+            r#"
+            host = "127.0.0.1, ::1"
+            port = 9999
+            encrypt_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            "#,
+        )
+        .unwrap();
+        assert_eq!(comma_server.display_host(), "127.0.0.1, ::1");
+        assert_eq!(
+            comma_server.format_listeners(),
+            "127.0.0.1:9999, [::1]:9999"
+        );
+    }
+
+    #[test]
+    fn server_rejects_duplicate_empty_and_malformed_bind_addresses() {
+        for snippet in [
+            r#"host = ""
+               port = 9999
+               encrypt_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=""#,
+            r#"host = "127.0.0.1,"
+               port = 9999
+               encrypt_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=""#,
+            r#"hosts = ["127.0.0.1", ""]
+               port = 9999
+               encrypt_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=""#,
+            r#"hosts = ["127.0.0.1", "127.0.0.1:9999"]
+               port = 9999
+               encrypt_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=""#,
+            r#"hosts = ["[::1]"]
+               port = 9999
+               encrypt_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=""#,
+        ] {
+            let server: super::ServerConfig = toml::from_str(snippet).unwrap();
+            assert!(server.listen_addresses().is_err(), "{snippet}");
+        }
+    }
+
+    #[test]
+    fn environment_and_file_multi_address_configuration_enforce_tls_rules() {
+        let (config, report) = super::Config::from_env_pairs(environment_pairs(&[
+            ("NM__TLS__ENABLED", "false"),
+            ("NM__SERVER__HOSTS", r#"["127.0.0.1","[::1]:9443"]"#),
+            ("NM__TLS__CERTIFICATE_CHAIN_FILE", ""),
+            ("NM__TLS__PRIVATE_KEY_FILE", ""),
+        ]))
+        .unwrap();
+        assert_eq!(report.error_count(), 0);
+        assert_eq!(
+            config.server.format_listeners(),
+            "127.0.0.1:9999, [::1]:9443"
+        );
+
+        // Mixing loopback with a wildcard address is rejected when TLS is disabled.
+        assert!(
+            super::Config::from_env_pairs(environment_pairs(&[
+                ("NM__TLS__ENABLED", "false"),
+                ("NM__SERVER__HOSTS", r#"["127.0.0.1","0.0.0.0"]"#),
+                ("NM__TLS__CERTIFICATE_CHAIN_FILE", ""),
+                ("NM__TLS__PRIVATE_KEY_FILE", ""),
+            ]))
+            .is_err()
+        );
+
+        // Comma-separated NM__SERVER__HOST also works in env mode.
+        let (comma_config, _) = super::Config::from_env_pairs(environment_pairs(&[
+            ("NM__TLS__ENABLED", "false"),
+            ("NM__SERVER__HOST", "127.0.0.1,::1"),
+            ("NM__TLS__CERTIFICATE_CHAIN_FILE", ""),
+            ("NM__TLS__PRIVATE_KEY_FILE", ""),
+        ]))
+        .unwrap();
+        assert_eq!(
+            comma_config.server.format_listeners(),
+            "127.0.0.1:9999, [::1]:9999"
+        );
+
+        // File mode allows omitting server.host when server.hosts is provided.
+        let directory =
+            std::env::temp_dir().join(format!("nm-multi-bind-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let mut raw: toml::Value =
+            toml::from_str(include_str!("../docker/config.example.toml")).unwrap();
+        raw["tls"] = toml::from_str::<toml::Value>("enabled = false").unwrap();
+        let server_table = raw["server"].as_table_mut().unwrap();
+        server_table.remove("host");
+        server_table.insert(
+            "hosts".into(),
+            toml::Value::Array(vec![
+                toml::Value::String("127.0.0.1".into()),
+                toml::Value::String("::1".into()),
+            ]),
+        );
+        std::fs::write(&path, toml::to_string(&raw).unwrap()).unwrap();
+        let (file_config, file_report) = super::Config::from_file_with_check(&path).unwrap();
+        assert_eq!(file_report.error_count(), 0);
+        assert_eq!(
+            file_config.server.format_listeners(),
+            "127.0.0.1:9999, [::1]:9999"
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -2343,6 +2737,30 @@ mod tests {
         assert_eq!(session_ttl_seconds_from_minutes(1440), Ok(86_400));
         assert!(session_ttl_seconds_from_minutes(4).is_err());
         assert!(session_ttl_seconds_from_minutes(1441).is_err());
+    }
+
+    #[test]
+    fn login_lockout_settings_are_bounded() {
+        use crate::config::validate_login_lockout_settings;
+        assert_eq!(validate_login_lockout_settings(3, 30), Ok((3, 30)));
+        assert_eq!(validate_login_lockout_settings(1, 1), Ok((1, 1)));
+        assert_eq!(validate_login_lockout_settings(4, 1440), Ok((4, 1440)));
+        assert!(validate_login_lockout_settings(0, 30).is_err());
+        assert!(validate_login_lockout_settings(5, 30).is_err());
+        assert!(validate_login_lockout_settings(3, 0).is_err());
+        assert!(validate_login_lockout_settings(3, 1441).is_err());
+    }
+
+    #[test]
+    fn session_keepalive_minutes_are_bounded_and_stepped_by_ten() {
+        use crate::config::session_keepalive_max_seconds_from_minutes;
+        assert_eq!(session_keepalive_max_seconds_from_minutes(0), Ok(0));
+        assert_eq!(session_keepalive_max_seconds_from_minutes(10), Ok(600));
+        assert_eq!(session_keepalive_max_seconds_from_minutes(360), Ok(21_600));
+        assert!(session_keepalive_max_seconds_from_minutes(-10).is_err());
+        assert!(session_keepalive_max_seconds_from_minutes(5).is_err());
+        assert!(session_keepalive_max_seconds_from_minutes(365).is_err());
+        assert!(session_keepalive_max_seconds_from_minutes(370).is_err());
     }
 
     #[test]

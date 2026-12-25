@@ -5,15 +5,18 @@ use tracing::error;
 
 use crate::admin::{
     MailRetryPolicy, UserBaseI, UserSession, get_config_from_database,
-    get_mail_sender_key_from_database, get_mail_settings_from_database,
-    get_scan_settings_from_database, get_session_settings_from_database, smtp_send_error_message,
-    try_send_email, write_mail_settings_to_database, write_scan_settings_to_database,
-    write_session_settings_to_database,
+    get_login_lockout_settings_from_database, get_mail_sender_key_from_database,
+    get_mail_settings_from_database, get_scan_settings_from_database,
+    get_session_settings_from_database, smtp_send_error_message, try_send_email,
+    write_login_lockout_settings_to_database, write_mail_settings_to_database,
+    write_scan_settings_to_database, write_session_settings_to_database,
 };
 use crate::audit::{AuditContext, AuditEvent, write_standalone};
 use crate::config::{
-    DatabaseConfig, EmailConfig, GetConfig, MailSettingsRequest, MailTestRequest,
-    ScanSettingsRequest, ServerConfig, SessionSettingsRequest, session_ttl_seconds_from_minutes,
+    DatabaseConfig, EmailConfig, GetConfig, LoginLockoutSettingsRequest, MailSettingsRequest,
+    MailTestRequest, ScanSettingsRequest, ServerConfig, SessionSettingsRequest,
+    session_keepalive_max_seconds_from_minutes, session_ttl_seconds_from_minutes,
+    validate_login_lockout_settings,
 };
 use crate::monitor::MonitorHandle;
 use crate::runtime_config::{
@@ -132,11 +135,18 @@ pub async fn get_server_config_h(
         }));
     }
 
+    let host = server_config.display_host();
+    let listeners: Vec<String> = server_config
+        .listen_addresses()
+        .map(|items| items.into_iter().map(|item| item.to_string()).collect())
+        .unwrap_or_else(|_| vec![format!("{}:{}", server_config.host, server_config.port)]);
+
     HttpResponse::Ok().json(json!({
         "success": true,
         "data": {
-            "host": server_config.host.as_str(),
-            "port": server_config.port
+            "host": host,
+            "port": server_config.port,
+            "listeners": listeners
         }
     }))
 }
@@ -559,6 +569,7 @@ mod tests {
     fn test_server_config() -> ServerConfig {
         ServerConfig {
             host: "127.0.0.1".to_owned(),
+            hosts: Vec::new(),
             port: 9443,
             encrypt_key: "test".to_owned(),
             max_body_size: 1024,
@@ -596,7 +607,42 @@ mod tests {
             body,
             json!({
                 "success": true,
-                "data": { "host": "127.0.0.1", "port": 9443 }
+                "data": {
+                    "host": "127.0.0.1",
+                    "port": 9443,
+                    "listeners": ["127.0.0.1:9443"]
+                }
+            })
+        );
+    }
+
+    #[actix_web::test]
+    async fn server_config_reports_multiple_listeners_for_admin() {
+        let mut config = test_server_config();
+        config.hosts = vec!["127.0.0.1".to_owned(), "[::1]:9999".to_owned()];
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(web::Data::new(config))
+                .service(get_server_config_h),
+        )
+        .await;
+        let request = actix_test::TestRequest::get()
+            .uri("/api/config/server")
+            .to_request();
+        request.extensions_mut().insert(test_user(1));
+
+        let response = actix_test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = actix_test::read_body_json(response).await;
+        assert_eq!(
+            body,
+            json!({
+                "success": true,
+                "data": {
+                    "host": "127.0.0.1:9443, [::1]:9999",
+                    "port": 9443,
+                    "listeners": ["127.0.0.1:9443", "[::1]:9999"]
+                }
             })
         );
     }
@@ -692,6 +738,122 @@ async fn get_mail_settings_h(
     }
 }
 
+#[get("/api/config/security/login-lockout")]
+async fn get_login_lockout_settings_h(
+    pool: web::Data<deadpool_postgres::Pool>,
+    user_base_i: UserBaseI,
+) -> impl Responder {
+    if user_base_i.role != 1 {
+        return HttpResponse::Forbidden().json(json!({
+            "success": false,
+            "message": "仅管理员可以读取登录锁定策略"
+        }));
+    }
+    match get_login_lockout_settings_from_database(pool.get_ref()).await {
+        Ok(settings) => HttpResponse::Ok().json(json!({
+            "success": true,
+            "data": settings
+        })),
+        Err(error_value) => {
+            error!(
+                event = "GetLoginLockoutSettingsError",
+                operation = "load_login_lockout_settings",
+                error_kind = "database",
+                error_code = "login_lockout_settings_load_failed",
+                error_message = %error_value,
+                retryable = false,
+                outcome = "request_failed",
+                namespace = "security",
+            );
+            HttpResponse::InternalServerError().json(json!({
+                "success": false,
+                "message": "登录锁定策略暂时无法读取"
+            }))
+        }
+    }
+}
+
+#[post("/api/config/security/login-lockout")]
+async fn save_login_lockout_settings_h(
+    req: HttpRequest,
+    settings: web::Json<LoginLockoutSettingsRequest>,
+    pool: web::Data<deadpool_postgres::Pool>,
+    user_base_i: UserBaseI,
+) -> impl Responder {
+    if user_base_i.role != 1 {
+        let mut audit_event = AuditEvent::user(
+            "configuration",
+            "configuration.login_lockout_policy_update",
+            "failure",
+            &user_base_i,
+        );
+        audit_event.response_status = Some(403);
+        audit_event.reason_code = Some("insufficient_role".to_owned());
+        write_standalone(
+            pool.get_ref(),
+            &AuditContext::from_request(&req),
+            &audit_event,
+        )
+        .await;
+        return HttpResponse::Forbidden().json(json!({
+            "success": false,
+            "message": "仅管理员可以修改登录锁定策略"
+        }));
+    }
+    if let Err(message) =
+        validate_login_lockout_settings(settings.max_login_retries, settings.lock_minutes)
+    {
+        return HttpResponse::BadRequest().json(json!({
+            "success": false,
+            "message": message
+        }));
+    }
+
+    match write_login_lockout_settings_to_database(pool.get_ref(), &settings).await {
+        Ok(saved_settings) => {
+            let mut audit_event = AuditEvent::user(
+                "configuration",
+                "configuration.login_lockout_policy_update",
+                "success",
+                &user_base_i,
+            )
+            .resource("setting", "security.login_lockout");
+            audit_event.response_status = Some(200);
+            audit_event.changes = Some(json!({
+                "max_login_retries": saved_settings.max_login_retries,
+                "lock_minutes": saved_settings.lock_minutes
+            }));
+            write_standalone(
+                pool.get_ref(),
+                &AuditContext::from_request(&req),
+                &audit_event,
+            )
+            .await;
+            HttpResponse::Ok().json(json!({
+                "success": true,
+                "message": "登录锁定策略已保存",
+                "data": saved_settings
+            }))
+        }
+        Err(error_value) => {
+            error!(
+                event = "SaveLoginLockoutSettingsError",
+                operation = "save_login_lockout_settings",
+                error_kind = "database",
+                error_code = "login_lockout_settings_save_failed",
+                error_message = %error_value,
+                retryable = false,
+                outcome = "settings_unchanged",
+                namespace = "security",
+            );
+            HttpResponse::InternalServerError().json(json!({
+                "success": false,
+                "message": "登录锁定策略保存失败"
+            }))
+        }
+    }
+}
+
 #[get("/api/config/security/session")]
 async fn get_session_settings_h(
     pool: web::Data<deadpool_postgres::Pool>,
@@ -761,6 +923,14 @@ async fn save_session_settings_h(
             "message": message
         }));
     }
+    if let Some(keepalive_minutes) = settings.keepalive_max_minutes
+        && let Err(message) = session_keepalive_max_seconds_from_minutes(keepalive_minutes)
+    {
+        return HttpResponse::BadRequest().json(json!({
+            "success": false,
+            "message": message
+        }));
+    }
 
     match write_session_settings_to_database(pool.get_ref(), &settings, &user_session.session).await
     {
@@ -775,6 +945,7 @@ async fn save_session_settings_h(
             audit_event.response_status = Some(200);
             audit_event.changes = Some(json!({
                 "session_ttl_minutes": saved_settings.session_ttl_minutes,
+                "keepalive_max_minutes": saved_settings.keepalive_max_minutes,
                 "invalidate_other_sessions": settings.invalidate_other_sessions,
                 "invalidated_session_count": saved_settings.invalidated_session_count
             }));
