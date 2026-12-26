@@ -127,22 +127,19 @@ ALTER TABLE scan_task ADD CONSTRAINT scan_task_profile_check
         'port_only',
         'service_inventory',
         'vulnerability_scan',
+        'full_scan',
         'udp_inventory',
         'udp_passive',
         'dns_records',
         'dns_ports',
         'dns_full',
-        'dns_enum'
+        'dns_enum',
+        'dns_cdn_probe',
+        'domain_probe'
     ));
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conname = 'scan_task_kind_check'
-    ) THEN
-        ALTER TABLE scan_task ADD CONSTRAINT scan_task_kind_check
-            CHECK (task_kind IN ('ip', 'dns'));
-    END IF;
-END $$;
+ALTER TABLE scan_task DROP CONSTRAINT IF EXISTS scan_task_kind_check;
+ALTER TABLE scan_task ADD CONSTRAINT scan_task_kind_check
+    CHECK (task_kind IN ('ip', 'dns', 'domain_probe'));
 
 CREATE TABLE IF NOT EXISTS scan_task_execution (
 	id SERIAL PRIMARY KEY,
@@ -315,7 +312,7 @@ CREATE TABLE IF NOT EXISTS scan_result_batch (
 	batch_index INT NOT NULL CHECK (batch_index >= 0),
 	is_final BOOLEAN NOT NULL,
 	observation_count INT NOT NULL CHECK (observation_count >= 0),
-	protocol_version SMALLINT NOT NULL DEFAULT 2 CHECK (protocol_version IN (1, 2, 3)),
+	protocol_version SMALLINT NOT NULL DEFAULT 2 CHECK (protocol_version IN (1, 2, 3, 4)),
 	payload_checksum VARCHAR(64),
 	-- `pending` reserves an upload while its idempotent Elasticsearch write runs outside
 	-- the PostgreSQL transaction. A retry resumes the same receipt after a crash/timeout.
@@ -367,7 +364,7 @@ ALTER TABLE scan_result_batch ADD COLUMN IF NOT EXISTS write_started_at TIMESTAM
 ALTER TABLE scan_result_batch ADD COLUMN IF NOT EXISTS last_write_error TEXT;
 ALTER TABLE scan_result_batch DROP CONSTRAINT IF EXISTS scan_result_batch_protocol_version_check;
 ALTER TABLE scan_result_batch ADD CONSTRAINT scan_result_batch_protocol_version_check
-	CHECK (protocol_version IN (1, 2, 3));
+	CHECK (protocol_version IN (1, 2, 3, 4));
 
 -- Analysis snapshots are deliberately independent from scan facts. Existing installations can
 -- upgrade safely: the worker reconciles already succeeded executions into this outbox.
@@ -889,6 +886,31 @@ CREATE TABLE IF NOT EXISTS dns_follow_up_generation (
 	execution_id INT PRIMARY KEY REFERENCES scan_task_execution(id) ON DELETE CASCADE,
 	status TEXT NOT NULL CHECK (status IN ('succeeded', 'no_eligible_ip', 'blocked_policy')),
 	eligible_ip_count INT NOT NULL DEFAULT 0,
+	created_task_count INT NOT NULL DEFAULT 0,
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- DNS 域名级解析绑定（保留 domain -> IP、CNAME 链与 HTTPS/SVCB hint；无 A/AAAA 时 ip_address 为 NULL）。
+CREATE TABLE IF NOT EXISTS dns_resolved_binding (
+	id BIGSERIAL PRIMARY KEY,
+	execution_id INT NOT NULL REFERENCES scan_task_execution(id) ON DELETE CASCADE,
+	task_id INT NOT NULL REFERENCES scan_task(id) ON DELETE CASCADE,
+	domain TEXT NOT NULL,
+	ip_address INET,
+	record_source TEXT NOT NULL DEFAULT 'dns_a',
+	cname_chain TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+	svcb_hints JSONB NOT NULL DEFAULT '[]'::JSONB,
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uk_dns_resolved_binding_unique
+	ON dns_resolved_binding (execution_id, domain, COALESCE(host(ip_address), ''), record_source);
+CREATE INDEX IF NOT EXISTS idx_dns_resolved_binding_execution
+	ON dns_resolved_binding (execution_id, domain);
+
+CREATE TABLE IF NOT EXISTS domain_probe_generation (
+	execution_id INT PRIMARY KEY REFERENCES scan_task_execution(id) ON DELETE CASCADE,
+	status TEXT NOT NULL CHECK (status IN ('succeeded', 'no_eligible_target', 'blocked_policy')),
+	eligible_target_count INT NOT NULL DEFAULT 0,
 	created_task_count INT NOT NULL DEFAULT 0,
 	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

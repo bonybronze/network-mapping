@@ -1,4 +1,6 @@
-use crate::admin::{UserBaseI, get_default_scan_profile_from_database};
+use crate::admin::{
+    UserBaseI, get_custom_scan_profiles_from_database, get_scan_settings_from_database,
+};
 use crate::audit::{self, AuditContext};
 use crate::client_ip::{normalize_ip, request_ip};
 use crate::config::SecurityConfig;
@@ -14,7 +16,6 @@ use crate::system_maintenance::{
 };
 use crate::{
     result_ingest::model::SaveScannerResultsError, result_ingest::model::ScannerResultUpload,
-    result_ingest::storage::save_scanner_results,
 };
 use crate::{
     scan_control::creation::CreateTask, scan_control::creation::STask,
@@ -53,6 +54,9 @@ fn log_scanner_result_error(
             crate::result_ingest::model::ScannerObservation::Dns { .. } => dns_count += 1,
             crate::result_ingest::model::ScannerObservation::Vulnerability { .. } => {
                 vulnerability_count += 1
+            }
+            crate::result_ingest::model::ScannerObservation::DomainEndpoint { .. } => {
+                service_count += 1
             }
         }
     }
@@ -142,6 +146,12 @@ struct CreateDnsTask {
     /// follow-up tasks (the DNS parent itself never fetches web content).
     #[serde(default)]
     web_content_enabled: Option<bool>,
+    /// Enable direct SNI+Host `domain_probe` child task generation after DNS resolution.
+    #[serde(default)]
+    domain_probe_enabled: bool,
+    /// Optional explicit port expression for `domain_probe` child tasks (e.g. "80,443,8443").
+    #[serde(default)]
+    domain_probe_ports: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -241,6 +251,7 @@ pub(crate) const DNS_TASK_ADDRESS_FAMILY: &str = "ipv4";
 struct ResolvedDnsScanRequest {
     task_profile: String,
     follow_up_profile: Option<String>,
+    domain_probe: bool,
 }
 
 fn resolve_dns_scan_request(
@@ -250,6 +261,16 @@ fn resolve_dns_scan_request(
 ) -> Result<ResolvedDnsScanRequest, &'static str> {
     use crate::scan_control::profiles;
     match scan_profile {
+        "domain_probe" => {
+            if legacy_follow_up_enabled {
+                return Err("follow_up_port_scan must not be combined with domain_probe");
+            }
+            Ok(ResolvedDnsScanRequest {
+                task_profile: profiles::DNS_PARENT_PROFILE.into(),
+                follow_up_profile: None,
+                domain_probe: true,
+            })
+        }
         "dns_records" if legacy_follow_up_enabled => {
             let follow_up = profiles::ip_profile_alias(legacy_follow_up_profile)
                 .unwrap_or(legacy_follow_up_profile);
@@ -259,16 +280,18 @@ fn resolve_dns_scan_request(
             Ok(ResolvedDnsScanRequest {
                 task_profile: profiles::DNS_PARENT_PROFILE.into(),
                 follow_up_profile: Some(follow_up.into()),
+                domain_probe: false,
             })
         }
         "dns_records" => Ok(ResolvedDnsScanRequest {
             task_profile: profiles::DNS_PARENT_PROFILE.into(),
             follow_up_profile: None,
+            domain_probe: false,
         }),
         // Unified domain modes always run DNS first. The server then creates
         // address-family-specific child tasks from authorized A/AAAA answers.
         // A requested `legacy` follow-up is normalized to `port_only`.
-        "legacy" | "port_only" | "service_inventory" | "vulnerability_scan" => {
+        "legacy" | "port_only" | "service_inventory" | "vulnerability_scan" | "full_scan" => {
             if legacy_follow_up_enabled {
                 return Err("follow_up_port_scan must not be combined with a unified scan profile");
             }
@@ -276,6 +299,7 @@ fn resolve_dns_scan_request(
             Ok(ResolvedDnsScanRequest {
                 task_profile: profiles::DNS_PARENT_PROFILE.into(),
                 follow_up_profile: Some(follow_up.into()),
+                domain_probe: false,
             })
         }
         // Retired in-scanner DNS profiles converge onto the unified flow: the
@@ -290,6 +314,7 @@ fn resolve_dns_scan_request(
             Ok(ResolvedDnsScanRequest {
                 task_profile: task_profile.into(),
                 follow_up_profile: Some(follow_up.into()),
+                domain_probe: false,
             })
         }
         _ => Err("invalid DNS scan profile"),
@@ -481,18 +506,24 @@ impl ScannerScanCapabilities {
                     | "port_only"
                     | "service_inventory"
                     | "vulnerability_scan"
+                    | "full_scan"
                     | "dns_records"
                     | "dns_enum"
                     | "dns_cdn_probe"
                     | "dns_ports"
                     | "dns_full"
+                    | "domain_probe"
                     | "udp_inventory"
                     | "udp_passive" // retired; tolerated in heartbeats only
             )
         }) || self.stages.iter().any(|value| {
             !matches!(
                 value.as_str(),
-                "port_discovery" | "service_detection" | "dns_lookup" | "vulnerability_detection"
+                "port_discovery"
+                    | "service_detection"
+                    | "dns_lookup"
+                    | "vulnerability_detection"
+                    | "domain_probe"
             )
         }) {
             return Err("unsupported scan capability");
@@ -717,7 +748,9 @@ fn should_load_endpoint_results(task_kind: &str, result_count: i64) -> bool {
 }
 
 fn should_load_vulnerabilities(task_kind: &str, scan_profile: &str, result_count: i64) -> bool {
-    task_kind == "ip" && scan_profile == "vulnerability_scan" && result_count > 0
+    task_kind == "ip"
+        && matches!(scan_profile, "vulnerability_scan" | "full_scan")
+        && result_count > 0
 }
 
 async fn load_execution_results_from_elasticsearch(
@@ -725,6 +758,8 @@ async fn load_execution_results_from_elasticsearch(
     execution_id: &str,
     after: Option<Value>,
     page_size: i64,
+    allow_web: bool,
+    allow_service: bool,
 ) -> Result<(Vec<TaskResultIp>, Option<Value>), String> {
     let mut results: Vec<TaskResultIp> = Vec::new();
     let mut body = json!({"size": page_size, "query":{"term":{"execution_id":execution_id}},
@@ -763,7 +798,7 @@ async fn load_execution_results_from_elasticsearch(
         }
         if let Some(asset) = results.last_mut().filter(|asset| asset.ip == ip) {
             let kind = source.get("kind").and_then(Value::as_str).unwrap_or("port");
-            let other = if kind == "service" {
+            let other = if kind == "service" && allow_service {
                 json!({
                     "observation_kind": kind,
                     "source": source.get("source"),
@@ -771,23 +806,27 @@ async fn load_execution_results_from_elasticsearch(
                 })
             } else {
                 json!({
-                    "observation_kind": kind,
+                    "observation_kind": if allow_service { kind } else { "port" },
                     "state": source.pointer("/data/state").and_then(Value::as_str).unwrap_or("open"),
                     "source": source.get("source")
                 })
             };
             asset.ports.push(TaskResultPort {
-                web: crate::web_detection::endpoint_view(
-                    source
-                        .get("web")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok()),
-                    source
-                        .get("observed_at_ms")
-                        .and_then(Value::as_i64)
-                        .unwrap_or_default(),
-                    chrono::Utc::now().timestamp_millis(),
-                ),
+                web: if allow_web {
+                    crate::web_detection::endpoint_view(
+                        source
+                            .get("web")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok()),
+                        source
+                            .get("observed_at_ms")
+                            .and_then(Value::as_i64)
+                            .unwrap_or_default(),
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                } else {
+                    None
+                },
                 os: crate::os_detection::endpoint_view(
                     source
                         .get("os")
@@ -812,14 +851,22 @@ async fn load_execution_results_from_elasticsearch(
                     .get("protocol")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                service: source
-                    .get("service")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                banner: source
-                    .get("banner")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                service: if allow_service {
+                    source
+                        .get("service")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                },
+                banner: if allow_service {
+                    source
+                        .get("banner")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                },
                 other: Some(other),
                 scan_time: source.get("observed_at_ms").and_then(Value::as_i64),
             });
@@ -1815,7 +1862,7 @@ async fn get_task(
     let task_id = task_id.into_inner().to_string();
     let task = match connection
         .query_opt(
-            "SELECT t.id, t.task_id, CASE WHEN t.task_kind = 'dns' THEN t.dns_targets ELSE t.task_target::text[] END AS display_targets, \
+            "SELECT t.id, t.task_id, CASE WHEN t.task_kind IN ('dns', 'domain_probe') THEN t.dns_targets ELSE t.task_target::text[] END AS display_targets, \
              t.task_kind, t.task_port, t.task_initiator, \
              t.task_level, t.task_create_time, t.task_start_time, t.task_end_time, \
              t.task_status, t.lease_expires_at, t.attempt_count, t.failure_reason, t.cancel_requested, \
@@ -1866,9 +1913,10 @@ async fn get_task(
         "SELECT e.id, e.execution_id, e.requested_scanner_id, e.assigned_scanner_id, \
          COALESCE(s.name, e.assigned_scanner_id, e.requested_scanner_id) AS scanner_name, s.location, \
          e.execution_status, e.attempt_count, e.task_start_time, e.task_end_time, e.lease_expires_at, \
+         e.maintenance_hold, (EXTRACT(EPOCH FROM e.maintenance_hold_until) * 1000)::BIGINT AS maintenance_hold_until_ms, \
          e.failure_reason, e.cancel_requested, e.performance, e.routing_decision, COALESCE(e.result_ip_count, 0)::BIGINT AS ip_count, \
          COALESCE(e.result_port_count, 0)::BIGINT AS port_count, COALESCE(e.result_observation_count, 0)::BIGINT AS result_count, \
-         CASE WHEN t.scan_profile = 'dns_records' THEN 'not_applicable' \
+         CASE WHEN t.scan_profile IN ('dns_records', 'dns_enum', 'dns_cdn_probe', 'domain_probe') THEN 'not_applicable' \
               WHEN e.execution_status <> 'succeeded' THEN 'not_started' \
               WHEN p.processed_at IS NOT NULL THEN 'ready' \
               WHEN p.claim_token IS NOT NULL AND p.lease_expires_at > clock_timestamp() THEN 'running' \
@@ -1934,11 +1982,134 @@ async fn get_task(
     let ip_count = selected_execution.get::<_, i64>("ip_count");
     let port_count = selected_execution.get::<_, i64>("port_count");
     let result_count = selected_execution.get::<_, i64>("result_count");
+    let selected_execution_pk: i32 = selected_execution.get("id");
     let task_kind = task.get::<_, String>("task_kind");
     let generation_metadata = task.get::<_, Option<Value>>("generation_metadata");
     let stored_scan_profile = task.get::<_, String>("scan_profile");
+
+    // Load detailed execution lifecycle timestamps for the task detail timeline.
+    // All lookups use primary/foreign key indexes and degrade gracefully on error.
+    let routing_updated_at: Option<i64> = connection
+        .query_opt(
+            "SELECT (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS ts \
+             FROM scan_task_routing WHERE task_id = $1 LIMIT 1;",
+            &[&task_pk],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.get("ts"));
+
+    let upload_timeline = connection
+        .query_one(
+            "SELECT COUNT(*)::BIGINT AS batch_count, \
+             COALESCE(SUM(observation_count), 0)::BIGINT AS observation_count, \
+             (EXTRACT(EPOCH FROM MIN(created_at)) * 1000)::BIGINT AS first_batch_at, \
+             (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::BIGINT AS last_batch_at, \
+             COALESCE(BOOL_OR(is_final), FALSE) AS has_final_batch, \
+             MAX(protocol_version)::INT AS protocol_version, \
+             COUNT(*) FILTER (WHERE last_write_error IS NOT NULL)::BIGINT AS failed_batches \
+             FROM scan_result_batch WHERE execution_id = $1;",
+            &[&selected_execution_pk],
+        )
+        .await
+        .ok()
+        .map(|row| {
+            json!({
+                "batch_count": row.get::<_, i64>("batch_count"),
+                "observation_count": row.get::<_, i64>("observation_count"),
+                "first_batch_at": row.get::<_, Option<i64>>("first_batch_at"),
+                "last_batch_at": row.get::<_, Option<i64>>("last_batch_at"),
+                "has_final_batch": row.get::<_, bool>("has_final_batch"),
+                "protocol_version": row.get::<_, Option<i32>>("protocol_version"),
+                "failed_batches": row.get::<_, i64>("failed_batches"),
+            })
+        });
+
+    let projection_timeline = connection
+        .query_opt(
+            "SELECT (EXTRACT(EPOCH FROM created_at) * 1000)::BIGINT AS created_at, \
+             (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
+             (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
+             phase, processed_endpoints, attempts, last_error \
+             FROM scan_projection_outbox WHERE execution_id = $1 LIMIT 1;",
+            &[&selected_execution_pk],
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|row| {
+            json!({
+                "created_at": row.get::<_, Option<i64>>("created_at"),
+                "processed_at": row.get::<_, Option<i64>>("processed_at"),
+                "updated_at": row.get::<_, Option<i64>>("updated_at"),
+                "phase": row.get::<_, String>("phase"),
+                "processed_endpoints": row.get::<_, i64>("processed_endpoints"),
+                "attempts": row.get::<_, i32>("attempts"),
+                "last_error": row.get::<_, Option<String>>("last_error"),
+            })
+        });
+
+    let os_detection_timeline = connection
+        .query_opt(
+            "SELECT (EXTRACT(EPOCH FROM available_at) * 1000)::BIGINT AS available_at, \
+             (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
+             (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
+             attempts, last_error \
+             FROM os_detection_outbox WHERE execution_id = $1 \
+             ORDER BY ruleset_revision DESC LIMIT 1;",
+            &[&selected_execution_pk],
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|row| {
+            json!({
+                "available_at": row.get::<_, Option<i64>>("available_at"),
+                "processed_at": row.get::<_, Option<i64>>("processed_at"),
+                "updated_at": row.get::<_, Option<i64>>("updated_at"),
+                "attempts": row.get::<_, i32>("attempts"),
+                "last_error": row.get::<_, Option<String>>("last_error"),
+            })
+        });
+
+    let web_detection_timeline = connection
+        .query_opt(
+            "SELECT (EXTRACT(EPOCH FROM available_at) * 1000)::BIGINT AS available_at, \
+             (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
+             (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
+             attempts, last_error \
+             FROM web_detection_outbox WHERE execution_id = $1 \
+             ORDER BY ruleset_revision DESC LIMIT 1;",
+            &[&selected_execution_pk],
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|row| {
+            json!({
+                "available_at": row.get::<_, Option<i64>>("available_at"),
+                "processed_at": row.get::<_, Option<i64>>("processed_at"),
+                "updated_at": row.get::<_, Option<i64>>("updated_at"),
+                "attempts": row.get::<_, i32>("attempts"),
+                "last_error": row.get::<_, Option<String>>("last_error"),
+            })
+        });
+
+    let execution_timeline = json!({
+        "routing_updated_at": routing_updated_at,
+        "maintenance_hold": selected_execution.get::<_, bool>("maintenance_hold"),
+        "maintenance_hold_until": selected_execution.get::<_, Option<i64>>("maintenance_hold_until_ms"),
+        "upload": upload_timeline,
+        "projection": projection_timeline,
+        "os_detection": os_detection_timeline,
+        "web_detection": web_detection_timeline,
+    });
+
     // Rows own their values; permission checks and metadata loading are complete.
     drop(connection);
+    let allow_web = crate::access::allows_web_detection(&req, &user);
+    let allow_service = crate::access::allows_service_identification(&req, &user);
     let (results, next_after, endpoint_results_available) =
         if should_load_endpoint_results(&task_kind, result_count) {
             match load_execution_results_from_elasticsearch(
@@ -1946,6 +2117,8 @@ async fn get_task(
                 selected_execution.get::<_, String>("execution_id").as_str(),
                 after,
                 page_size,
+                allow_web,
+                allow_service,
             )
             .await
             {
@@ -2035,6 +2208,7 @@ async fn get_task(
             "dns_resolvers": task.get::<_, Value>("dns_resolvers"),
             "selected_execution_id": selected_execution.get::<_, String>("execution_id"),
             "projection_status": selected_execution.get::<_, String>("projection_status"),
+            "execution_timeline": execution_timeline,
             "executions": executions,
             "scanner_id": selected_execution.get::<_, Option<String>>("assigned_scanner_id"),
             "scanner_name": selected_execution.get::<_, Option<String>>("scanner_name"),
@@ -2309,10 +2483,134 @@ pub(crate) async fn create_task(
     let user_id = user_base_i.id;
     let user_name = user_base_i.username.clone();
 
+    let (requested_profile, resolved_custom) = match create_data
+        .scan_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+    {
+        Some(profile) => {
+            let lower = profile.to_lowercase();
+            if let Some(custom_id) = crate::scan_control::profiles::parse_custom_profile_ref(&lower)
+            {
+                let profiles = match get_custom_scan_profiles_from_database(database_conn).await {
+                    Ok(items) => items,
+                    Err(error_value) => {
+                        error_logs(
+                            &req,
+                            "ReadCustomScanProfilesError",
+                            &error_value.to_string(),
+                        );
+                        return HttpResponse::InternalServerError().json(serde_json::json!({
+                            "success": false,
+                            "message": "自定义扫描模式暂时无法读取"
+                        }));
+                    }
+                };
+                let Some(custom) = profiles.into_iter().find(|item| item.id == custom_id) else {
+                    return HttpResponse::BadRequest().json(serde_json::json!({
+                        "success": false,
+                        "message": "指定的自定义扫描模式不存在"
+                    }));
+                };
+                (custom.effective_profile().to_owned(), Some(custom))
+            } else {
+                (lower, None)
+            }
+        }
+        None => match get_scan_settings_from_database(database_conn).await {
+            Ok(settings) => {
+                if let Some(custom_id) = crate::scan_control::profiles::parse_custom_profile_ref(
+                    &settings.default_scan_profile,
+                ) && let Some(custom) = settings
+                    .custom_profiles
+                    .into_iter()
+                    .find(|item| item.id == custom_id)
+                {
+                    (custom.effective_profile().to_owned(), Some(custom))
+                } else {
+                    (settings.default_scan_profile, None)
+                }
+            }
+            Err(error_value) => {
+                error_logs(
+                    &req,
+                    "ReadDefaultScanProfileError",
+                    &error_value.to_string(),
+                );
+                return HttpResponse::InternalServerError().json(serde_json::json!({
+                    "success": false,
+                    "message": "默认扫描模式暂时无法读取"
+                }));
+            }
+        },
+    };
+    let effective_port = if create_data.port.trim().is_empty()
+        && let Some(custom) = &resolved_custom
+        && !custom.ports.is_empty()
+    {
+        custom.ports.clone()
+    } else {
+        create_data.port.clone()
+    };
+    let effective_required_services = if create_data.required_services.is_empty()
+        && let Some(custom) = &resolved_custom
+        && custom.protocol_type == "udp"
+    {
+        custom.udp_services.clone()
+    } else {
+        create_data.required_services.clone()
+    };
+    let effective_inventory = if create_data.inventory.is_some() {
+        create_data.inventory.as_ref().map(|inv| {
+            crate::scan_control::creation::TransportInventory {
+                tcp_services: inv.tcp_services.clone(),
+                udp: inv
+                    .udp
+                    .as_ref()
+                    .map(|u| crate::scan_control::creation::UdpInventory {
+                        ports: u.ports.clone(),
+                        services: u.services.clone(),
+                        skip_open_tcp: u.skip_open_tcp,
+                    }),
+            }
+        })
+    } else if let Some(custom) = &resolved_custom
+        && custom.protocol_type != "udp"
+        && (custom.protocol_type == "both" || !custom.tcp_services.is_empty())
+    {
+        let udp = (custom.protocol_type == "both").then(|| {
+            let ports = if !custom.udp_ports.is_empty() {
+                custom.udp_ports.clone()
+            } else if !effective_port.trim().is_empty() {
+                effective_port.clone()
+            } else {
+                crate::scan_control::creation::DEFAULT_SCAN_PORTS.to_owned()
+            };
+            crate::scan_control::creation::UdpInventory {
+                ports,
+                services: custom.udp_services.clone(),
+                skip_open_tcp: custom.skip_open_tcp,
+            }
+        });
+        Some(crate::scan_control::creation::TransportInventory {
+            tcp_services: custom.tcp_services.clone(),
+            udp,
+        })
+    } else {
+        None
+    };
+    let effective_web_content_enabled = create_data.web_content_enabled.or_else(|| {
+        resolved_custom
+            .as_ref()
+            .filter(|custom| custom.protocol_type != "udp" && custom.base_profile != "port_only")
+            .map(|custom| custom.web_content_enabled)
+    });
+
     let task_info = match STask::new(
         TargetIP::S(&create_data.ip),
         &user_name,
-        Some(&create_data.port),
+        Some(&effective_port),
         create_data.remark.as_deref(),
     ) {
         Ok(task) => task,
@@ -2330,28 +2628,7 @@ pub(crate) async fn create_task(
                 .json(serde_json::json!({"success": false, "message": message}));
         }
     };
-    let scan_profile = match create_data
-        .scan_profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|profile| !profile.is_empty())
-    {
-        Some(profile) => profile.to_lowercase(),
-        None => match get_default_scan_profile_from_database(database_conn).await {
-            Ok(profile) => profile,
-            Err(error_value) => {
-                error_logs(
-                    &req,
-                    "ReadDefaultScanProfileError",
-                    &error_value.to_string(),
-                );
-                return HttpResponse::InternalServerError().json(serde_json::json!({
-                    "success": false,
-                    "message": "默认扫描模式暂时无法读取"
-                }));
-            }
-        },
-    };
+    let scan_profile = requested_profile;
     if scan_profile == "udp_passive" {
         return HttpResponse::BadRequest().json(serde_json::json!({
             "success": false,
@@ -2385,17 +2662,17 @@ pub(crate) async fn create_task(
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>();
-    let plan = if let Some(inventory) = &create_data.inventory {
+    let plan = if let Some(inventory) = &effective_inventory {
         inventory.build_plan(
             &scan_profile,
-            &create_data.required_services,
+            &effective_required_services,
             &create_data.service_probe_options,
             &targets,
         )
     } else {
         crate::scan_control::creation::build_service_scan_plan_with_options(
             &scan_profile,
-            &create_data.required_services,
+            &effective_required_services,
             &create_data.service_probe_options,
         )
     };
@@ -2406,12 +2683,12 @@ pub(crate) async fn create_task(
                 .json(serde_json::json!({"success": false, "message": message}));
         }
     };
-    if let Some(enabled) = create_data.web_content_enabled {
+    if let Some(enabled) = effective_web_content_enabled {
         scan_plan["web_content"] = serde_json::json!({"enabled": enabled});
     }
     if let Err(message) = crate::scan_control::creation::validate_tcp_inventory_ports(
-        &create_data.required_services,
-        &create_data.port,
+        &effective_required_services,
+        &effective_port,
     ) {
         return HttpResponse::BadRequest()
             .json(serde_json::json!({"success": false, "message": message}));
@@ -2419,7 +2696,7 @@ pub(crate) async fn create_task(
     if let Err(message) = crate::scan_control::creation::validate_udp_targets(
         &scan_profile,
         &targets,
-        &create_data.port,
+        &effective_port,
     ) {
         return HttpResponse::BadRequest()
             .json(serde_json::json!({"success":false,"message":message}));
@@ -2448,10 +2725,9 @@ pub(crate) async fn create_task(
         if !access.allows(crate::access::Permission::CreateScan)
             || access.policy.as_ref().is_none_or(|policy| {
                 !policy.allows_dispatch(&dispatch_mode, &create_data.scanner_ids)
-                    || (!create_data.port.is_empty()
-                        && !crate::scan_control::target::check_port(&create_data.port))
-                    || create_data
-                        .inventory
+                    || (!effective_port.is_empty()
+                        && !crate::scan_control::target::check_port(&effective_port))
+                    || effective_inventory
                         .as_ref()
                         .and_then(|inventory| inventory.udp.as_ref())
                         .is_some_and(|udp| {
@@ -2644,20 +2920,63 @@ async fn create_dns_task(
             "旧 DNS 扫描模式已映射为统一域名流程，请更新调用方"
         );
     }
+    let domain_probe_requested = resolved_scan.domain_probe || input.domain_probe_enabled;
+    let domain_probe_policy = if let Some(settings) =
+        req.app_data::<web::Data<crate::runtime_config::RuntimeSettings>>()
+    {
+        settings.domain_probe.get().await.value
+    } else {
+        crate::domain_probe::DomainProbeConfig::default()
+    };
+    if domain_probe_requested && !domain_probe_policy.enabled {
+        return HttpResponse::Conflict().json(json!({
+            "success": false,
+            "message": "域名直连探测（domain_probe）策略已禁用，请在运行时配置中启用 domain_probe"
+        }));
+    }
     if resolved_scan.follow_up_profile.is_some() && !dns_follow_up.get().await.value.enabled {
         return HttpResponse::Conflict().json(json!({
             "success": false,
             "message": "DNS 解析后自动扫描未启用，请配置授权网段并启用 dns_follow_up"
         }));
     }
-    let task_port = match resolve_dns_task_port(
-        &resolved_scan.task_profile,
-        resolved_scan.follow_up_profile.is_some(),
-        input.port.as_deref(),
-    ) {
-        Ok(port) => port,
-        Err(message) => {
-            return HttpResponse::BadRequest().json(json!({"success": false, "message": message}));
+    let effective_domain_probe_ports = input
+        .domain_probe_ports
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            (resolved_scan.domain_probe)
+                .then(|| {
+                    input
+                        .port
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                })
+                .flatten()
+        });
+    if let Some(ports) = effective_domain_probe_ports
+        && !crate::scan_control::target::check_port(ports)
+    {
+        return HttpResponse::BadRequest()
+            .json(json!({"success": false, "message": "invalid domain_probe_ports expression"}));
+    }
+    let task_port = if resolved_scan.domain_probe {
+        effective_domain_probe_ports
+            .unwrap_or(domain_probe_policy.default_ports.as_str())
+            .to_owned()
+    } else {
+        match resolve_dns_task_port(
+            &resolved_scan.task_profile,
+            resolved_scan.follow_up_profile.is_some(),
+            input.port.as_deref(),
+        ) {
+            Ok(port) => port,
+            Err(message) => {
+                return HttpResponse::BadRequest()
+                    .json(json!({"success": false, "message": message}));
+            }
         }
     };
     let mut domains = match input
@@ -2707,6 +3026,7 @@ async fn create_dns_task(
                 !policy.allows_dispatch(&dispatch_mode, &input.scanner_ids)
                     || requires_explicit_resolvers
                     || resolved_scan.follow_up_profile.is_some()
+                    || domain_probe_requested
                     || !policy.allows_targets(
                         &[],
                         &domains,
@@ -2854,7 +3174,8 @@ async fn create_dns_task(
         }
     };
     let task_id = Uuid::now_v7().to_string();
-    let generation_metadata = if let Some(follow_up_profile) = &resolved_scan.follow_up_profile {
+    let mut generation_metadata = json!({});
+    if let Some(follow_up_profile) = &resolved_scan.follow_up_profile {
         let mut follow_up = json!({
             "enabled": true,
             "scan_profile": follow_up_profile,
@@ -2862,10 +3183,18 @@ async fn create_dns_task(
         if let Some(enabled) = input.web_content_enabled {
             follow_up["web_content_enabled"] = json!(enabled);
         }
-        json!({"dns_follow_up": follow_up})
-    } else {
-        json!({})
-    };
+        generation_metadata["dns_follow_up"] = follow_up;
+    }
+    if domain_probe_requested {
+        let mut probe_meta = json!({"enabled": true});
+        if let Some(ports) = effective_domain_probe_ports {
+            probe_meta["ports"] = json!(ports);
+        }
+        if let Some(enabled) = input.web_content_enabled {
+            probe_meta["web_content_enabled"] = json!(enabled);
+        }
+        generation_metadata["domain_probe"] = probe_meta;
+    }
     let transaction = match connection.build_transaction().start().await {
         Ok(transaction) => transaction,
         Err(error) => {
@@ -3202,14 +3531,22 @@ async fn upload_scanner_result_handler(
     }
 
     let dns_follow_up = dns_follow_up.get().await.value;
+    let domain_probe = if let Some(settings) =
+        req.app_data::<web::Data<crate::runtime_config::RuntimeSettings>>()
+    {
+        settings.domain_probe.get().await.value
+    } else {
+        crate::domain_probe::DomainProbeConfig::default()
+    };
     match crate::result_ingest::telemetry::UPLOAD_REQUEST_ID
         .scope(
             crate::logs::write::request_id(&req),
-            save_scanner_results(
+            crate::result_ingest::save_scanner_results_with_domain_probe(
                 pool.get_ref(),
                 maxmind.get_ref(),
                 elasticsearch.get_ref(),
                 &dns_follow_up,
+                &domain_probe,
                 &upload_data,
                 token,
                 &security.scanner_token_pepper,
@@ -3625,19 +3962,21 @@ mod tests {
     #[test]
     fn scan_capabilities_are_allowlisted() {
         let valid = ScannerScanCapabilities {
-            plan_versions: vec![1, 2],
+            plan_versions: vec![1, 2, 5],
             profiles: vec![
                 "legacy".into(),
                 "port_only".into(),
                 "vulnerability_scan".into(),
                 "dns_enum".into(),
                 "dns_cdn_probe".into(),
+                "domain_probe".into(),
                 "udp_inventory".into(),
             ],
             stages: vec![
                 "port_discovery".into(),
                 "vulnerability_detection".into(),
                 "dns_lookup".into(),
+                "domain_probe".into(),
             ],
             explicit_dns_resolvers: true,
             service_protocols: [
@@ -3691,9 +4030,14 @@ mod tests {
             "port_only",
             "service_inventory",
             "vulnerability_scan",
+            "full_scan",
+            "udp_inventory",
             "dns_records",
             "dns_ports",
             "dns_full",
+            "dns_enum",
+            "dns_cdn_probe",
+            "domain_probe",
         ] {
             assert!(
                 initialization_sql.contains(&format!("'{profile}'")),

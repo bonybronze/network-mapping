@@ -21,13 +21,14 @@ use crate::config::{
 use crate::monitor::MonitorHandle;
 use crate::runtime_config::{
     ANALYTICS_SNAPSHOT_NAMESPACE, AUTOMATIC_TARGET_NAMESPACE, DNS_FOLLOW_UP_NAMESPACE,
-    DNS_RESOLVERS_NAMESPACE, DOMAIN_DISCOVERY_NAMESPACE, FEDERATION_NAMESPACE, GENERAL_NAMESPACE,
-    MONITOR_NAMESPACE, PersistError, REPORT_MAIL_NAMESPACE, REQUESTS_NAMESPACE,
-    RuntimeConfigResponse, RuntimeSettings, SCAN_ROUTING_NAMESPACE, SCANNER_HEALTH_NAMESPACE,
-    SYSLOG_NAMESPACE, UpdateRuntimeConfigRequest, parse_analytics_snapshot, parse_automatic_target,
-    parse_dns_follow_up, parse_dns_resolvers, parse_domain_discovery, parse_federation,
-    parse_general, parse_monitor, parse_report_mail, parse_requests, parse_scan_routing,
-    parse_scanner_health, parse_syslog, persist,
+    DNS_RESOLVERS_NAMESPACE, DOMAIN_DISCOVERY_NAMESPACE, DOMAIN_PROBE_NAMESPACE,
+    FEDERATION_NAMESPACE, GENERAL_NAMESPACE, MONITOR_NAMESPACE, PersistError,
+    REPORT_MAIL_NAMESPACE, REQUESTS_NAMESPACE, RuntimeConfigResponse, RuntimeSettings,
+    SCAN_ROUTING_NAMESPACE, SCANNER_HEALTH_NAMESPACE, SYSLOG_NAMESPACE, UpdateRuntimeConfigRequest,
+    parse_analytics_snapshot, parse_automatic_target, parse_dns_follow_up, parse_dns_resolvers,
+    parse_domain_discovery, parse_domain_probe, parse_federation, parse_general, parse_monitor,
+    parse_report_mail, parse_requests, parse_scan_routing, parse_scanner_health, parse_syslog,
+    persist,
 };
 use crate::statistics::{
     NAMESPACE as STATISTICS_CACHE_NAMESPACE, parse_config as parse_statistics_cache,
@@ -225,6 +226,10 @@ async fn get_runtime_config_h(
         DNS_FOLLOW_UP_NAMESPACE => {
             let value = settings.dns_follow_up.get().await;
             HttpResponse::Ok().json(json!({"success": true, "data": RuntimeConfigResponse { namespace: DNS_FOLLOW_UP_NAMESPACE, revision: value.revision, document: value.value }}))
+        }
+        DOMAIN_PROBE_NAMESPACE => {
+            let value = settings.domain_probe.get().await;
+            HttpResponse::Ok().json(json!({"success": true, "data": RuntimeConfigResponse { namespace: DOMAIN_PROBE_NAMESPACE, revision: value.revision, document: value.value }}))
         }
         DNS_RESOLVERS_NAMESPACE => {
             let value = settings.dns_resolvers.get().await;
@@ -441,6 +446,12 @@ async fn save_runtime_config_h(
             DNS_FOLLOW_UP_NAMESPACE,
             parse_dns_follow_up,
             dns_follow_up,
+            |_| {}
+        ),
+        DOMAIN_PROBE_NAMESPACE => publish!(
+            DOMAIN_PROBE_NAMESPACE,
+            parse_domain_probe,
+            domain_probe,
             |_| {}
         ),
         DNS_RESOLVERS_NAMESPACE => publish!(
@@ -1103,7 +1114,8 @@ async fn get_scan_settings_h(
                 "success": true,
                 "data": {
                     "defaultScanProfile": settings.default_scan_profile,
-                    "defaultScanPorts": default_scan_ports
+                    "defaultScanPorts": default_scan_ports,
+                    "customProfiles": settings.custom_profiles
                 }
             }))
         }
@@ -1154,10 +1166,21 @@ async fn save_scan_settings_h(
         }));
     }
     let requested_profile = settings.default_scan_profile.trim().to_lowercase();
-    if !crate::scan_control::profiles::is_defaultable_profile(&requested_profile) {
+    let is_custom_ref =
+        crate::scan_control::profiles::parse_custom_profile_ref(&requested_profile).is_some();
+    if !crate::scan_control::profiles::is_defaultable_profile(&requested_profile) && !is_custom_ref
+    {
         return HttpResponse::BadRequest().json(json!({
             "success": false,
             "message": "不支持的默认扫描模式"
+        }));
+    }
+    if let Some(items) = &settings.custom_profiles
+        && let Err(message) = crate::scan_control::profiles::validate_custom_scan_profiles(items)
+    {
+        return HttpResponse::BadRequest().json(json!({
+            "success": false,
+            "message": message
         }));
     }
 
@@ -1172,7 +1195,8 @@ async fn save_scan_settings_h(
             .resource("setting", "scan.default_profile");
             audit_event.response_status = Some(200);
             audit_event.changes = Some(json!({
-                "default_scan_profile": saved_settings.default_scan_profile
+                "default_scan_profile": saved_settings.default_scan_profile,
+                "custom_profile_count": saved_settings.custom_profiles.len()
             }));
             write_standalone(
                 pool.get_ref(),
@@ -1187,6 +1211,13 @@ async fn save_scan_settings_h(
             }))
         }
         Err(error_value) => {
+            let msg = error_value.to_string();
+            if msg.contains("不支持的默认扫描模式") || msg.contains("自定义模式") {
+                return HttpResponse::BadRequest().json(json!({
+                    "success": false,
+                    "message": msg
+                }));
+            }
             error!(
                 event = "SaveScanSettingsError",
                 operation = "save_scan_settings",

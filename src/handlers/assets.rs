@@ -63,8 +63,8 @@ struct AssetPortCurrent {
     os: Option<crate::os_detection::OsInference>,
     web: Option<crate::web_detection::WebInference>,
     cdn: Option<crate::cdn::CdnInference>,
-    #[serde(flatten)]
-    products: crate::service_products::Products,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    products: Option<crate::service_products::Products>,
     c2_fingerprint: Value,
     c2_fingerprint_stale: bool,
     last_c2_fingerprint: Option<Value>,
@@ -115,8 +115,8 @@ struct AssetObservationHistoryItem {
     data: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     c2_fingerprint: Option<Value>,
-    #[serde(flatten)]
-    products: crate::service_products::Products,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    products: Option<crate::service_products::Products>,
     observed_at: i64,
     execution_id: String,
     task_id: String,
@@ -211,6 +211,12 @@ pub(crate) async fn get_asset_ports(
         ) => query.fingerprint.as_deref(),
         _ => return bad_request("不支持的服务端指纹类型"),
     };
+    if fingerprint.is_some() && !crate::access::allows_service_identification(&req, &user) {
+        return HttpResponse::Forbidden().json(json!({
+            "code": "PERMISSION_DENIED",
+            "message": "当前账号未获授予查看服务识别权限"
+        }));
+    }
 
     return get_asset_ports_from_elasticsearch(
         &req,
@@ -267,6 +273,99 @@ pub(crate) async fn get_asset_port_history(
 /// Serve the stored favicon bytes for an endpoint. Reads only Elasticsearch
 /// storage (no outbound fetch to the target); the browser never hotlinks the
 /// scanned host. Missing icons return 404 so the UI can hide the image.
+#[derive(Deserialize)]
+pub(crate) struct DomainFaviconQuery {
+    pub(crate) icon_md5: String,
+}
+
+fn safe_domain_favicon_content_type(raw: &str) -> &'static str {
+    let media_type = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match media_type.as_str() {
+        "image/x-icon" => "image/x-icon",
+        "image/vnd.microsoft.icon" => "image/vnd.microsoft.icon",
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        "image/bmp" => "image/bmp",
+        "image/avif" => "image/avif",
+        _ => "application/octet-stream",
+    }
+}
+
+#[get("/api/assets/domain-favicon")]
+pub(crate) async fn get_domain_favicon(
+    req: HttpRequest,
+    elasticsearch: web::Data<ElasticsearchService>,
+    query: web::Query<DomainFaviconQuery>,
+    user: UserBaseI,
+) -> impl Responder {
+    let md5 = query.icon_md5.trim().to_ascii_lowercase();
+    if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return bad_request("icon_md5 必须是 32 位十六进制字符串");
+    }
+    if !can_read_all_assets(&req, &user) {
+        match elasticsearch
+            .user_can_access_domain_favicon("user", user.id, &md5)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return HttpResponse::NotFound().finish(),
+            Err(error) => {
+                error_logs(&req, "DomainFaviconElasticsearchError", &error);
+                return HttpResponse::ServiceUnavailable().finish();
+            }
+        }
+    }
+    let stored = match elasticsearch.get_domain_favicon(&md5).await {
+        Ok(Some(fav)) => fav,
+        Ok(None) => return HttpResponse::NotFound().finish(),
+        Err(error) => {
+            error_logs(&req, "DomainFaviconElasticsearchError", &error);
+            return HttpResponse::ServiceUnavailable().finish();
+        }
+    };
+    use base64::Engine as _;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&stored.data_base64) else {
+        return HttpResponse::NotFound().finish();
+    };
+    if bytes.is_empty() {
+        return HttpResponse::NotFound().finish();
+    }
+    let etag = format!("\"{md5}\"");
+    if req
+        .headers()
+        .get(actix_web::http::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .any(|candidate| candidate == etag || candidate.strip_prefix("W/") == Some(&etag))
+        })
+    {
+        return HttpResponse::NotModified()
+            .insert_header((actix_web::http::header::ETAG, etag))
+            .insert_header((actix_web::http::header::CACHE_CONTROL, "private, no-cache"))
+            .insert_header(("X-Content-Type-Options", "nosniff"))
+            .insert_header(("Content-Security-Policy", "default-src 'none'; sandbox"))
+            .finish();
+    }
+    let ct = safe_domain_favicon_content_type(&stored.content_type);
+    HttpResponse::Ok()
+        .insert_header((actix_web::http::header::CONTENT_TYPE, ct))
+        .insert_header((actix_web::http::header::CACHE_CONTROL, "private, no-cache"))
+        .insert_header((actix_web::http::header::ETAG, etag))
+        .insert_header(("X-Content-Type-Options", "nosniff"))
+        .insert_header(("Content-Security-Policy", "default-src 'none'; sandbox"))
+        .body(bytes)
+}
+
 #[get("/api/assets/favicon")]
 pub(crate) async fn get_asset_favicon(
     req: HttpRequest,
@@ -612,10 +711,14 @@ async fn get_asset_summary_from_elasticsearch(
         latitude: number("latitude"),
         longitude: number("longitude"),
         port_count: es_total(&current),
-        service_count: current
-            .pointer("/aggregations/services/value")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0) as i64,
+        service_count: if crate::access::allows_service_identification(req, user) {
+            current
+                .pointer("/aggregations/services/value")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as i64
+        } else {
+            0
+        },
         scanner_count: current
             .pointer("/aggregations/scanners/value")
             .and_then(Value::as_f64)
@@ -671,6 +774,8 @@ async fn get_asset_ports_from_elasticsearch(
     if total == 0 && fingerprint.is_none() {
         return HttpResponse::NotFound().json(json!({"message": "没有可访问的资产观察记录"}));
     }
+    let allow_web = crate::access::allows_web_detection(req, user);
+    let allow_service = crate::access::allows_service_identification(req, user);
     let mut items = result
         .pointer("/hits/hits")
         .and_then(Value::as_array)
@@ -683,74 +788,106 @@ async fn get_asset_ports_from_elasticsearch(
                 .and_then(Value::as_i64)
                 .or_else(|| es_time_ms(source.get("last_seen")))
                 .unwrap_or(0);
-            let service_observed_at = source.get("service_observed_at_ms").and_then(Value::as_i64);
+            let service_observed_at = if allow_service {
+                source.get("service_observed_at_ms").and_then(Value::as_i64)
+            } else {
+                None
+            };
             // In a legacy projection, data may be from a different observation
             // than the service summary, for example after a port-only update.
             let legacy_service =
                 source["kind"] == "service" && service_observed_at == Some(last_seen_at);
-            let c2_fingerprint = fingerprint_view(source, last_seen_at, legacy_service);
-            let c2_fingerprint_stale = c2_fingerprint["observed_at"]
-                .as_i64()
-                .is_some_and(|at| at < last_seen_at);
-            let last_c2_fingerprint = (c2_fingerprint["status"] == "insufficient_evidence")
-                .then(|| {
-                    source
-                        .get("last_c2_fingerprint")
-                        .filter(|value| !value.is_null())
-                        .cloned()
-                })
-                .flatten();
+            let (c2_fingerprint, c2_fingerprint_stale, last_c2_fingerprint) = if allow_service {
+                let c2 = fingerprint_view(source, last_seen_at, legacy_service);
+                let stale = c2["observed_at"]
+                    .as_i64()
+                    .is_some_and(|at| at < last_seen_at);
+                let last = (c2["status"] == "insufficient_evidence")
+                    .then(|| {
+                        source
+                            .get("last_c2_fingerprint")
+                            .filter(|value| !value.is_null())
+                            .cloned()
+                    })
+                    .flatten();
+                (c2, stale, last)
+            } else {
+                (Value::Null, false, None)
+            };
             AssetPortCurrent {
-                products: crate::service_products::view(
-                    source,
-                    last_seen_at,
-                    legacy_service
-                        && !matches!(
-                            source["task_source"].as_str(),
-                            Some("import" | "federation")
-                        ),
-                ),
-                data: source.get("data").filter(|d| !d.is_null()).cloned(),
+                products: allow_service.then(|| {
+                    crate::service_products::view(
+                        source,
+                        last_seen_at,
+                        legacy_service
+                            && !matches!(
+                                source["task_source"].as_str(),
+                                Some("import" | "federation")
+                            ),
+                    )
+                }),
+                data: if allow_service {
+                    source.get("data").filter(|d| !d.is_null()).cloned()
+                } else {
+                    None
+                },
                 intel: Default::default(),
                 port: source.get("port").and_then(Value::as_i64).unwrap_or(0) as i32,
                 protocol: source
                     .get("protocol")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                service: source
-                    .get("service")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                banner: source
-                    .get("banner")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                service: if allow_service {
+                    source
+                        .get("service")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                },
+                banner: if allow_service {
+                    source
+                        .get("banner")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                },
                 source: source
                     .get("source")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_owned(),
-                service_source: source
-                    .get("service")
-                    .and_then(Value::as_str)
-                    .and_then(|_| source.get("source"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                service_source: if allow_service {
+                    source
+                        .get("service")
+                        .and_then(Value::as_str)
+                        .and_then(|_| source.get("source"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                },
                 first_seen_at: es_time_ms(source.get("first_seen")).unwrap_or(last_seen_at),
                 last_seen_at,
                 service_observed_at,
-                service_stale: service_observed_at.is_some_and(|time| time < last_seen_at),
+                service_stale: allow_service
+                    && service_observed_at.is_some_and(|time| time < last_seen_at),
                 c2_fingerprint,
                 c2_fingerprint_stale,
                 last_c2_fingerprint,
-                web: crate::web_detection::endpoint_view(
-                    source
-                        .get("web")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok()),
-                    last_seen_at,
-                    chrono::Utc::now().timestamp_millis(),
-                ),
+                web: if allow_web {
+                    crate::web_detection::endpoint_view(
+                        source
+                            .get("web")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok()),
+                        last_seen_at,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                } else {
+                    None
+                },
                 cdn: source
                     .get("cdn")
                     .cloned()
@@ -881,6 +1018,7 @@ async fn get_asset_history_from_elasticsearch(
         }
     };
     let total = es_total(&result);
+    let allow_service = crate::access::allows_service_identification(req, user);
     let items = result
         .pointer("/hits/hits")
         .and_then(Value::as_array)
@@ -888,15 +1026,17 @@ async fn get_asset_history_from_elasticsearch(
         .flatten()
         .filter_map(|hit| Some((hit.get("_id")?.as_str()?, hit.get("_source")?)))
         .map(|(id, source)| AssetObservationHistoryItem {
-            products: crate::service_products::view(
-                source,
-                es_time_ms(source.get("observed_at")).unwrap_or_default(),
-                source["kind"] == "service"
-                    && !matches!(
-                        source["task_source"].as_str(),
-                        Some("import" | "federation")
-                    ),
-            ),
+            products: allow_service.then(|| {
+                crate::service_products::view(
+                    source,
+                    es_time_ms(source.get("observed_at")).unwrap_or_default(),
+                    source["kind"] == "service"
+                        && !matches!(
+                            source["task_source"].as_str(),
+                            Some("import" | "federation")
+                        ),
+                )
+            }),
             id: i64::from_str_radix(&id[..id.len().min(15)], 16).unwrap_or_default(),
             kind: source
                 .get("kind")
@@ -912,21 +1052,33 @@ async fn get_asset_history_from_elasticsearch(
                 .get("protocol")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            service: source
-                .get("service")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            banner: source
-                .get("banner")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            service: if allow_service {
+                source
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            },
+            banner: if allow_service {
+                source
+                    .get("banner")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            },
             source: source
                 .get("source")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_owned(),
-            data: source.get("data").cloned().filter(|value| !value.is_null()),
-            c2_fingerprint: (source["kind"] == "service").then(|| {
+            data: if allow_service {
+                source.get("data").cloned().filter(|value| !value.is_null())
+            } else {
+                None
+            },
+            c2_fingerprint: (allow_service && source["kind"] == "service").then(|| {
                 fingerprint_view(
                     source,
                     es_time_ms(source.get("observed_at")).unwrap_or_default(),
@@ -1043,6 +1195,40 @@ mod tests {
         assert_eq!(normalize_ip(" 192.0.2.1 "), Ok("192.0.2.1".to_owned()));
         assert_eq!(normalize_ip("2001:0db8::1"), Ok("2001:db8::1".to_owned()));
         assert!(normalize_ip("192.0.2.0/24").is_err());
+    }
+
+    #[test]
+    fn domain_favicon_content_type_allows_only_safe_raster_images() {
+        for safe in [
+            "image/x-icon",
+            "image/vnd.microsoft.icon",
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+            "image/bmp",
+            "image/avif",
+        ] {
+            assert_eq!(super::safe_domain_favicon_content_type(safe), safe);
+        }
+        assert_eq!(
+            super::safe_domain_favicon_content_type("IMAGE/PNG; charset=binary"),
+            "image/png"
+        );
+        for unsafe_ct in [
+            "",
+            "image/svg+xml",
+            "text/html",
+            "text/html; charset=utf-8",
+            "application/javascript",
+            "image/png\r\nX-Injected: 1",
+        ] {
+            assert_eq!(
+                super::safe_domain_favicon_content_type(unsafe_ct),
+                "application/octet-stream",
+                "expected fallback for {unsafe_ct:?}"
+            );
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub(crate) const UDP_RANGE_PLAN_VERSION: u16 = 4;
 pub const DEFAULT_SCAN_PORTS: &str = "1-11000,11211,20000,27017,47808,11210,11300,11371,12174,13720,13721,16379,16992,16993,17185,19071,26379,27018,27019,28015,29015,34962-34964,37777,44818,50000,50090,51413,51820,60010,60030,61613,61616,62078,64738";
 /// Historical full-port default; existing tasks keep it and stay reusable.
 pub const LEGACY_FULL_SCAN_PORTS: &str = "1-65535";
-pub(crate) const UDP_INVENTORY_SERVICES: [&str; 13] = [
+pub(crate) const UDP_INVENTORY_SERVICES: [&str; 16] = [
     "dns_udp",
     "enip_udp",
     "bacnet",
@@ -30,8 +30,11 @@ pub(crate) const UDP_INVENTORY_SERVICES: [&str; 13] = [
     "quic",
     "dtls",
     "tftp",
+    "nbns",
+    "sip",
+    "memcached_udp",
 ];
-pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 7] = [
+pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 10] = [
     "ldap",
     "ldaps",
     "amqp",
@@ -39,20 +42,11 @@ pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 7] = [
     "mssql",
     "rpcbind",
     "elasticsearch_transport",
+    "nats",
+    "socks5",
+    "rtsp",
 ];
-const DEFAULT_UDP_SERVICES: [&str; 11] = [
-    "dns_udp",
-    "enip_udp",
-    "bacnet",
-    "snmp",
-    "coap",
-    "rpcbind_udp",
-    "sql_browser",
-    "http3",
-    "quic",
-    "dtls",
-    "tftp",
-];
+const DEFAULT_UDP_SERVICES: [&str; 16] = UDP_INVENTORY_SERVICES;
 
 /// Expands a comma-separated port expression (`80,443,8000-8010`) into a set.
 /// Returns `None` for malformed segments so callers can fail closed.
@@ -139,7 +133,7 @@ fn skip_open_tcp() -> bool {
     true
 }
 
-const TCP_PROBES: [&str; 38] = [
+pub(crate) const TCP_PROBES: [&str; 41] = [
     "modbus",
     "enip",
     "s7",
@@ -178,6 +172,9 @@ const TCP_PROBES: [&str; 38] = [
     "amqp",
     "amqps",
     "elasticsearch_transport",
+    "nats",
+    "socks5",
+    "rtsp",
 ];
 
 impl TransportInventory {
@@ -188,7 +185,7 @@ impl TransportInventory {
         options: &ServiceProbeOptions,
         targets: &[String],
     ) -> Result<Value, &'static str> {
-        if profile != "service_inventory"
+        if !matches!(profile, "service_inventory" | "full_scan")
             || !required_services.is_empty()
             || (self.tcp_services.is_empty() && self.udp.is_none())
             || self.tcp_services.len() > TCP_PROBES.len()
@@ -236,6 +233,15 @@ pub struct ServiceProbeOptions {
     pub tls_ca_pem: Option<String>,
 }
 impl ServiceProbeOptions {
+    pub fn normalized(&self) -> Self {
+        let mut out = self.clone();
+        out.server_name = out.server_name.as_deref().and_then(|s| {
+            let trimmed = s.trim().trim_end_matches('.').to_ascii_lowercase();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+        out
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.mqtt_version.is_some_and(|v| !matches!(v, 4 | 5)) {
             return Err("MQTT protocol version must be 4 (3.1.1) or 5");
@@ -278,9 +284,13 @@ pub fn build_service_scan_plan_with_options(
     services: &[String],
     options: &ServiceProbeOptions,
 ) -> Result<Value, &'static str> {
+    let options = options.normalized();
     options.validate()?;
-    let automatic_tcp =
-        services.is_empty() && matches!(profile, "service_inventory" | "vulnerability_scan");
+    let automatic_tcp = services.is_empty()
+        && matches!(
+            profile,
+            "service_inventory" | "vulnerability_scan" | "full_scan"
+        );
     let udp_tls = profile == "udp_inventory"
         && (services.is_empty()
             || services
@@ -327,7 +337,7 @@ pub fn build_service_scan_plan_with_options(
         return Err("MQTT version requires MQTT selection");
     }
     let mut plan = build_service_scan_plan(profile, services)?;
-    if *options != ServiceProbeOptions::default() {
+    if options != ServiceProbeOptions::default() {
         plan["service_probe_options"] = serde_json::json!(options);
     }
     Ok(plan)
@@ -356,6 +366,11 @@ pub fn build_scan_plan(profile: &str) -> Result<Value, &'static str> {
         "vulnerability_scan" => serde_json::json!([
             {"type": "port_discovery", "required": true},
             {"type": "service_detection", "required": false},
+            {"type": "vulnerability_detection", "required": true}
+        ]),
+        "full_scan" => serde_json::json!([
+            {"type": "port_discovery", "required": true},
+            {"type": "service_detection", "required": true},
             {"type": "vulnerability_detection", "required": true}
         ]),
         "dns_records" | "dns_enum" | "dns_cdn_probe" => serde_json::json!([
@@ -416,7 +431,7 @@ pub fn build_service_scan_plan(profile: &str, services: &[String]) -> Result<Val
                     | "opcua"
                     | "mqtt"
                     | "mqtts"
-            ) || (profile == "service_inventory"
+            ) || (matches!(profile, "service_inventory" | "full_scan")
                 && TCP_INVENTORY_ONLY_SERVICES.contains(&s.as_str())))
         })
         || services
@@ -424,7 +439,11 @@ pub fn build_service_scan_plan(profile: &str, services: &[String]) -> Result<Val
             .collect::<std::collections::HashSet<_>>()
             .len()
             != services.len()
-        || (!services.is_empty() && !matches!(profile, "service_inventory" | "vulnerability_scan"))
+        || (!services.is_empty()
+            && !matches!(
+                profile,
+                "service_inventory" | "vulnerability_scan" | "full_scan"
+            ))
     {
         return Err("unsupported required service protocols or scan profile");
     }
@@ -479,6 +498,10 @@ mod service_plan_tests {
         assert_eq!(plan["udp_inventory"]["ports"], "53,443");
         assert_eq!(plan["udp_inventory"]["skip_open_tcp"], true);
         assert!(build("service_inventory", &["192.0.0.0/16".into()]).is_ok());
+        let full_plan = build("full_scan", &targets).unwrap();
+        assert_eq!(full_plan["version"], UDP_RANGE_PLAN_VERSION);
+        assert_eq!(full_plan["stages"].as_array().unwrap().len(), 3);
+        assert_eq!(full_plan["stages"][1]["required"], true);
         assert!(build("vulnerability_scan", &targets).is_err());
     }
 
@@ -814,19 +837,7 @@ mod protocol_options_tests {
         assert_eq!(plan["required_services"], serde_json::json!(services));
         assert_eq!(
             build_service_scan_plan("udp_inventory", &[]).unwrap()["required_services"],
-            serde_json::json!([
-                "dns_udp",
-                "enip_udp",
-                "bacnet",
-                "snmp",
-                "coap",
-                "rpcbind_udp",
-                "sql_browser",
-                "http3",
-                "quic",
-                "dtls",
-                "tftp"
-            ])
+            serde_json::json!(UDP_INVENTORY_SERVICES)
         );
         assert!(build_service_scan_plan("udp_inventory", &["dns".into()]).is_err());
         for profile in ["service_inventory", "vulnerability_scan"] {
