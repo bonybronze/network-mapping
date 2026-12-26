@@ -155,6 +155,27 @@ fn policy_for_path(path: &str) -> Option<RateLimitPolicy> {
                 message: "验证配置请求过于频繁，请稍后再试",
             })
         }
+        "/do-not-scan"
+        | "/do-not-scan.html"
+        | "/do-not-scan/query"
+        | "/do-not-scan/query.html"
+        | "/do-not-scan-query"
+        | "/do-not-scan-query.html"
+        | crate::do_not_scan::PUBLIC_STATUS_PATH => Some(RateLimitPolicy {
+            max_requests: 60,
+            window: Duration::from_secs(60),
+            message: "不要扫描页面或状态请求过于频繁，请稍后再试",
+        }),
+        crate::do_not_scan::PUBLIC_SUBMIT_PATH => Some(RateLimitPolicy {
+            max_requests: 10,
+            window: Duration::from_secs(60),
+            message: "排除扫描申请过于频繁，请稍后再试",
+        }),
+        crate::do_not_scan::PUBLIC_QUERY_PATH => Some(RateLimitPolicy {
+            max_requests: 20,
+            window: Duration::from_secs(60),
+            message: "排除扫描查询过于频繁，请稍后再试",
+        }),
         crate::web_analytics::PUBLIC_CONFIG_PATH => Some(RateLimitPolicy {
             max_requests: 120,
             window: Duration::from_secs(60),
@@ -278,10 +299,19 @@ fn rate_limit_key(req: &ServiceRequest, path: &str, client: &str) -> String {
         return format!("scanner-result:{}", token_fingerprint);
     }
 
+    let normalized_path = match path {
+        "/do-not-scan" | "/do-not-scan.html" => "/do-not-scan",
+        "/do-not-scan/query"
+        | "/do-not-scan/query.html"
+        | "/do-not-scan-query"
+        | "/do-not-scan-query.html" => "/do-not-scan/query",
+        _ => path,
+    };
+
     format!(
         "{}:{}:{}",
         req.method(),
-        crate::reports::assets::redact_path(path),
+        crate::reports::assets::redact_path(normalized_path),
         client
     )
 }
